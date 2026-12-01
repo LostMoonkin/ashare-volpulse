@@ -18,6 +18,8 @@ import type {
   ReplaySessionState,
   SecretStatus,
   TickerSearchResult,
+  UninstallCleanupPreview,
+  UninstallCleanupResult,
   WatchlistAddInput,
   WatchlistItemRow,
   WatchlistUpdateInput,
@@ -26,6 +28,8 @@ import type {
 /** 主进程与渲染进程共享 IPC 通道定义 */
 export const IPC_CHANNELS = {
   APP_GET_BOOTSTRAP_STATE: 'app:get-bootstrap-state',
+  APP_GET_UNINSTALL_CLEANUP_PREVIEW: 'app:get-uninstall-cleanup-preview',
+  APP_EXECUTE_UNINSTALL_CLEANUP: 'app:execute-uninstall-cleanup',
   SECRET_GET_STATUS: 'secret:get-status',
   SECRET_SAVE_KEY: 'secret:save-key',
   SECRET_CLEAR_KEY: 'secret:clear-key',
@@ -80,6 +84,8 @@ export const IPC_CHANNELS = {
 /** 通过 contextBridge 暴露给渲染进程的严格类型化 API */
 export interface PreloadApi {
   getBootstrapState(): Promise<BootstrapState>;
+  getUninstallCleanupPreview(): Promise<UninstallCleanupPreview>;
+  executeUninstallCleanup(): Promise<UninstallCleanupResult>;
   getSecretStatus(): Promise<SecretStatus>;
   saveSecretApiKey(apiKey: string): Promise<SecretStatus>;
   clearSecretApiKey(): Promise<SecretStatus>;

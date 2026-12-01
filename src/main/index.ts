@@ -1,5 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { app, ipcMain, safeStorage } from 'electron';
+import { app, ipcMain, nativeImage, safeStorage, type NativeImage } from 'electron';
 import { getShanghaiParts } from '../core/tradingClock';
 import {
   APP_USER_MODEL_ID,
@@ -23,10 +25,17 @@ import type {
   ProviderHealthStatus,
   ReplayApplyParamsResult,
   ReplayMonitorParams,
+  UninstallCleanupPreview,
+  UninstallCleanupResult,
   WatchlistAddInput,
   WatchlistUpdateInput,
 } from '../shared/types';
 import { AlertDispatcher } from './alerts';
+import {
+  buildUninstallCleanupPreview,
+  executeUninstallCleanup,
+  type UninstallCleanupContext,
+} from './cleanup';
 import {
   EastmoneyProvider,
   HithinkProvider,
@@ -45,7 +54,7 @@ import { migrateLegacyUserDataDir } from './storage/legacyDataMigration';
 import { MonitorSettingsStore } from './storage/monitorSettingsStore';
 import { SecretStore } from './storage/secretStore';
 import { WatchlistService } from './storage/watchlistService';
-import { BossKeyManager, TrayManager } from './tray';
+import { BossKeyManager, TrayManager, getTrayNativeImage } from './tray';
 import {
   ShellSettingsStore,
   WindowManager,
@@ -80,6 +89,9 @@ let interactiveReplayController: InteractiveReplayController | null = null;
 let replayCliOptions: ReplayCliOptions | null = null;
 
 let replayCliParseError: string | null = null;
+let isCleanupInProgress = false;
+let isCleanupQuitting = false;
+let cleanupSuppressAlerts = false;
 
 if (isDevMode) {
   try {
@@ -108,6 +120,7 @@ function buildShellState(): DesktopShellState {
     activeDetailSymbol: windowManager.getActiveDetailSymbol(),
     activeDetailTab: windowManager.getActiveDetailTab(),
     detailFocusSeq: windowManager.getDetailFocusSeq(),
+    cleanupPromptSeq: windowManager.getCleanupPromptSeq(),
     isDev: isDevMode,
   };
 }
@@ -125,6 +138,7 @@ function broadcastMarketState(state: MarketDashboardState): void {
 }
 
 function handleAlertTriggered(event: AlertEventInput): void {
+  if (cleanupSuppressAlerts) return;
   alertDispatcher?.dispatch(event);
 }
 
@@ -254,9 +268,88 @@ function updateHudMode(mode: HudMode): DesktopShellState {
   return syncShellState();
 }
 
-function requestQuit(): void {
-  windowManager?.prepareForQuit();
+function requestQuit(options?: { skipFlush?: boolean }): void {
+  windowManager?.prepareForQuit({ skipFlush: options?.skipFlush || isCleanupQuitting });
   app.quit();
+}
+
+function resolveDetailWindowIcon(): string | NativeImage | undefined {
+  if (process.platform !== 'win32') return undefined;
+  const appPath = app.getAppPath();
+  const unpackedAppPath = appPath.replace(/app\.asar$/i, 'app.asar.unpacked');
+  const candidates = [
+    path.join(unpackedAppPath, 'assets', 'icons', 'icon.ico'),
+    path.resolve(__dirname, '../../assets/icons/icon.ico'),
+  ];
+  for (const candidate of candidates) {
+    // Windows 原生 LoadImageW 无法读取 app.asar 归档内路径，必须指向真实磁盘文件并校验非空
+    if (/app\.asar[\\/]/i.test(candidate) || !fs.existsSync(candidate)) {
+      continue;
+    }
+    const img = nativeImage.createFromPath(candidate);
+    if (!img.isEmpty()) {
+      return candidate;
+    }
+  }
+  return getTrayNativeImage('flat');
+}
+
+function createUninstallCleanupContext(): UninstallCleanupContext {
+  const userDataDir = app.getPath('userData');
+  let appDataDir: string | null = null;
+  try {
+    appDataDir = app.getPath('appData');
+  } catch {
+    appDataDir = process.env.APPDATA ?? null;
+  }
+
+  return {
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    userDataDir,
+    execPath: process.execPath,
+    pid: process.pid,
+    appDataDir,
+    homeDir: os.homedir(),
+    autoLaunchEnabled: Boolean(shellSettings?.autoLaunch),
+    portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+    disableAutoLaunch: () => applyAutoLaunchSetting(false),
+    beforeExternalCleanup: () => {
+      cleanupSuppressAlerts = true;
+      scheduler?.stop();
+      replayEngine?.stop();
+      interactiveReplayController?.pause();
+    },
+    onExternalCleanupAborted: () => {
+      cleanupSuppressAlerts = false;
+      if (scheduler && !isCleanupQuitting) {
+        void scheduler.start().catch(() => {});
+      }
+    },
+    beforeDatabaseRemoval: () => {
+      isCleanupQuitting = true;
+      cleanupSuppressAlerts = true;
+      windowManager?.prepareForQuit({ skipFlush: true });
+      bossKeyManager?.unregister();
+      bossKeyManager = null;
+      trayManager?.destroy();
+      trayManager = null;
+      replayEngine?.stop();
+      replayEngine = null;
+      interactiveReplayController?.dispose();
+      interactiveReplayController = null;
+      scheduler?.stop();
+      scheduler = null;
+      alertDispatcher = null;
+      hithinkProvider = null;
+      watchlistService = null;
+      monitorSettingsStore = null;
+      settingsStore = null;
+      secretStore = null;
+      database?.close();
+      database = null;
+    },
+  };
 }
 
 function registerIpcHandlers(): void {
@@ -273,6 +366,48 @@ function registerIpcHandlers(): void {
       secretStatus: await secretStore.getStatusAsync(),
     };
   });
+
+  ipcMain.handle(
+    IPC_CHANNELS.APP_GET_UNINSTALL_CLEANUP_PREVIEW,
+    async (): Promise<UninstallCleanupPreview> => {
+      return buildUninstallCleanupPreview(createUninstallCleanupContext());
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.APP_EXECUTE_UNINSTALL_CLEANUP,
+    async (): Promise<UninstallCleanupResult> => {
+      if (isCleanupInProgress) {
+        return {
+          ok: false,
+          willQuit: false,
+          irreversible: isCleanupQuitting,
+          removedTargets: [],
+          scheduledDeferredUserDataCleanup: false,
+          errors: ['卸载清理正在执行中，请稍候。'],
+        };
+      }
+      isCleanupInProgress = true;
+      let shouldQuit = false;
+      try {
+        const result = await executeUninstallCleanup(createUninstallCleanupContext());
+        shouldQuit = result.willQuit;
+        if (!result.irreversible) {
+          isCleanupQuitting = false;
+        }
+        if (result.willQuit) {
+          setTimeout(() => {
+            requestQuit({ skipFlush: true });
+          }, 180);
+        }
+        return result;
+      } finally {
+        if (!shouldQuit) {
+          isCleanupInProgress = false;
+        }
+      }
+    }
+  );
 
   ipcMain.handle(IPC_CHANNELS.DB_GET_RETENTION_STATS, () => {
     if (!database) {
@@ -680,6 +815,7 @@ async function initServices(): Promise<void> {
     rendererHtmlPath: resolveRendererHtmlPath(__dirname),
     rendererDevUrl: process.env.ELECTRON_RENDERER_URL,
     initialSettings: shellSettings,
+    detailWindowIcon: resolveDetailWindowIcon(),
     onHudPositionCommitted: (pos) => {
       if (!settingsStore || !shellSettings) return;
       const saved = settingsStore.setHudPosition(pos);
@@ -757,6 +893,9 @@ async function initServices(): Promise<void> {
     },
     onOpenSettings: () => {
       windowManager?.openDetail({ tab: 'settings' });
+    },
+    onRequestUninstallCleanup: () => {
+      windowManager?.openDetail({ tab: 'settings', openCleanupConfirm: true });
     },
     onSimulateAlert:
       isDevMode && !replayCliOptions
@@ -920,7 +1059,7 @@ if (replayCliParseError) {
   });
 
   app.on('before-quit', () => {
-    windowManager?.prepareForQuit();
+    windowManager?.prepareForQuit({ skipFlush: isCleanupQuitting });
   });
 
   app.on('will-quit', () => {

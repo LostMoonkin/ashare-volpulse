@@ -17,6 +17,9 @@ import type {
 
 const api: PreloadApi = {
   getBootstrapState: () => ipcRenderer.invoke(IPC_CHANNELS.APP_GET_BOOTSTRAP_STATE),
+  getUninstallCleanupPreview: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.APP_GET_UNINSTALL_CLEANUP_PREVIEW),
+  executeUninstallCleanup: () => ipcRenderer.invoke(IPC_CHANNELS.APP_EXECUTE_UNINSTALL_CLEANUP),
   getSecretStatus: () => ipcRenderer.invoke(IPC_CHANNELS.SECRET_GET_STATUS),
   saveSecretApiKey: (apiKey: string) => ipcRenderer.invoke(IPC_CHANNELS.SECRET_SAVE_KEY, apiKey),
   clearSecretApiKey: () => ipcRenderer.invoke(IPC_CHANNELS.SECRET_CLEAR_KEY),

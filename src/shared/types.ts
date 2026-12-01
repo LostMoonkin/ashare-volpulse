@@ -289,6 +289,8 @@ export type DetailTab = 'chart' | 'replay' | 'watchlist' | 'alerts' | 'settings'
 export interface OpenDetailOptions {
   symbol?: string;
   tab?: DetailTab;
+  /** 是否在打开设置页后立即弹出全量卸载清理二次确认框 */
+  openCleanupConfirm?: boolean;
 }
 
 /** 悬浮窗展示模式 */
@@ -339,6 +341,8 @@ export interface DesktopShellState {
   activeDetailTab: DetailTab;
   /** 每次主进程主动打开/导航详情浮层时递增，避免普通设置同步覆盖用户当前页签 */
   detailFocusSeq: number;
+  /** 每次托盘右键触发「卸载清理…」时递增，驱动设置页弹出二次确认弹窗 */
+  cleanupPromptSeq: number;
   isDev: boolean;
 }
 
@@ -489,4 +493,39 @@ export interface ReplaySessionState {
 export interface ReplayApplyParamsResult {
   replayState: ReplaySessionState;
   monitorConfig: MonitorConfig;
+}
+
+export type UninstallCleanupCategory =
+  | 'shortcut'
+  | 'registry'
+  | 'autoLaunch'
+  | 'database'
+  | 'userData';
+
+/** 单条待清理目标摘要（用于二次确认弹窗展示） */
+export interface UninstallCleanupItem {
+  category: UninstallCleanupCategory;
+  label: string;
+  target: string;
+  exists: boolean;
+}
+
+/** 全量卸载清理实时预检清单 */
+export interface UninstallCleanupPreview {
+  platform: NodeJS.Platform;
+  isDev: boolean;
+  userDataDir: string;
+  items: UninstallCleanupItem[];
+  protectedNotes: string[];
+}
+
+/** 全量卸载清理执行结果 */
+export interface UninstallCleanupResult {
+  ok: boolean;
+  willQuit: boolean;
+  /** 是否已进入不可逆关库阶段（若为 true 且失败，界面仅允许重试或退出，不回到受损界面） */
+  irreversible: boolean;
+  removedTargets: string[];
+  scheduledDeferredUserDataCleanup: boolean;
+  errors: string[];
 }

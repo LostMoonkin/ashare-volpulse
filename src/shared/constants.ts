@@ -246,6 +246,10 @@ export const LEGACY_DATABASE_FILENAME = 'a-share-monitor.sqlite';
 
 /** Windows AppUserModelId（保证开发态与便携版原生 Toast 通知正常弹出） */
 export const APP_USER_MODEL_ID = 'com.asharevolpulse.app';
+/** 应用中文产品名及 Windows 可执行/开始菜单快捷方式文件名 */
+export const APP_PRODUCT_NAME = 'A股能量看板';
+export const APP_WINDOWS_EXE_NAME = 'A股能量看板.exe';
+export const APP_START_MENU_SHORTCUT_FILENAME = 'A股能量看板.lnk';
 
 /** 桌面外壳持久化设置键（存入 SQLite app_settings） */
 export const SETTING_HUD_POSITION = 'shell.hudPosition';

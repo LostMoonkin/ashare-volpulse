@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, BrowserWindow, screen } from 'electron';
+import { app, BrowserWindow, screen, type NativeImage } from 'electron';
 import {
   DETAIL_DEFAULT_HEIGHT,
   DETAIL_DEFAULT_WIDTH,
@@ -80,6 +80,8 @@ export interface WindowManagerOptions {
   rendererHtmlPath: string;
   rendererDevUrl?: string;
   initialSettings: DesktopShellSettings;
+  platform?: NodeJS.Platform;
+  detailWindowIcon?: string | NativeImage;
   onHudPositionCommitted: (position: WindowPosition) => void;
   onHudSizeCommitted?: (size: WindowSize) => void;
   onStateChanged: () => void;
@@ -95,6 +97,7 @@ export interface WindowManagerOptions {
  */
 export class WindowManager {
   private readonly options: WindowManagerOptions;
+  private readonly platform: NodeJS.Platform;
   private readonly bossVisibility = new BossVisibilityController();
   private hudWindow: BrowserWindow | null = null;
   private detailWindow: BrowserWindow | null = null;
@@ -102,6 +105,7 @@ export class WindowManager {
   private activeDetailSymbol = MARKET_TOTAL_SYMBOL;
   private activeDetailTab: DetailTab = 'chart';
   private detailFocusSeq = 0;
+  private cleanupPromptSeq = 0;
   private hudReady = false;
   private hudDesiredVisible = true;
   private detailReady = false;
@@ -115,11 +119,23 @@ export class WindowManager {
 
   constructor(options: WindowManagerOptions) {
     this.options = options;
+    this.platform = options.platform ?? process.platform;
     this.settings = { ...options.initialSettings };
   }
 
-  prepareForQuit(): void {
+  prepareForQuit(options?: { skipFlush?: boolean }): void {
     this.isQuitting = true;
+    if (options?.skipFlush) {
+      if (this.resizeSaveTimer) {
+        clearTimeout(this.resizeSaveTimer);
+        this.resizeSaveTimer = null;
+      }
+      if (this.moveSaveTimer) {
+        clearTimeout(this.moveSaveTimer);
+        this.moveSaveTimer = null;
+      }
+      return;
+    }
     this.flushPendingResizeSave();
     this.flushPendingMoveSave();
   }
@@ -134,6 +150,16 @@ export class WindowManager {
     );
   }
 
+  isDetailMinimized(): boolean {
+    return Boolean(
+      this.detailDesiredVisible &&
+        this.detailWindow &&
+        !this.detailWindow.isDestroyed() &&
+        typeof this.detailWindow.isMinimized === 'function' &&
+        this.detailWindow.isMinimized()
+    );
+  }
+
   getActiveDetailSymbol(): string {
     return this.activeDetailSymbol;
   }
@@ -144,6 +170,38 @@ export class WindowManager {
 
   getDetailFocusSeq(): number {
     return this.detailFocusSeq;
+  }
+
+  getCleanupPromptSeq(): number {
+    return this.cleanupPromptSeq;
+  }
+
+  private syncDetailTaskbarPresence(win: BrowserWindow, visible: boolean): void {
+    if (this.platform !== 'win32' || win.isDestroyed()) return;
+    if (typeof win.setSkipTaskbar === 'function') {
+      win.setSkipTaskbar(!visible);
+    }
+  }
+
+  private revealDetailWindow(
+    win: BrowserWindow,
+    options?: { ensureVisible?: boolean; preferRepositionNearHud?: boolean }
+  ): void {
+    // 必须先还原最小化窗口再读取/校正 bounds，避免 Windows 最小化坐标 (-32000,-32000,160x28) 污染尺寸
+    if (typeof win.isMinimized === 'function' && win.isMinimized()) {
+      win.restore?.();
+    }
+    if (options?.ensureVisible) {
+      this.ensureDetailInVisibleWorkArea(win, Boolean(options.preferRepositionNearHud));
+    }
+    this.syncDetailTaskbarPresence(win, true);
+    win.show();
+    win.focus();
+  }
+
+  private hideDetailWindow(win: BrowserWindow): void {
+    win.hide();
+    this.syncDetailTaskbarPresence(win, false);
   }
 
   private emitStateChanged(): void {
@@ -169,12 +227,12 @@ export class WindowManager {
     if (alwaysOnTop) {
       win.setAlwaysOnTop(true, 'floating');
       // macOS 下开启跨桌面与全屏应用上方可见，保证全屏看盘/写代码时 HUD 仍可悬浮
-      if (process.platform === 'darwin' && typeof win.setVisibleOnAllWorkspaces === 'function') {
+      if (this.platform === 'darwin' && typeof win.setVisibleOnAllWorkspaces === 'function') {
         win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
       }
     } else {
       win.setAlwaysOnTop(false);
-      if (process.platform === 'darwin' && typeof win.setVisibleOnAllWorkspaces === 'function') {
+      if (this.platform === 'darwin' && typeof win.setVisibleOnAllWorkspaces === 'function') {
         win.setVisibleOnAllWorkspaces(false);
       }
     }
@@ -380,6 +438,7 @@ export class WindowManager {
 
     this.detailReady = false;
 
+    const showDetailInTaskbar = this.platform === 'win32';
     const win = new BrowserWindow({
       x: bounds.x,
       y: bounds.y,
@@ -393,10 +452,14 @@ export class WindowManager {
       hasShadow: false,
       resizable: true,
       maximizable: false,
-      minimizable: false,
+      minimizable: showDetailInTaskbar,
       fullscreenable: false,
       alwaysOnTop: this.settings.alwaysOnTop,
-      skipTaskbar: true,
+      // Windows 下详情浮层（含设置页）打开时驻留任务栏便于切换，HUD 仍保持不占任务栏
+      skipTaskbar: !showDetailInTaskbar,
+      ...(showDetailInTaskbar && this.options.detailWindowIcon
+        ? { icon: this.options.detailWindowIcon }
+        : {}),
       show: false,
       title: 'A 股实时能量看板 - 详情浮层',
       webPreferences: {
@@ -413,11 +476,9 @@ export class WindowManager {
       if (win.isDestroyed()) return;
       this.detailReady = true;
       if (this.detailDesiredVisible) {
-        this.ensureDetailInVisibleWorkArea(win, true);
         this.applyWindowPinning(win, this.settings.alwaysOnTop);
         this.withBatchedStateChange(() => {
-          win.show();
-          win.focus();
+          this.revealDetailWindow(win, { ensureVisible: true, preferRepositionNearHud: true });
         });
       }
     });
@@ -445,7 +506,7 @@ export class WindowManager {
         event.preventDefault();
         this.detailDesiredVisible = false;
         this.withBatchedStateChange(() => {
-          win.hide();
+          this.hideDetailWindow(win);
         });
       }
     });
@@ -454,6 +515,7 @@ export class WindowManager {
       if (this.detailWindow === win) {
         this.detailWindow = null;
         this.detailReady = false;
+        this.detailEscapeSuppressed = false;
       }
     });
 
@@ -498,34 +560,37 @@ export class WindowManager {
   }
 
   openDetail(options?: OpenDetailOptions): void {
+    const requestedCleanup = Boolean(options?.openCleanupConfirm);
     if (options?.symbol && options.symbol.trim().length > 0) {
       this.activeDetailSymbol = options.symbol.trim();
     }
-    if (options?.tab) {
+    if (requestedCleanup) {
+      this.activeDetailTab = 'settings';
+      this.cleanupPromptSeq += 1;
+    } else if (options?.tab) {
       this.activeDetailTab = options.tab;
     }
-    if (options?.symbol || options?.tab) {
+    if (options?.symbol || options?.tab || requestedCleanup) {
       this.detailFocusSeq += 1;
     }
 
     this.detailDesiredVisible = true;
     const win = this.ensureDetailWindow();
     const wasVisible = win.isVisible();
+    const wasMinimized = typeof win.isMinimized === 'function' && win.isMinimized();
     this.bossVisibility.clearSnapshot();
-
-    if (!wasVisible) {
-      this.ensureDetailInVisibleWorkArea(win, true);
-    }
 
     if (this.settings.alwaysOnTop) {
       win.setAlwaysOnTop(true, 'floating');
     }
 
     this.withBatchedStateChange(() => {
-      // 首次新建窗口等待 ready-to-show 避免透明窗闪黑/白帧；已就绪窗口立即显示并聚焦
-      if (this.detailReady || wasVisible) {
-        win.show();
-        win.focus();
+      // 首次新建窗口等待 ready-to-show 避免透明窗闪黑/白帧；已就绪窗口立即还原、校正并聚焦
+      if (this.detailReady || wasVisible || wasMinimized) {
+        this.revealDetailWindow(win, {
+          ensureVisible: !wasVisible || wasMinimized,
+          preferRepositionNearHud: !wasVisible && !wasMinimized,
+        });
       }
     });
   }
@@ -536,16 +601,25 @@ export class WindowManager {
 
   hideDetail(): void {
     this.detailDesiredVisible = false;
-    this.detailEscapeSuppressed = false;
-    if (this.detailWindow && !this.detailWindow.isDestroyed() && this.detailWindow.isVisible()) {
+    // 刻意保留 detailEscapeSuppressed 由渲染进程模态框生命周期维护，避免托盘隐藏再展开后按 Esc 误关详情窗
+    if (
+      this.detailWindow &&
+      !this.detailWindow.isDestroyed() &&
+      (this.detailWindow.isVisible() ||
+        (typeof this.detailWindow.isMinimized === 'function' && this.detailWindow.isMinimized()))
+    ) {
       this.withBatchedStateChange(() => {
-        this.detailWindow?.hide();
+        if (this.detailWindow) {
+          this.hideDetailWindow(this.detailWindow);
+        }
       });
     }
   }
 
   toggleDetail(): void {
-    if (this.isDetailVisible()) {
+    if (this.isDetailMinimized()) {
+      this.openDetail();
+    } else if (this.isDetailVisible()) {
       this.hideDetail();
     } else {
       this.openDetail();
@@ -556,7 +630,7 @@ export class WindowManager {
   toggleBossKeyVisibility(): { action: 'hide' | 'restore'; target: WindowVisibilitySnapshot } {
     const decision = this.bossVisibility.computeNextVisibility({
       hudVisible: this.isHudVisible(),
-      detailVisible: this.isDetailVisible(),
+      detailVisible: this.isDetailVisible() || this.isDetailMinimized(),
     });
 
     this.withBatchedStateChange(() => {
@@ -567,7 +641,7 @@ export class WindowManager {
           this.hudWindow.hide();
         }
         if (this.detailWindow && !this.detailWindow.isDestroyed()) {
-          this.detailWindow.hide();
+          this.hideDetailWindow(this.detailWindow);
         }
       } else {
         if (decision.target.hudVisible) {
@@ -585,13 +659,14 @@ export class WindowManager {
         if (decision.target.detailVisible) {
           this.detailDesiredVisible = true;
           const detail = this.ensureDetailWindow();
-          this.ensureDetailInVisibleWorkArea(detail, false);
           if (this.settings.alwaysOnTop) {
             detail.setAlwaysOnTop(true, 'floating');
           }
-          if (this.detailReady || detail.isVisible()) {
-            detail.show();
-            detail.focus();
+          if (this.detailReady || detail.isVisible() || this.isDetailMinimized()) {
+            this.revealDetailWindow(detail, {
+              ensureVisible: true,
+              preferRepositionNearHud: false,
+            });
           }
         }
       }

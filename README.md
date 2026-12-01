@@ -35,6 +35,7 @@
 ### 1. 获取客户端
 前往仓库 **Releases** 页面下载对应平台安装包：
 - **Windows**：下载免安装便携版 `.zip`，解压后直接双击运行。
+  > **开始菜单快捷方式说明**：Windows 版为免安装绿色版，但当应用首次触发 Windows 原生系统通知时，底层 **Electron 45 原生通知激活器（`Electron Notification Activator`）** 为确保 Action Center 正常展示应用名称、图标与点击回调，会自动在当前用户开始菜单写入 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\A股能量看板.lnk` 并在当前用户注册表 `HKCU\Software\Classes\CLSID\` 注册对应激活器（均在当前用户态，无需管理员权限）。如需移除，请使用下方「彻底清理与卸载」功能。
 - **macOS**：下载 `.dmg`（支持 Apple Silicon 与 Intel），拖入「应用程序」后运行。
   > 若首次打开提示「无法验证开发者」或「已损坏」，可在终端执行 `xattr -cr "/Applications/A股能量看板.app"` 后重新打开，或在「系统设置 → 隐私与安全性」中点击「仍要打开」。
 
@@ -49,6 +50,14 @@
 | `Alt + Shift + A` | 全局（可在设置页改绑） | 老板键：一键隐藏 / 恢复所有窗口 |
 | `Esc` | 详情浮层 | 收起详情浮层 |
 | `Space` / `←` / `→` | 复盘回放页签 | 播放或暂停 / 后退 1 分钟 / 前进 1 分钟 |
+
+### 4. 彻底清理与卸载（Windows / macOS）
+本软件不提供传统安装器，但内置了**应用内全量卸载清理**能力：
+- **入口**：在详情浮层「设置 → 卸载与全量清理」点击 **「全量清理并退出…」**，或直接右键系统托盘图标选择 **「卸载清理…」**。
+- **清理内容**（经二次确认弹窗逐项展示路径后执行）：
+  - **Windows**：删除本应用开始菜单快捷方式、精准匹配本应用的通知激活器与开机自启注册表项、本地 SQLite 数据库（含 `-wal` / `-shm`）、软件内加密 API Key 及 `%APPDATA%\ashare-volpulse\` 用户数据目录。
+  - **macOS**：关闭登录自启，删除本地 SQLite 数据库、软件内加密 API Key 及 `~/Library/Application Support/ashare-volpulse/` 用户数据目录。
+- **安全边界**：不会删除独立维护的同花顺全局凭据文件（`hithink-finance/credentials.env`），也不会自动删除程序本体；应用清理完成后自动退出，此时直接删除 Windows 解压文件夹（或将 macOS `/Applications/A股能量看板.app` 移入废纸篓）即可完成彻底卸载。
 
 ---
 

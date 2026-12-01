@@ -26,7 +26,7 @@
 - **主进程（`src/main/`）**：
   - **行情调度（`scheduler/`）**：盘中高频批量快照与分时补齐、自适应指数退避、主备切源恢复探测、盘后收盘集合竞价（`15:00:15` 与 `15:02:00`）终态校准，以及新落盘通知。
   - **独立复盘回放（`replay/`）**：`DayReplayEngine` 负责逐帧推演并支持命令行 `--replay`；`InteractiveReplayController` 一次性预计算 `09:25 → 15:00` 全天 241 帧快照，支持毫秒级确定性 `Seek`、倍速播放、临时参数试调与一键应用至实盘；与实盘轮询、HUD、实盘 `alert_events` 及系统通知完全隔离。
-  - **桌面窗口与托盘（`windows/`、`tray/`、`alerts/`）**：双态悬浮窗管理（标准模式支持 `340×360`–`720×960` 自由缩放与防抖坐标持久化；极简模式锁定 `320×212`）、系统托盘生命周期加固（`TaskbarCreated` 自动恢复与无托盘兜底）、全局老板键及多通道告警派发。
+  - **桌面窗口与托盘（`windows/`、`tray/`、`alerts/`、`cleanup/`）**：双态悬浮窗管理（标准模式支持 `340×360`–`720×960` 自由缩放与防抖坐标持久化；极简模式锁定 `320×212`；Windows 下详情浮层打开时驻留任务栏、收起或老板键隐藏后不残留，HUD 保持不占任务栏）、系统托盘生命周期加固（`TaskbarCreated` 自动恢复与无托盘兜底）、全局老板键、多通道告警派发，以及跨平台应用内全量卸载清理。
 - **渲染进程（`src/renderer/`）**：
   - `hud/`：暗色半透明紧凑 HUD（标准模式 / 极简模式），遵循 A 股红涨绿跌视觉规范。
   - `detail/`：详情浮层窗口，包含「分时能量」双图、`ReplayConsolePanel` 独立「复盘回放」控制台、「自选股」管理、「异动事件流」（已读/未读管理）与「设置」页。
@@ -95,7 +95,9 @@
   1. 软件内设置页异步 `safeStorage` 加密存储（保存后立即清空输入框，永不回显明文；保存后即时重载权威交易日历）；
   2. 环境变量 `HITHINK_FINANCE_API_KEY`；
   3. 用户级 `credentials.env`：Windows `%APPDATA%\hithink-finance\credentials.env`、macOS `~/Library/Application Support/hithink-finance/credentials.env`。
-- **本地留存**：使用 Electron 内置 `node:sqlite` 滚动保留近 **30 个交易日** 数据，存放在系统 `%APPDATA%` / `Application Support` 目录。
+- **本地留存**：使用 Electron 内置 `node:sqlite` 滚动保留近 **30 个交易日** 数据，存放在系统 `%APPDATA%\ashare-volpulse\`（Windows）或 `~/Library/Application Support/ashare-volpulse/`（macOS）目录。
+- **Windows 原生通知激活器与开始菜单快捷方式机制**：Windows 端虽为免安装 `.zip` 分发且应用业务代码未主动创建快捷方式，但 Electron 45 底层 `windows_toast_activator` 在首次触发原生系统通知时，会自动在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\A股能量看板.lnk` 生成带 `AppUserModel.ID`（`com.asharevolpulse.app`）与 `ToastActivatorCLSID` 的快捷方式，并在 `HKCU\Software\Classes\CLSID\{...}` 注册 `Electron Notification Activator` COM 激活器（均位于当前用户态，无需管理员权限）。
+- **应用内全量卸载清理（`src/main/cleanup/`）**：设置页与系统托盘右键菜单均提供二次确认全量清理入口。执行时先停止采集/回放并关闭 SQLite 连接，取消开机自启，在 Windows 下校验快捷方式归属并按三重条件精准删除本应用 CLSID / `AppUserModelId` / `Run` 注册表项（严禁误删其他 Electron 应用），删除 SQLite 主库（含 `-wal` / `-shm`）与 `hithink-key.enc`，再通过分离式短生命周期后台命令在进程退出释放文件锁后清空 `userData` 目录；全程严禁触碰全局 `hithink-finance/credentials.env` 与程序本体目录。
 
 ---
 
@@ -124,7 +126,8 @@ ashare-volpulse/
 │   │   ├── storage/              # node:sqlite 持久层、配置/自选股服务、异步 safeStorage 密钥库
 │   │   ├── windows/              # HUD / 详情浮层几何定位与双态窗口管理
 │   │   ├── tray/                 # 动态系统托盘（含容错重试）与全局老板键管理
-│   │   └── alerts/               # 多通道告警派发器（落库 + 系统通知 + IPC）
+│   │   ├── alerts/               # 多通道告警派发器（落库 + 系统通知 + IPC）
+│   │   └── cleanup/              # 跨平台应用内全量卸载清理（快捷方式、注册表、SQLite 与 userData）
 │   ├── preload/                  # contextBridge 类型安全桥接
 │   └── renderer/                 # React + ECharts 渲染进程（HUD、详情双图、回放控制台、提示音）
 ├── tests/                        # Vitest 单元测试（core / providers / scheduler / storage / shell / replay / renderer / scripts）

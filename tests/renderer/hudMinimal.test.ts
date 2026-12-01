@@ -99,6 +99,7 @@ function makeShellState(
     activeDetailSymbol: 'MARKET_TOTAL',
     activeDetailTab: 'chart',
     detailFocusSeq: 0,
+    cleanupPromptSeq: 0,
     isDev: true,
   };
 }

@@ -6,8 +6,11 @@ directories:
 files:
   - out/**/*
   - package.json
+  - assets/icons/icon.ico
   - "!node_modules/**/*"
 asar: true
+asarUnpack:
+  - assets/icons/icon.ico
 compression: normal
 electronLanguages:
   - zh-CN

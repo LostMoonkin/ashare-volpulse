@@ -17,12 +17,15 @@ interface MockBrowserWindowInstance {
   resizable: boolean;
   resizeSequence: string[];
   visible: boolean;
+  minimized: boolean;
+  skipTaskbar: boolean;
   destroyed: boolean;
   opacity: number;
   alwaysOnTop: boolean;
   showCalls: number;
   hideCalls: number;
   focusCalls: number;
+  restoreCalls: number;
   sentMessages: Array<{ channel: string; payload: unknown }>;
   emitWindowEvent: (event: string, ...args: unknown[]) => void;
   emitWebContentsEvent: (event: string, ...args: unknown[]) => void;
@@ -81,12 +84,15 @@ vi.mock('electron', () => ({
       resizable: opts.resizable !== false,
       resizeSequence: [],
       visible: Boolean(opts.show),
+      minimized: false,
+      skipTaskbar: Boolean(opts.skipTaskbar),
       destroyed: false,
       opacity: 1,
       alwaysOnTop: Boolean(opts.alwaysOnTop),
       showCalls: 0,
       hideCalls: 0,
       focusCalls: 0,
+      restoreCalls: 0,
       sentMessages: [],
       emitWindowEvent: (event, ...args) => emit(winListeners, event, args),
       emitWebContentsEvent: (event, ...args) => emit(wcListeners, event, args),
@@ -120,7 +126,10 @@ vi.mock('electron', () => ({
       setAlwaysOnTop: vi.fn((flag: boolean) => {
         instance.alwaysOnTop = flag;
       }),
-      getBounds: () => ({ ...instance.bounds }),
+      getBounds: () =>
+        instance.minimized
+          ? { x: -32000, y: -32000, width: 160, height: 28 }
+          : { ...instance.bounds },
       setResizable: vi.fn((flag: boolean) => {
         instance.resizable = flag;
         instance.resizeSequence.push(`resizable:${flag}`);
@@ -156,6 +165,14 @@ vi.mock('electron', () => ({
       }),
       focus: vi.fn(() => {
         instance.focusCalls += 1;
+      }),
+      isMinimized: () => instance.minimized,
+      restore: vi.fn(() => {
+        instance.minimized = false;
+        instance.restoreCalls += 1;
+      }),
+      setSkipTaskbar: vi.fn((skip: boolean) => {
+        instance.skipTaskbar = skip;
       }),
       isVisible: () => instance.visible,
       isDestroyed: () => instance.destroyed,
@@ -556,5 +573,120 @@ describe('WindowManager', () => {
 
     wm.hideDetail();
     expect(onDetailHidden).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows detail window in Windows taskbar while visible, hides from taskbar on hide/boss-key, and restores minimized detail window', () => {
+    const wmWin = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      platform: 'win32',
+      detailWindowIcon: 'D:\\assets\\icons\\icon.ico',
+      onHudPositionCommitted: vi.fn(),
+      onStateChanged: vi.fn(),
+    });
+
+    wmWin.createHudWindow();
+    const hud = mockWindows[0];
+    expect(hud.opts.skipTaskbar).toBe(true);
+    hud.emitWindowEvent('ready-to-show');
+
+    wmWin.openDetail({ tab: 'settings' });
+    const detail = mockWindows[1];
+    expect(detail.opts.skipTaskbar).toBe(false);
+    expect(detail.opts.minimizable).toBe(true);
+    expect(detail.opts.icon).toBe('D:\\assets\\icons\\icon.ico');
+
+    detail.emitWindowEvent('ready-to-show');
+    expect(detail.visible).toBe(true);
+    expect(detail.skipTaskbar).toBe(false);
+
+    // 模拟用户通过任务栏最小化后，getBounds 变为 Windows 最小化哨兵值 (-32000,-32000,160x28)
+    const normalBounds = { ...detail.bounds };
+    detail.minimized = true;
+    // 最小化态调用 toggleDetail 应还原并聚焦（而非隐藏）
+    wmWin.toggleDetail();
+    expect(detail.restoreCalls).toBe(1);
+    expect(detail.minimized).toBe(false);
+    expect(detail.bounds).toEqual(normalBounds);
+
+    // 最小化后再按老板键隐藏并恢复：必须先 restore 再校 bounds，绝不可被 160x28 污染尺寸
+    detail.minimized = true;
+    wmWin.toggleBossKeyVisibility();
+    expect(detail.visible).toBe(false);
+    expect(detail.skipTaskbar).toBe(true);
+
+    wmWin.toggleBossKeyVisibility();
+    expect(detail.restoreCalls).toBe(2);
+    expect(detail.minimized).toBe(false);
+    expect(detail.visible).toBe(true);
+    expect(detail.skipTaskbar).toBe(false);
+    expect(detail.bounds).toEqual(normalBounds);
+
+    // 托盘打开卸载清理确认并开启模态框后：若被托盘收起再展开，Esc 抑制仍保持有效，按 Esc 不误关详情窗
+    wmWin.openDetail({ tab: 'settings', openCleanupConfirm: true });
+    expect(wmWin.getActiveDetailTab()).toBe('settings');
+    expect(wmWin.getCleanupPromptSeq()).toBe(1);
+    wmWin.setDetailEscapeSuppressed(true);
+    wmWin.hideDetail();
+    expect(detail.visible).toBe(false);
+    expect(detail.skipTaskbar).toBe(true);
+
+    wmWin.openDetail();
+    expect(detail.visible).toBe(true);
+    const escWhileModalOpen = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', escWhileModalOpen, {
+      type: 'keyDown',
+      key: 'Escape',
+    });
+    expect(escWhileModalOpen.preventDefault).not.toHaveBeenCalled();
+    expect(detail.visible).toBe(true);
+
+    // 模态框关闭解除抑制后，Esc 正常收起详情窗并同步移除任务栏项
+    wmWin.setDetailEscapeSuppressed(false);
+    const escAfterModalClose = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', escAfterModalClose, {
+      type: 'keyDown',
+      key: 'Escape',
+    });
+    expect(escAfterModalClose.preventDefault).toHaveBeenCalledTimes(1);
+    expect(detail.visible).toBe(false);
+    expect(detail.skipTaskbar).toBe(true);
+
+    // macOS 下详情窗保持 skipTaskbar: true
+    const wmMac = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      platform: 'darwin',
+      onHudPositionCommitted: vi.fn(),
+      onStateChanged: vi.fn(),
+    });
+    wmMac.openDetail({ tab: 'settings' });
+    const macDetail = mockWindows[2];
+    expect(macDetail.opts.skipTaskbar).toBe(true);
+    expect(macDetail.opts.minimizable).toBe(false);
+  });
+
+  it('skips pending position/size flush when prepareForQuit is called with skipFlush=true during uninstall cleanup', () => {
+    vi.useFakeTimers();
+    const onPositionCommitted = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      onHudPositionCommitted: onPositionCommitted,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+    hud.bounds.x = 500;
+    hud.bounds.y = 220;
+    hud.emitWindowEvent('moved');
+
+    wm.prepareForQuit({ skipFlush: true });
+    vi.advanceTimersByTime(500);
+    expect(onPositionCommitted).not.toHaveBeenCalled();
   });
 });

@@ -17,6 +17,7 @@ export interface TrayManagerActions {
   onToggleAutoLaunch: (next: boolean) => void;
   onRefreshNow: () => void;
   onOpenSettings: () => void;
+  onRequestUninstallCleanup?: () => void;
   onSimulateAlert?: (direction: AlertDirection) => void;
   onQuit: () => void;
   /** 托盘健康状态变更回调（供主进程向 HUD / 设置页同步状态） */
@@ -340,6 +341,14 @@ export class TrayManager {
 
     template.push(
       { type: 'separator' },
+      ...(this.actions.onRequestUninstallCleanup
+        ? [
+            {
+              label: '卸载清理…',
+              click: () => this.actions.onRequestUninstallCleanup?.(),
+            } satisfies MenuItemConstructorOptions,
+          ]
+        : []),
       {
         label: '退出',
         click: () => this.actions.onQuit(),

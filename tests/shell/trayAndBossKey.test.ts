@@ -333,6 +333,7 @@ describe('TrayManager', () => {
       activeDetailSymbol: 'MARKET_TOTAL',
       activeDetailTab: 'chart',
       detailFocusSeq: 0,
+      cleanupPromptSeq: 0,
       isDev: true,
       ...overrides,
     };
@@ -348,6 +349,7 @@ describe('TrayManager', () => {
       onToggleAutoLaunch: vi.fn(),
       onRefreshNow: vi.fn(),
       onOpenSettings: vi.fn(),
+      onRequestUninstallCleanup: vi.fn(),
       onSimulateAlert: vi.fn(),
       onQuit: vi.fn(),
     };
@@ -369,6 +371,7 @@ describe('TrayManager', () => {
     expect(labels).toContain('打开设置');
     expect(labels).toContain('开发测试：模拟急放告警');
     expect(labels).toContain('开发测试：模拟急缩告警');
+    expect(labels).toContain('卸载清理…');
     expect(labels).toContain('退出');
 
     // 点击托盘图标切换悬浮窗
@@ -388,6 +391,10 @@ describe('TrayManager', () => {
     const simSurge = devMenu.find((i) => i.label === '开发测试：模拟急放告警');
     (simSurge?.click as () => void)?.();
     expect(actions.onSimulateAlert).toHaveBeenCalledWith('SURGE');
+
+    const cleanupItem = devMenu.find((i) => i.label === '卸载清理…');
+    (cleanupItem?.click as () => void)?.();
+    expect(actions.onRequestUninstallCleanup).toHaveBeenCalledTimes(1);
 
     const quitItem = devMenu.find((i) => i.label === '退出');
     (quitItem?.click as () => void)?.();
@@ -438,6 +445,7 @@ describe('TrayManager', () => {
       onToggleAutoLaunch: vi.fn(),
       onRefreshNow: vi.fn(),
       onOpenSettings: vi.fn(),
+      onRequestUninstallCleanup: vi.fn(),
       onQuit: vi.fn(),
     };
 
@@ -447,6 +455,11 @@ describe('TrayManager', () => {
     const macTrayInstance = mockTrayInstances[mockTrayInstances.length - 1];
     expect(macTrayInstance.listeners.has('click')).toBe(false);
     expect(actions.onToggleHud).not.toHaveBeenCalled();
+    const macMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const macCleanupItem = macMenu.find((i) => i.label === '卸载清理…');
+    expect(macCleanupItem).toBeDefined();
+    (macCleanupItem?.click as () => void)?.();
+    expect(actions.onRequestUninstallCleanup).toHaveBeenCalledTimes(1);
 
     macTrayMgr.destroy();
     expect(macTrayInstance.destroyed).toBe(true);
