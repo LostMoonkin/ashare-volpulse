@@ -20,11 +20,14 @@ import type {
   SlopeWindowOption,
   UninstallCleanupPreview,
   UninstallCleanupResult,
+  UpdateState,
 } from '../../../shared/types';
+import { UpdateBanner } from './UpdateBanner';
 
 export interface SettingsPanelProps {
   shell: DesktopShellState | null;
   monitorConfig: MonitorConfig | null;
+  updateState?: UpdateState | null;
   bossKeyInput: string;
   bossKeyFeedback: BossKeyStatus | null;
   cleanupPromptSeq?: number;
@@ -34,6 +37,16 @@ export interface SettingsPanelProps {
   onKeepCurrentBossKey: () => Promise<void>;
   onMonitorConfigUpdated: (next: MonitorConfig) => void;
   onModalOpenChange?: (open: boolean) => void;
+  onOpenUpdateChangelog?: () => void;
+  onCheckUpdates?: () => void;
+  onToggleAutoCheckUpdate?: (enabled: boolean) => void;
+  onStartUpdateDownload?: () => void;
+  onPauseUpdateDownload?: () => void;
+  onCancelUpdateDownload?: () => void;
+  onApplyUpdateInstall?: () => void;
+  onOpenUpdateDownloadFolder?: () => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onDismissLastUpdateError?: () => void;
 }
 
 interface NumericDraftStrings {
@@ -251,6 +264,7 @@ export function UninstallCleanupConfirmModal({
 export function SettingsPanel({
   shell,
   monitorConfig,
+  updateState = null,
   bossKeyInput,
   bossKeyFeedback,
   cleanupPromptSeq = 0,
@@ -260,6 +274,16 @@ export function SettingsPanel({
   onKeepCurrentBossKey,
   onMonitorConfigUpdated,
   onModalOpenChange,
+  onOpenUpdateChangelog,
+  onCheckUpdates,
+  onToggleAutoCheckUpdate,
+  onStartUpdateDownload,
+  onPauseUpdateDownload,
+  onCancelUpdateDownload,
+  onApplyUpdateInstall,
+  onOpenUpdateDownloadFolder,
+  onOpenExternalUrl,
+  onDismissLastUpdateError,
 }: SettingsPanelProps) {
   const [draft, setDraft] = useState<MonitorConfig | null>(monitorConfig);
   const [numDraft, setNumDraft] = useState<NumericDraftStrings | null>(
@@ -552,9 +576,34 @@ export function SettingsPanel({
   };
 
   const opacityPct = Math.round((shell?.settings.hudOpacity ?? 0.9) * 100);
+  const updateBusy =
+    updateState?.phase === 'checking' ||
+    updateState?.phase === 'downloading' ||
+    updateState?.phase === 'verifying' ||
+    updateState?.phase === 'extracting' ||
+    updateState?.phase === 'installing';
+  const lastCheckedText = updateState?.lastCheckedAt
+    ? new Date(updateState.lastCheckedAt).toLocaleTimeString('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })
+    : null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      <UpdateBanner
+        updateState={updateState}
+        onOpenChangelog={() => onOpenUpdateChangelog?.()}
+        onStartDownload={() => onStartUpdateDownload?.()}
+        onPauseDownload={() => onPauseUpdateDownload?.()}
+        onCancelDownload={() => onCancelUpdateDownload?.()}
+        onApplyInstall={() => onApplyUpdateInstall?.()}
+        onOpenDownloadFolder={() => onOpenUpdateDownloadFolder?.()}
+        onOpenReleasePage={(url) => onOpenExternalUrl?.(url)}
+        onDismissLastError={() => onDismissLastUpdateError?.()}
+      />
+
       {/* 0. 大盘与可选扩展指数展示配置 */}
       <section className="panel-card">
         <h2 className="panel-title">
@@ -1114,7 +1163,79 @@ export function SettingsPanel({
         )}
       </section>
 
-      {/* 5. 卸载与全量清理（不做安装器，提供应用内彻底清理） */}
+      {/* 5. 应用更新（GitHub Release 检查、断点续传下载与平台更新） */}
+      <section className="panel-card">
+        <h2 className="panel-title">
+          <span>应用更新（GitHub Release）</span>
+          <span className="badge badge-muted">
+            当前版本 v{updateState?.currentVersion ?? '—'}
+          </span>
+        </h2>
+        <div className="settings-grid">
+          <div className="setting-row">
+            <div>
+              <div>启动时自动检查新版本</div>
+              <div className="setting-desc">
+                仅静默对比最新正式 GitHub Release，不主动弹窗或推送系统通知；发现新版本后在详情与设置页顶部提示
+              </div>
+            </div>
+            <label className="inline-check">
+              <input
+                type="checkbox"
+                checked={updateState?.autoCheckOnStartup ?? true}
+                onChange={(e) => onToggleAutoCheckUpdate?.(e.target.checked)}
+              />
+              <span>开启自动检查</span>
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div>
+              <div>
+                版本状态：
+                {updateState?.phase === 'checking'
+                  ? '正在检查 GitHub Release…'
+                  : updateState?.hasUpdate && updateState.release
+                    ? `发现新版本 v${updateState.release.version}`
+                    : updateState?.phase === 'up-to-date'
+                      ? '当前已是最新版本'
+                      : updateState?.phase === 'error'
+                        ? `检查/更新异常：${updateState.error ?? '请稍后重试'}`
+                        : updateState?.error
+                          ? `上次静默检查失败：${updateState.error}`
+                          : '尚未检查'}
+                {lastCheckedText ? `（上次检查 ${lastCheckedText}）` : ''}
+              </div>
+              <div className="setting-desc">
+                {updateState?.strategy === 'mac-dmg-open'
+                  ? 'macOS 未签名分发支持断点续传下载与 SHA-256 校验 .dmg，校验完成后一键打开拖入「应用程序」覆盖。'
+                  : 'Windows 支持断点续传下载、SHA-256 校验、自动解压替换当前目录并重启（保留本地数据库与配置）。'}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+              {updateState?.hasUpdate && updateState.release && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onOpenUpdateChangelog?.()}
+                >
+                  查看更新日志
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-accent"
+                disabled={updateBusy}
+                onClick={() => onCheckUpdates?.()}
+              >
+                {updateState?.phase === 'checking' ? '检查中…' : '检查更新'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 6. 卸载与全量清理（不做安装器，提供应用内彻底清理） */}
       <section className="panel-card">
         <h2 className="panel-title">
           <span>卸载与全量清理</span>

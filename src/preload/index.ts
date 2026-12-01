@@ -11,6 +11,7 @@ import type {
   OpenDetailOptions,
   ReplayMonitorParams,
   ReplaySessionState,
+  UpdateState,
   WatchlistAddInput,
   WatchlistUpdateInput,
 } from '../shared/types';
@@ -88,6 +89,18 @@ const api: PreloadApi = {
   resetReplayParams: () => ipcRenderer.invoke(IPC_CHANNELS.REPLAY_RESET_PARAMS),
   applyReplayParamsToLive: () => ipcRenderer.invoke(IPC_CHANNELS.REPLAY_APPLY_PARAMS_TO_LIVE),
 
+  getUpdateState: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_GET_STATE),
+  checkForUpdates: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_CHECK_NOW),
+  setAutoCheckUpdate: (enabled: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.UPDATE_SET_AUTO_CHECK, enabled),
+  startUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_START_DOWNLOAD),
+  pauseUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_PAUSE_DOWNLOAD),
+  cancelUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_CANCEL_DOWNLOAD),
+  applyUpdateInstall: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_APPLY_INSTALL),
+  openUpdateDownloadFolder: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_OPEN_DOWNLOAD_FOLDER),
+  openExternalUrl: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_OPEN_EXTERNAL_URL, url),
+  dismissLastUpdateError: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_DISMISS_LAST_ERROR),
+
   onMarketStateUpdated: (listener: (state: MarketDashboardState) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: MarketDashboardState) => {
       listener(state);
@@ -135,6 +148,16 @@ const api: PreloadApi = {
     ipcRenderer.on(IPC_CHANNELS.REPLAY_STATE_UPDATED, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.REPLAY_STATE_UPDATED, handler);
+    };
+  },
+
+  onUpdateStateUpdated: (listener: (state: UpdateState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: UpdateState) => {
+      listener(state);
+    };
+    ipcRenderer.on(IPC_CHANNELS.UPDATE_STATE_UPDATED, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.UPDATE_STATE_UPDATED, handler);
     };
   },
 };

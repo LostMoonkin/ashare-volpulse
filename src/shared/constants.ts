@@ -261,6 +261,16 @@ export const SETTING_BOSS_KEY = 'shell.bossKey';
 export const SETTING_AUTO_LAUNCH = 'shell.autoLaunch';
 export const SETTING_HUD_MODE = 'shell.hudMode';
 export const SETTING_MONITOR_CONFIG = 'monitor.config';
+export const SETTING_AUTO_CHECK_UPDATE = 'update.autoCheckOnStartup';
+
+/** 应用自动更新 GitHub Release 配置 */
+export const GITHUB_RELEASE_REPO = 'LostMoonkin/ashare-volpulse';
+export const GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_RELEASE_REPO}/releases/latest`;
+export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_RELEASE_REPO}/releases`;
+export const UPDATE_CACHE_DIRNAME = 'updates';
+export const UPDATE_LAST_ERROR_FILENAME = 'last-update-error.json';
+export const UPDATE_SHA256_SUMS_FILENAME = 'SHA256SUMS.txt';
+export const DEFAULT_AUTO_CHECK_UPDATE = true;
 
 /** 可选滚动斜率窗口（分钟） */
 export const ALLOWED_SLOPE_WINDOWS = [3, 5, 10] as const;

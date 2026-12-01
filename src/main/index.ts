@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { app, ipcMain, nativeImage, safeStorage, type NativeImage } from 'electron';
+import { app, ipcMain, nativeImage, safeStorage, shell, type NativeImage } from 'electron';
 import { getShanghaiParts } from '../core/tradingClock';
 import {
   APP_USER_MODEL_ID,
@@ -55,6 +55,7 @@ import { MonitorSettingsStore } from './storage/monitorSettingsStore';
 import { SecretStore } from './storage/secretStore';
 import { WatchlistService } from './storage/watchlistService';
 import { BossKeyManager, TrayManager, getTrayNativeImage } from './tray';
+import { UpdateService, isSafeExternalHttpsUrl } from './updater';
 import {
   ShellSettingsStore,
   WindowManager,
@@ -86,6 +87,7 @@ let alertDispatcher: AlertDispatcher | null = null;
 let scheduler: PollingScheduler | null = null;
 let replayEngine: DayReplayEngine | null = null;
 let interactiveReplayController: InteractiveReplayController | null = null;
+let updateService: UpdateService | null = null;
 let replayCliOptions: ReplayCliOptions | null = null;
 
 let replayCliParseError: string | null = null;
@@ -329,6 +331,8 @@ function createUninstallCleanupContext(): UninstallCleanupContext {
     beforeDatabaseRemoval: () => {
       isCleanupQuitting = true;
       cleanupSuppressAlerts = true;
+      updateService?.dispose();
+      updateService = null;
       windowManager?.prepareForQuit({ skipFlush: true });
       bossKeyManager?.unregister();
       bossKeyManager = null;
@@ -775,6 +779,75 @@ function registerIpcHandlers(): void {
       return { replayState, monitorConfig: next };
     }
   );
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_GET_STATE, () => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.getState();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_CHECK_NOW, async () => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.checkForUpdates({ silent: false });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_SET_AUTO_CHECK, (_event, enabled: boolean) => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.setAutoCheckOnStartup(Boolean(enabled));
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_START_DOWNLOAD, async () => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.startDownload();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_PAUSE_DOWNLOAD, async () => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.pauseDownload();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_CANCEL_DOWNLOAD, async () => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.cancelDownload();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_APPLY_INSTALL, async () => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.applyInstall();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_OPEN_DOWNLOAD_FOLDER, async () => {
+    if (!updateService) return false;
+    return updateService.openDownloadFolder();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_OPEN_EXTERNAL_URL, async (_event, rawUrl: string) => {
+    if (!isSafeExternalHttpsUrl(rawUrl)) {
+      return false;
+    }
+    await shell.openExternal(rawUrl.trim());
+    return true;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.UPDATE_DISMISS_LAST_ERROR, () => {
+    if (!updateService) {
+      throw new Error('UpdateService is not initialized.');
+    }
+    return updateService.dismissLastError();
+  });
 }
 
 async function initServices(): Promise<void> {
@@ -844,6 +917,9 @@ async function initServices(): Promise<void> {
       const latestMarket = replayEngine?.getLatestState() ?? scheduler?.getLatestState();
       if (latestMarket) {
         win.webContents.send(IPC_CHANNELS.MARKET_STATE_UPDATED, latestMarket);
+      }
+      if (updateService) {
+        win.webContents.send(IPC_CHANNELS.UPDATE_STATE_UPDATED, updateService.getState());
       }
     },
   });
@@ -985,6 +1061,41 @@ async function initServices(): Promise<void> {
       windowManager?.sendToDetail(IPC_CHANNELS.REPLAY_STATE_UPDATED, state);
     },
   });
+
+  updateService = new UpdateService({
+    database,
+    currentVersion: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    userDataDir,
+    pid: process.pid,
+    openPath: (targetPath) => shell.openPath(targetPath),
+    showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
+    beforeQuitForUpdate: () => {
+      cleanupSuppressAlerts = true;
+      windowManager?.prepareForQuit({ skipFlush: false });
+      bossKeyManager?.unregister();
+      bossKeyManager = null;
+      trayManager?.destroy();
+      trayManager = null;
+      replayEngine?.stop();
+      replayEngine = null;
+      interactiveReplayController?.dispose();
+      interactiveReplayController = null;
+      scheduler?.stop();
+      scheduler = null;
+      database?.close();
+      database = null;
+    },
+    requestQuit: () => {
+      requestQuit({ skipFlush: true });
+    },
+    onStateChange: (state) => {
+      windowManager?.broadcast(IPC_CHANNELS.UPDATE_STATE_UPDATED, state);
+    },
+  });
 }
 
 if (replayCliParseError) {
@@ -1029,6 +1140,8 @@ if (replayCliParseError) {
             err instanceof Error ? err.message : String(err)
           );
         });
+        // 仅非回放模式下按配置延迟静默检查 GitHub Release（不弹窗、不发通知）
+        updateService?.scheduleStartupCheck();
       }
 
       app.on('activate', () => {
@@ -1044,6 +1157,8 @@ if (replayCliParseError) {
       replayEngine = null;
       interactiveReplayController?.dispose();
       interactiveReplayController = null;
+      updateService?.dispose();
+      updateService = null;
       scheduler?.stop();
       scheduler = null;
       windowManager?.destroyAll();
@@ -1063,6 +1178,8 @@ if (replayCliParseError) {
   });
 
   app.on('will-quit', () => {
+    updateService?.dispose();
+    updateService = null;
     bossKeyManager?.unregister();
     bossKeyManager = null;
     trayManager?.destroy();

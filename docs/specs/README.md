@@ -21,3 +21,4 @@
 | 标准模式悬浮窗拖动缩放 | [标准模式悬浮窗拖动缩放与窗口自适应](hud-resizable-standard-mode.md) | 已确认 |
 | 独立复盘回放控制台 | [独立复盘回放控制台](interactive-replay-console.md) | 已确认 |
 | 应用内全量卸载清理与详情窗任务栏驻留 | [应用内全量卸载清理、文档说明与 Windows 详情窗任务栏驻留](uninstall-cleanup-and-detail-taskbar.md) | 已确认 |
+| 应用内自动更新 | [应用内自动更新（GitHub Release 检查、断点续传与平台更新）](app-auto-update.md) | 已确认 |

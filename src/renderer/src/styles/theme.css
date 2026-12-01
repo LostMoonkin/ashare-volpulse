@@ -1595,3 +1595,221 @@ body,
   font-size: 12px;
   line-height: 1.45;
 }
+
+/* ---------------- 应用自动更新提示条与 Changelog 弹窗 ---------------- */
+.update-banner-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.update-last-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: var(--color-warn-soft);
+  border: 1px solid rgba(210, 153, 34, 0.48);
+  color: #f0c050;
+  font-size: 12px;
+}
+
+.update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: rgba(88, 166, 255, 0.11);
+  border: 1px solid rgba(88, 166, 255, 0.38);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.update-banner-error {
+  background: rgba(248, 81, 73, 0.12);
+  border-color: rgba(248, 81, 73, 0.45);
+}
+
+.update-banner-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.update-banner-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.update-banner-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.update-banner-status {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-banner-sub-error {
+  color: #ffa198;
+  font-size: 11px;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(139, 148, 158, 0.22);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #388bfd, #79c0ff);
+  transition: width 0.16s ease;
+}
+
+.update-progress-fill.indeterminate {
+  animation: update-progress-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes update-progress-pulse {
+  0%,
+  100% {
+    opacity: 0.48;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.changelog-modal-card {
+  width: 640px;
+  max-width: 94vw;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.changelog-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.changelog-body-scroll {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(13, 17, 23, 0.72);
+  border: 1px solid rgba(139, 148, 158, 0.2);
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.changelog-markdown {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+
+.changelog-heading {
+  font-weight: 600;
+  color: #e6edf3;
+  margin: 10px 0 5px 0;
+}
+
+.changelog-heading:first-child {
+  margin-top: 0;
+}
+
+.changelog-h1 {
+  font-size: 15px;
+}
+
+.changelog-h2 {
+  font-size: 14px;
+  border-bottom: 1px solid rgba(139, 148, 158, 0.18);
+  padding-bottom: 3px;
+}
+
+.changelog-h3,
+.changelog-h4 {
+  font-size: 13px;
+  color: #79c0ff;
+}
+
+.changelog-paragraph {
+  margin: 4px 0;
+  color: var(--text-primary);
+}
+
+.changelog-list {
+  margin: 4px 0 8px 0;
+  padding-left: 18px;
+}
+
+.changelog-list li {
+  margin: 3px 0;
+}
+
+.changelog-quote {
+  margin: 6px 0;
+  padding: 4px 10px;
+  border-left: 3px solid rgba(88, 166, 255, 0.5);
+  color: var(--text-secondary);
+  background: rgba(88, 166, 255, 0.06);
+}
+
+.changelog-hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 8px 0;
+}
+
+.changelog-inline-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(139, 148, 158, 0.18);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #a5d6ff;
+}
+
+.changelog-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #58a6ff;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+
+.changelog-link-btn:hover {
+  color: #79c0ff;
+}

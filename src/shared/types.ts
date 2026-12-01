@@ -529,3 +529,69 @@ export interface UninstallCleanupResult {
   scheduledDeferredUserDataCleanup: boolean;
   errors: string[];
 }
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'paused'
+  | 'verifying'
+  | 'ready'
+  | 'extracting'
+  | 'installing'
+  | 'error';
+
+export type UpdatePlatformStrategy = 'win-auto-replace' | 'mac-dmg-open' | 'unsupported';
+
+/** 匹配到的当前平台/架构安装包信息 */
+export interface UpdateAssetInfo {
+  name: string;
+  downloadUrl: string;
+  size: number;
+  sha256: string | null;
+  sha256SumsUrl: string | null;
+}
+
+/** GitHub Release 新版本元信息 */
+export interface ReleaseUpdateInfo {
+  version: string;
+  tagName: string;
+  name: string;
+  body: string;
+  publishedAt: string | null;
+  htmlUrl: string;
+  asset: UpdateAssetInfo | null;
+}
+
+/** 断点续传下载进度 */
+export interface UpdateDownloadProgress {
+  receivedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  bytesPerSecond: number;
+  resumedFromBytes: number;
+}
+
+/** 应用更新全局运行态（主进程同步给渲染进程） */
+export interface UpdateState {
+  currentVersion: string;
+  platform: NodeJS.Platform;
+  arch: string;
+  isDev: boolean;
+  strategy: UpdatePlatformStrategy;
+  autoCheckOnStartup: boolean;
+  phase: UpdatePhase;
+  hasUpdate: boolean;
+  release: ReleaseUpdateInfo | null;
+  progress: UpdateDownloadProgress | null;
+  downloadedFilePath: string | null;
+  lastCheckedAt: number | null;
+  error: string | null;
+  canInstall: boolean;
+  installBlockedReason: string | null;
+  macInstallGuidance: string | null;
+  /** 上一次 Windows 退出替换若失败并回滚，下次启动读取展示 */
+  lastApplyFailureMessage: string | null;
+}

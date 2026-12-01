@@ -8,6 +8,7 @@ import type {
   DetailTab,
   MarketDashboardState,
   MonitorConfig,
+  UpdateState,
   WatchlistItemRow,
 } from '../../../shared/types';
 import {
@@ -31,6 +32,8 @@ import {
   type ReplayLaunchRequest,
 } from './ReplayConsolePanel';
 import { SettingsPanel } from './SettingsPanel';
+import { UpdateBanner } from './UpdateBanner';
+import { UpdateChangelogModal } from './UpdateChangelogModal';
 import { WatchlistPanel } from './WatchlistPanel';
 
 const MANAGED_INDEX_SET = new Set<string>(ALL_INDEX_SYMBOLS);
@@ -49,6 +52,9 @@ export function DetailView() {
   const [pendingCleanupPromptSeq, setPendingCleanupPromptSeq] = useState<number>(0);
   const [bossKeyInput, setBossKeyInput] = useState<string>('Alt+Shift+A');
   const [bossKeyFeedback, setBossKeyFeedback] = useState<BossKeyStatus | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [changelogModalOpen, setChangelogModalOpen] = useState<boolean>(false);
+  const [childModalOpen, setChildModalOpen] = useState<boolean>(false);
   const lastFocusSeqRef = useRef<number>(-1);
   const lastCleanupPromptSeqRef = useRef<number>(0);
   const launchSeqRef = useRef<number>(0);
@@ -83,15 +89,20 @@ export function DetailView() {
   }, []);
 
   const handleModalOpenChange = useCallback((open: boolean) => {
-    modalOpenRef.current = open;
-    void window.api.setDetailModalOpen(open).catch(() => {});
+    setChildModalOpen(open);
   }, []);
 
   useEffect(() => {
-    if (activeTab !== 'watchlist' && activeTab !== 'settings' && modalOpenRef.current) {
-      handleModalOpenChange(false);
+    if (activeTab !== 'watchlist' && activeTab !== 'settings' && childModalOpen) {
+      setChildModalOpen(false);
     }
-  }, [activeTab, handleModalOpenChange]);
+  }, [activeTab, childModalOpen]);
+
+  useEffect(() => {
+    const effectiveOpen = childModalOpen || changelogModalOpen;
+    modalOpenRef.current = effectiveOpen;
+    void window.api.setDetailModalOpen(effectiveOpen).catch(() => {});
+  }, [childModalOpen, changelogModalOpen]);
 
   useEffect(() => {
     loadAlerts(alertScope, activeTradeDate);
@@ -134,6 +145,10 @@ export function DetailView() {
         if (initial) setMarket(initial);
       })
       .catch(() => {});
+    void window.api
+      .getUpdateState()
+      .then(setUpdateState)
+      .catch(() => {});
     loadWatchlist();
 
     const unsubMarket = window.api.onMarketStateUpdated((next) => {
@@ -151,6 +166,12 @@ export function DetailView() {
     });
     const unsubShell = window.api.onShellStateUpdated((next) => applyShellState(next, false));
     const unsubMonitor = window.api.onMonitorConfigUpdated(setMonitorConfig);
+    const unsubUpdate = window.api.onUpdateStateUpdated((next) => {
+      setUpdateState(next);
+      if (!next.hasUpdate || !next.release) {
+        setChangelogModalOpen(false);
+      }
+    });
     const unsubAlert = window.api.onAlertTriggered((payload) => {
       const scope = alertScopeRef.current;
       const tradeDate = activeTradeDateRef.current;
@@ -171,6 +192,7 @@ export function DetailView() {
       unsubMarket();
       unsubShell();
       unsubMonitor();
+      unsubUpdate();
       unsubAlert();
       window.removeEventListener('keydown', onKeyDown);
       if (modalOpenRef.current) {
@@ -261,6 +283,42 @@ export function DetailView() {
 
   const handleCleanupPromptConsumed = useCallback((seq: number) => {
     setPendingCleanupPromptSeq((prev) => (prev === seq ? 0 : prev));
+  }, []);
+
+  const handleCheckUpdates = useCallback(() => {
+    void window.api.checkForUpdates().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleToggleAutoCheckUpdate = useCallback((enabled: boolean) => {
+    void window.api.setAutoCheckUpdate(enabled).then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleStartUpdateDownload = useCallback(() => {
+    void window.api.startUpdateDownload().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handlePauseUpdateDownload = useCallback(() => {
+    void window.api.pauseUpdateDownload().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleCancelUpdateDownload = useCallback(() => {
+    void window.api.cancelUpdateDownload().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleApplyUpdateInstall = useCallback(() => {
+    void window.api.applyUpdateInstall().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleOpenUpdateDownloadFolder = useCallback(() => {
+    void window.api.openUpdateDownloadFolder().catch(() => {});
+  }, []);
+
+  const handleOpenExternalUrl = useCallback((url: string) => {
+    void window.api.openExternalUrl(url).catch(() => {});
+  }, []);
+
+  const handleDismissLastUpdateError = useCallback(() => {
+    void window.api.dismissLastUpdateError().then(setUpdateState).catch(() => {});
   }, []);
 
   const handleMarkAlertRead = useCallback(
@@ -429,6 +487,18 @@ export function DetailView() {
         <main className="detail-body">
           {activeTab === 'chart' && (
             <>
+              <UpdateBanner
+                updateState={updateState}
+                onOpenChangelog={() => setChangelogModalOpen(true)}
+                onStartDownload={handleStartUpdateDownload}
+                onPauseDownload={handlePauseUpdateDownload}
+                onCancelDownload={handleCancelUpdateDownload}
+                onApplyInstall={handleApplyUpdateInstall}
+                onOpenDownloadFolder={handleOpenUpdateDownloadFolder}
+                onOpenReleasePage={handleOpenExternalUrl}
+                onDismissLastError={handleDismissLastUpdateError}
+              />
+
               {/* 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股 */}
               <div className="symbol-pills">
                 <button
@@ -623,6 +693,7 @@ export function DetailView() {
             <SettingsPanel
               shell={shell}
               monitorConfig={monitorConfig}
+              updateState={updateState}
               bossKeyInput={bossKeyInput}
               bossKeyFeedback={bossKeyFeedback}
               cleanupPromptSeq={pendingCleanupPromptSeq}
@@ -632,10 +703,33 @@ export function DetailView() {
               onKeepCurrentBossKey={handleKeepCurrentBossKey}
               onMonitorConfigUpdated={(next) => setMonitorConfig(next)}
               onModalOpenChange={handleModalOpenChange}
+              onOpenUpdateChangelog={() => setChangelogModalOpen(true)}
+              onCheckUpdates={handleCheckUpdates}
+              onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}
+              onStartUpdateDownload={handleStartUpdateDownload}
+              onPauseUpdateDownload={handlePauseUpdateDownload}
+              onCancelUpdateDownload={handleCancelUpdateDownload}
+              onApplyUpdateInstall={handleApplyUpdateInstall}
+              onOpenUpdateDownloadFolder={handleOpenUpdateDownloadFolder}
+              onOpenExternalUrl={handleOpenExternalUrl}
+              onDismissLastUpdateError={handleDismissLastUpdateError}
             />
           )}
         </main>
       </div>
+
+      {changelogModalOpen && updateState?.release && (
+        <UpdateChangelogModal
+          updateState={updateState}
+          onClose={() => setChangelogModalOpen(false)}
+          onStartDownload={handleStartUpdateDownload}
+          onPauseDownload={handlePauseUpdateDownload}
+          onCancelDownload={handleCancelUpdateDownload}
+          onApplyInstall={handleApplyUpdateInstall}
+          onOpenDownloadFolder={handleOpenUpdateDownloadFolder}
+          onOpenExternalUrl={handleOpenExternalUrl}
+        />
+      )}
     </div>
   );
 }

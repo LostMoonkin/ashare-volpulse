@@ -20,6 +20,7 @@ import type {
   TickerSearchResult,
   UninstallCleanupPreview,
   UninstallCleanupResult,
+  UpdateState,
   WatchlistAddInput,
   WatchlistItemRow,
   WatchlistUpdateInput,
@@ -79,6 +80,17 @@ export const IPC_CHANNELS = {
   REPLAY_RESET_PARAMS: 'replay:reset-params',
   REPLAY_APPLY_PARAMS_TO_LIVE: 'replay:apply-params-to-live',
   REPLAY_STATE_UPDATED: 'replay:state-updated',
+  UPDATE_GET_STATE: 'update:get-state',
+  UPDATE_CHECK_NOW: 'update:check-now',
+  UPDATE_SET_AUTO_CHECK: 'update:set-auto-check',
+  UPDATE_START_DOWNLOAD: 'update:start-download',
+  UPDATE_PAUSE_DOWNLOAD: 'update:pause-download',
+  UPDATE_CANCEL_DOWNLOAD: 'update:cancel-download',
+  UPDATE_APPLY_INSTALL: 'update:apply-install',
+  UPDATE_OPEN_DOWNLOAD_FOLDER: 'update:open-download-folder',
+  UPDATE_OPEN_EXTERNAL_URL: 'update:open-external-url',
+  UPDATE_DISMISS_LAST_ERROR: 'update:dismiss-last-error',
+  UPDATE_STATE_UPDATED: 'update:state-updated',
 } as const;
 
 /** 通过 contextBridge 暴露给渲染进程的严格类型化 API */
@@ -130,9 +142,20 @@ export interface PreloadApi {
   updateReplayParams(patch: Partial<ReplayMonitorParams>): Promise<ReplaySessionState>;
   resetReplayParams(): Promise<ReplaySessionState>;
   applyReplayParamsToLive(): Promise<ReplayApplyParamsResult>;
+  getUpdateState(): Promise<UpdateState>;
+  checkForUpdates(): Promise<UpdateState>;
+  setAutoCheckUpdate(enabled: boolean): Promise<UpdateState>;
+  startUpdateDownload(): Promise<UpdateState>;
+  pauseUpdateDownload(): Promise<UpdateState>;
+  cancelUpdateDownload(): Promise<UpdateState>;
+  applyUpdateInstall(): Promise<UpdateState>;
+  openUpdateDownloadFolder(): Promise<boolean>;
+  openExternalUrl(url: string): Promise<boolean>;
+  dismissLastUpdateError(): Promise<UpdateState>;
   onMarketStateUpdated(listener: (state: MarketDashboardState) => void): () => void;
   onAlertTriggered(listener: (event: AlertDispatchPayload) => void): () => void;
   onShellStateUpdated(listener: (state: DesktopShellState) => void): () => void;
   onMonitorConfigUpdated(listener: (config: MonitorConfig) => void): () => void;
   onReplayStateUpdated(listener: (state: ReplaySessionState) => void): () => void;
+  onUpdateStateUpdated(listener: (state: UpdateState) => void): () => void;
 }
