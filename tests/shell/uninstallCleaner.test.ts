@@ -355,47 +355,55 @@ describe('uninstallCleaner pure matchers and safety guards', () => {
   });
 });
 
+function createVirtualFs(initialEntries: Array<[string, Buffer | string]>) {
+  const store = new Map<string, Buffer>(
+    initialEntries.map(([k, v]) => [k, Buffer.isBuffer(v) ? v : Buffer.from(v)])
+  );
+  return {
+    store,
+    fsOps: {
+      existsSync: (p: string) => store.has(p),
+      readFileSync: (p: string) => {
+        const b = store.get(p);
+        if (!b) throw new Error(`ENOENT: ${p}`);
+        return b;
+      },
+      unlinkSync: (p: string) => {
+        store.delete(p);
+      },
+    },
+  };
+}
+
 describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
   it('cleans Windows shortcut, owned registry keys, handles already-removed Run entry idempotently, and preserves hithink-finance credentials', async () => {
-    const sandboxRoot = makeTempDir('volpulse-win-cleanup-');
-    const appDataDir = path.join(sandboxRoot, 'Roaming');
-    const userDataDir = path.join(appDataDir, 'ashare-volpulse');
-    const hithinkDir = path.join(appDataDir, 'hithink-finance');
-    const legacyDir = path.join(appDataDir, 'a-share-monitor');
-    const startMenuPrograms = path.join(
-      appDataDir,
-      'Microsoft',
-      'Windows',
-      'Start Menu',
-      'Programs'
-    );
-    fs.mkdirSync(userDataDir, { recursive: true });
-    fs.mkdirSync(hithinkDir, { recursive: true });
-    fs.mkdirSync(legacyDir, { recursive: true });
-    fs.mkdirSync(startMenuPrograms, { recursive: true });
+    const homeDir = 'C:\\Users\\alice';
+    const appDataDir = 'C:\\Users\\alice\\AppData\\Roaming';
+    const userDataDir = `${appDataDir}\\ashare-volpulse`;
+    const dbPath = `${userDataDir}\\${DATABASE_FILENAME}`;
+    const keyPath = `${userDataDir}\\${ENCRYPTED_KEY_FILENAME}`;
+    const globalCredPath = `${appDataDir}\\hithink-finance\\credentials.env`;
+    const legacyDbPath = `${appDataDir}\\a-share-monitor\\a-share-monitor.sqlite`;
+    const shortcutPath = `${appDataDir}\\Microsoft\\Windows\\Start Menu\\Programs\\${APP_START_MENU_SHORTCUT_FILENAME}`;
 
-    const dbPath = path.join(userDataDir, DATABASE_FILENAME);
-    fs.writeFileSync(dbPath, 'sqlite-bytes');
-    fs.writeFileSync(`${dbPath}-wal`, 'wal-bytes');
-    fs.writeFileSync(`${dbPath}-shm`, 'shm-bytes');
-    const keyPath = path.join(userDataDir, ENCRYPTED_KEY_FILENAME);
-    fs.writeFileSync(keyPath, 'enc-key');
-
-    const globalCredPath = path.join(hithinkDir, 'credentials.env');
-    fs.writeFileSync(globalCredPath, 'HITHINK_FINANCE_API_KEY=keep-me');
-    const legacyDbPath = path.join(legacyDir, 'a-share-monitor.sqlite');
-    fs.writeFileSync(legacyDbPath, 'legacy-keep');
-
-    const shortcutPath = path.join(startMenuPrograms, APP_START_MENU_SHORTCUT_FILENAME);
-    fs.writeFileSync(
-      shortcutPath,
-      buildMockShortcutBuffer({
-        aumid: APP_USER_MODEL_ID,
-        clsid: '{0684FBCC-C600-4C95-9EA7-74CE22ECED4E}',
-        targetText: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
-        oddOffset: true,
-      })
-    );
+    const { store: virtualFiles, fsOps } = createVirtualFs([
+      [userDataDir, Buffer.alloc(0)],
+      [dbPath, 'sqlite-bytes'],
+      [`${dbPath}-wal`, 'wal-bytes'],
+      [`${dbPath}-shm`, 'shm-bytes'],
+      [keyPath, 'enc-key'],
+      [globalCredPath, 'HITHINK_FINANCE_API_KEY=keep-me'],
+      [legacyDbPath, 'legacy-keep'],
+      [
+        shortcutPath,
+        buildMockShortcutBuffer({
+          aumid: APP_USER_MODEL_ID,
+          clsid: '{0684FBCC-C600-4C95-9EA7-74CE22ECED4E}',
+          targetText: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
+          oddOffset: true,
+        }),
+      ],
+    ]);
 
     const { adapter, deletedKeys, deletedRunValues, runs } = createFakeRegistry({
       activators: [
@@ -443,9 +451,10 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
       execPath: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
       pid: 12345,
       appDataDir,
-      homeDir: sandboxRoot,
+      homeDir,
       autoLaunchEnabled: true,
       registry: adapter,
+      fsOps,
       disableAutoLaunch,
       beforeExternalCleanup,
       onExternalCleanupAborted,
@@ -476,11 +485,11 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
     expect(onExternalCleanupAborted).not.toHaveBeenCalled();
     expect(disableAutoLaunch).toHaveBeenCalledTimes(1);
 
-    expect(fs.existsSync(shortcutPath)).toBe(false);
-    expect(fs.existsSync(dbPath)).toBe(false);
-    expect(fs.existsSync(`${dbPath}-wal`)).toBe(false);
-    expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
-    expect(fs.existsSync(keyPath)).toBe(false);
+    expect(virtualFiles.has(shortcutPath)).toBe(false);
+    expect(virtualFiles.has(dbPath)).toBe(false);
+    expect(virtualFiles.has(`${dbPath}-wal`)).toBe(false);
+    expect(virtualFiles.has(`${dbPath}-shm`)).toBe(false);
+    expect(virtualFiles.has(keyPath)).toBe(false);
     expect(deletedKeys).toContain('HKCU\\Software\\Classes\\CLSID\\{0684FBCC-C600-4C95-9EA7-74CE22ECED4E}');
     expect(deletedKeys).toContain(`HKCU\\Software\\Classes\\AppUserModelId\\${APP_USER_MODEL_ID}`);
     expect(deletedKeys).not.toContain('HKCU\\Software\\Classes\\CLSID\\{99999999-9999-9999-9999-999999999999}');
@@ -491,8 +500,8 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
     expect(spawned[0].command).toBe('powershell.exe');
 
     // 全局 credentials.env 与未纳管的旧目录完好无损
-    expect(fs.existsSync(globalCredPath)).toBe(true);
-    expect(fs.existsSync(legacyDbPath)).toBe(true);
+    expect(virtualFiles.has(globalCredPath)).toBe(true);
+    expect(virtualFiles.has(legacyDbPath)).toBe(true);
   });
 
   it('supports macOS full cleanup (disables login item, deletes SQLite/key, schedules /bin/sh userData removal) and exposes isDev flag', async () => {
@@ -502,25 +511,13 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
     const keyPath = `${userDataDir}/${ENCRYPTED_KEY_FILENAME}`;
     const globalCredPath = '/Users/alice/Library/Application Support/hithink-finance/credentials.env';
 
-    const virtualFiles = new Map<string, Buffer>([
+    const { store: virtualFiles, fsOps } = createVirtualFs([
       [userDataDir, Buffer.alloc(0)],
-      [dbPath, Buffer.from('mac-sqlite')],
-      [walPath, Buffer.from('mac-wal')],
-      [keyPath, Buffer.from('mac-key')],
-      [globalCredPath, Buffer.from('keep-cred')],
+      [dbPath, 'mac-sqlite'],
+      [walPath, 'mac-wal'],
+      [keyPath, 'mac-key'],
+      [globalCredPath, 'keep-cred'],
     ]);
-
-    const fsOps = {
-      existsSync: (p: string) => virtualFiles.has(p),
-      readFileSync: (p: string) => {
-        const b = virtualFiles.get(p);
-        if (!b) throw new Error(`ENOENT: ${p}`);
-        return b;
-      },
-      unlinkSync: (p: string) => {
-        virtualFiles.delete(p);
-      },
-    };
 
     const disableAutoLaunch = vi.fn(() => true);
     const spawned: DeferredRemoveCommand[] = [];
@@ -561,12 +558,14 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
   });
 
   it('aborts safely before closing DB or spawning deferred deletion when stage-1 registry cleanup fails', async () => {
-    const sandboxRoot = makeTempDir('volpulse-err-cleanup-');
-    const appDataDir = path.join(sandboxRoot, 'Roaming');
-    const userDataDir = path.join(appDataDir, 'ashare-volpulse');
-    fs.mkdirSync(userDataDir, { recursive: true });
-    const dbPath = path.join(userDataDir, DATABASE_FILENAME);
-    fs.writeFileSync(dbPath, 'must-survive-stage1-error');
+    const homeDir = 'C:\\Users\\alice';
+    const appDataDir = 'C:\\Users\\alice\\AppData\\Roaming';
+    const userDataDir = `${appDataDir}\\ashare-volpulse`;
+    const dbPath = `${userDataDir}\\${DATABASE_FILENAME}`;
+    const { store: virtualFiles, fsOps } = createVirtualFs([
+      [userDataDir, Buffer.alloc(0)],
+      [dbPath, 'must-survive-stage1-error'],
+    ]);
 
     const targetClsidKey = 'HKCU\\Software\\Classes\\CLSID\\{0684FBCC-C600-4C95-9EA7-74CE22ECED4E}';
     const { adapter } = createFakeRegistry({
@@ -592,8 +591,9 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
       execPath: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
       pid: 2222,
       appDataDir,
-      homeDir: sandboxRoot,
+      homeDir,
       registry: adapter,
+      fsOps,
       disableAutoLaunch: vi.fn(() => true),
       beforeExternalCleanup: vi.fn(),
       onExternalCleanupAborted,
@@ -610,14 +610,13 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
     expect(beforeDatabaseRemoval).not.toHaveBeenCalled();
     expect(spawnDeferred).not.toHaveBeenCalled();
     expect(onExternalCleanupAborted).toHaveBeenCalledTimes(1);
-    expect(fs.existsSync(dbPath)).toBe(true);
+    expect(virtualFiles.has(dbPath)).toBe(true);
   });
 
   it('surfaces registry scan errors in preview instead of silently pretending nothing exists', async () => {
-    const sandboxRoot = makeTempDir('volpulse-scan-err-');
-    const appDataDir = path.join(sandboxRoot, 'Roaming');
-    const userDataDir = path.join(appDataDir, 'ashare-volpulse');
-    fs.mkdirSync(userDataDir, { recursive: true });
+    const appDataDir = 'C:\\Users\\alice\\AppData\\Roaming';
+    const userDataDir = `${appDataDir}\\ashare-volpulse`;
+    const { fsOps } = createVirtualFs([[userDataDir, Buffer.alloc(0)]]);
 
     const { adapter } = createFakeRegistry({ failOnScan: true });
     await expect(
@@ -628,9 +627,57 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
         execPath: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
         pid: 3333,
         appDataDir,
-        homeDir: sandboxRoot,
+        homeDir: 'C:\\Users\\alice',
         registry: adapter,
+        fsOps,
       })
     ).rejects.toThrow('PowerShell registry scan failed');
+  });
+
+  it('removes real SQLite/WAL/SHM and encrypted key files on the host filesystem using default fsOps', async () => {
+    const sandboxRoot = makeTempDir('volpulse-host-fs-');
+    const appDataDir = path.join(sandboxRoot, 'AppData');
+    const userDataDir = path.join(appDataDir, 'ashare-volpulse');
+    const hithinkDir = path.join(appDataDir, 'hithink-finance');
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(hithinkDir, { recursive: true });
+
+    const dbPath = path.join(userDataDir, DATABASE_FILENAME);
+    fs.writeFileSync(dbPath, 'real-sqlite');
+    fs.writeFileSync(`${dbPath}-wal`, 'real-wal');
+    fs.writeFileSync(`${dbPath}-shm`, 'real-shm');
+    const keyPath = path.join(userDataDir, ENCRYPTED_KEY_FILENAME);
+    fs.writeFileSync(keyPath, 'real-enc-key');
+    const globalCredPath = path.join(hithinkDir, 'credentials.env');
+    fs.writeFileSync(globalCredPath, 'KEEP=1');
+
+    const { adapter } = createFakeRegistry();
+    const spawned: DeferredRemoveCommand[] = [];
+    const res = await executeUninstallCleanup({
+      platform: process.platform,
+      isPackaged: true,
+      userDataDir,
+      execPath:
+        process.platform === 'win32'
+          ? `D:\\Release\\${APP_WINDOWS_EXE_NAME}`
+          : '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
+      pid: process.pid,
+      appDataDir,
+      homeDir: sandboxRoot,
+      registry: adapter,
+      disableAutoLaunch: vi.fn(() => true),
+      beforeExternalCleanup: vi.fn(),
+      beforeDatabaseRemoval: vi.fn(),
+      spawnDeferred: (cmd) => spawned.push(cmd),
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.willQuit).toBe(true);
+    expect(fs.existsSync(dbPath)).toBe(false);
+    expect(fs.existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
+    expect(fs.existsSync(keyPath)).toBe(false);
+    expect(fs.existsSync(globalCredPath)).toBe(true);
+    expect(spawned).toHaveLength(1);
   });
 });
