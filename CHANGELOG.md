@@ -2,6 +2,21 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- 新增跨平台（Windows / macOS）应用内自动更新能力（基于 GitHub Release 检查、断点续传下载与 SHA-256 完整性校验）：
+  - **静默检查与设置控制**：应用启动后默认后台静默检查最新正式 GitHub Release（不弹窗、不发系统通知），设置页新增「应用更新」区块，支持开关「启动时自动检查更新」与手动「检查更新」。
+  - **非打扰更新提示条与 Changelog 弹窗**：检测到新版本后仅在详情浮层「分时能量」主视图与「设置」页顶部展示紧凑更新提示条，支持弹窗安全渲染该版本 Release Notes（支持 `Esc` 仅关闭弹窗与 `https://` 外链系统浏览器打开）。
+  - **断点续传下载与校验**：按平台与架构匹配 `win-x64.zip` / `mac-arm64.dmg` / `mac-x64.dmg` 资产，支持暂停、断网恢复及重启应用后通过 HTTP `Range` / `If-Range` 续传，下载完成后自动比对同版本 `SHA256SUMS.txt`，校验失败自动清理并报错。
+  - **平台安装闭环**：Windows 支持退出前预解压校验核心文件与目录权限，退出后由独立脚本备份替换并自动拉起新版（替换中途失败自动回滚，绝不触碰 SQLite/配置等用户数据）；macOS 支持下载校验后一键打开对应 `.dmg` 引导拖入 `/Applications` 覆盖安装。
+- 新增全分支 CI 单测门禁工作流 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：覆盖所有分支 `push` 与合入 `main` 的 `pull_request`，在 `windows-latest` 与 `macos-latest` 双端执行 `typecheck` + `test` + `build`，并通过统一汇总 Job `Unit Test Gate` 支撑 `main` 分支保护拒绝合并策略。
+- 增强 GitHub Issue Bot CLI（[`scripts/github-issue-bot.mjs`](scripts/github-issue-bot.mjs)）：新增 `close`（支持 `--reason completed|not_planned`、`--dry-run`）与 `reopen` 子命令及对应单元测试。
+
+### Docs & Specs
+- 新增应用内自动更新轻量规范 [`docs/specs/app-auto-update.md`](docs/specs/app-auto-update.md) 并登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`docs/GITHUB_ISSUE_BOT.md`](docs/GITHUB_ISSUE_BOT.md) 补充 `close` / `reopen` 命令用法与 Windows PowerShell 参数传递提示。
+
 ## [0.1.8] - 2026-12-01
 
 ### Added
