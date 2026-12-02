@@ -142,12 +142,14 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     expect(decoded).toBe(script);
   });
 
-  it('restores all remaining backup files even when one file in installDir is exclusively locked', async () => {
+  it('restores all remaining backup files even when one file in installDir is exclusively locked (including 8.3 short paths)', async () => {
     if (process.platform !== 'win32') return;
 
     const root = createTempDir();
-    const installDir = path.join(root, 'install');
-    const backupDir = path.join(root, 'backup');
+    // 使用较长目录名以便在支持 8.3 短路径的卷上覆盖 RUNNER~1 一类短路径场景
+    const nestedRoot = path.join(root, 'longdirectoryname_rollback_case_12345');
+    const installDir = path.join(nestedRoot, 'install');
+    const backupDir = path.join(nestedRoot, 'backup');
     fs.mkdirSync(path.join(installDir, 'resources'), { recursive: true });
     fs.mkdirSync(path.join(backupDir, 'resources'), { recursive: true });
 
@@ -163,11 +165,11 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     const fullScript = buildWindowsSwapScript({
       pid: 999999,
       installDir,
-      stagingPayloadDir: path.join(root, 'staging'),
+      stagingPayloadDir: path.join(nestedRoot, 'staging'),
       exeName: 'z_app.exe',
       backupDir,
-      cleanupDir: path.join(root, 'cleanup'),
-      errorReportPath: path.join(root, 'err.json'),
+      cleanupDir: path.join(nestedRoot, 'cleanup'),
+      errorReportPath: path.join(nestedRoot, 'err.json'),
       targetVersion: '0.1.9',
     });
     const fnMatch = /function Restore-FromBackup[\s\S]*?\n\}/.exec(fullScript);
@@ -180,9 +182,15 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     const testPs = [
       "$ErrorActionPreference = 'Stop'",
       fnMatch![0],
+      `$backupArg = '${escapedBackup}'`,
+      'try {',
+      '  $fso = New-Object -ComObject Scripting.FileSystemObject',
+      '  $shortBackup = $fso.GetFolder($backupArg).ShortPath',
+      '  if ($shortBackup) { $backupArg = $shortBackup }',
+      '} catch {}',
       `$fs = [System.IO.File]::Open('${lockedPath}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)`,
       'try {',
-      `  Restore-FromBackup '${escapedBackup}' '${escapedInstall}'`,
+      `  Restore-FromBackup $backupArg '${escapedInstall}'`,
       '} finally {',
       '  $fs.Dispose()',
       '}',

@@ -46,6 +46,7 @@ function createReleaseJson(version: string, winSize: number, macSize: number) {
 }
 
 describe('UpdateService end-to-end state machine & persistence', () => {
+  const MOCK_WIN_EXEC_PATH = 'D:\\Apps\\ashare-volpulse\\A股能量看板.exe';
   const tempDirs: string[] = [];
   const dbs: AppDatabase[] = [];
 
@@ -53,12 +54,10 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashare-update-svc-'));
     tempDirs.push(root);
     const userDataDir = path.join(root, 'userData');
-    const installDir = path.join(root, 'appDir');
     fs.mkdirSync(userDataDir, { recursive: true });
-    fs.mkdirSync(installDir, { recursive: true });
     const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
     dbs.push(db);
-    return { root, userDataDir, installDir, db };
+    return { root, userDataDir, db };
   }
 
   afterEach(() => {
@@ -72,7 +71,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
   });
 
   it('persists autoCheckOnStartup setting in SQLite and respects disabled startup check', async () => {
-    const { userDataDir, installDir, db } = createEnv();
+    const { userDataDir, db } = createEnv();
     const fetchSpy = vi.fn<FetchLike>(async () => new Response('{}', { status: 404 }));
 
     const svc1 = new UpdateService({
@@ -81,7 +80,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
-      execPath: path.join(installDir, 'A股能量看板.exe'),
+      execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
       pid: 1234,
       startupDelayMs: 10,
@@ -99,7 +98,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
-      execPath: path.join(installDir, 'A股能量看板.exe'),
+      execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
       pid: 1234,
       startupDelayMs: 5,
@@ -116,7 +115,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
   });
 
   it('completes Windows check -> manual download -> SHA-256 verify -> extract & detached swap -> quit', async () => {
-    const { userDataDir, installDir, db } = createEnv();
+    const { userDataDir, db } = createEnv();
     const zipBytes = Buffer.from('FAKE_ZIP_CONTENT_FOR_V019'.repeat(100));
     const zipSha = sha256Hex(zipBytes);
     const releaseJson = createReleaseJson('0.1.9', zipBytes.length, 5000);
@@ -158,7 +157,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
-      execPath: path.join(installDir, 'A股能量看板.exe'),
+      execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
       pid: 9876,
       fetchImpl: fetchMock,
@@ -207,7 +206,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
   });
 
   it('aborts cleanly if cancelled/paused while fetching SHA256SUMS.txt without starting download', async () => {
-    const { userDataDir, installDir, db } = createEnv();
+    const { userDataDir, db } = createEnv();
     const releaseJson = createReleaseJson('0.1.9', 2048, 2048);
     let zipRequested = false;
 
@@ -238,7 +237,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
-      execPath: path.join(installDir, 'A股能量看板.exe'),
+      execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
       pid: 4444,
       fetchImpl: fetchMock,
@@ -258,7 +257,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
   });
 
   it('keeps database/app intact when detached spawn fails and handles ETag 304 for prerelease/null cache', async () => {
-    const { userDataDir, installDir, db } = createEnv();
+    const { userDataDir, db } = createEnv();
     const zipBytes = Buffer.from('READY_ZIP_BYTES'.repeat(50));
     const zipSha = sha256Hex(zipBytes);
     const releaseJson = createReleaseJson('0.1.9', zipBytes.length, 5000);
@@ -270,7 +269,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
-      execPath: path.join(installDir, 'A股能量看板.exe'),
+      execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
       pid: 5555,
       skipInstallWriteProbeForTest: true,
@@ -302,7 +301,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
-      execPath: path.join(installDir, 'A股能量看板.exe'),
+      execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
       pid: 6666,
       skipInstallWriteProbeForTest: true,
@@ -442,7 +441,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
   });
 
   it('loads and dismisses previous Windows apply rollback error report', () => {
-    const { userDataDir, installDir, db } = createEnv();
+    const { userDataDir, db } = createEnv();
     const errPath = path.join(userDataDir, UPDATE_CACHE_DIRNAME, UPDATE_LAST_ERROR_FILENAME);
     fs.mkdirSync(path.dirname(errPath), { recursive: true });
     fs.writeFileSync(
@@ -457,7 +456,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
-      execPath: path.join(installDir, 'A股能量看板.exe'),
+      execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
       pid: 3333,
       skipInstallWriteProbeForTest: true,
