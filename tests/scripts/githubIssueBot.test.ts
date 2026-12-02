@@ -19,6 +19,7 @@ import {
   removeIssueLabel,
   resolveConfig,
   sanitizeErrorMessage,
+  updateIssueState,
 } from '../../scripts/github-issue-bot.mjs';
 
 function decodeBase64UrlJson(segment: string): Record<string, unknown> {
@@ -285,7 +286,7 @@ describe('github-issue-bot', () => {
       if (pathname.endsWith('/issues/99/comments')) {
         return createMockResponse(200, []);
       }
-      if (pathname.endsWith('/issues/11')) {
+      if (pathname.endsWith('/issues/11') && method === 'GET') {
         return createMockResponse(200, {
           number: 11,
           title: '盘中斜率展示建议',
@@ -296,6 +297,20 @@ describe('github-issue-bot', () => {
           body: '正文内容',
           created_at: '2026-11-28T08:00:00Z',
           updated_at: '2026-11-28T08:10:00Z',
+          html_url: 'https://github.com/LostMoonkin/ashare-volpulse/issues/11',
+        });
+      }
+      if (pathname.endsWith('/issues/11') && method === 'PATCH') {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as {
+          state?: string;
+          state_reason?: string;
+        };
+        return createMockResponse(200, {
+          number: 11,
+          title: '盘中斜率展示建议',
+          state: payload.state ?? 'closed',
+          state_reason: payload.state_reason ?? 'completed',
+          updated_at: '2026-11-28T08:30:00Z',
           html_url: 'https://github.com/LostMoonkin/ashare-volpulse/issues/11',
         });
       }
@@ -419,6 +434,47 @@ describe('github-issue-bot', () => {
     });
     expect(afterRemove).toEqual(['enhancement']);
 
+    const closedNotPlanned = await updateIssueState({
+      token: tokenRes.token,
+      owner: 'LostMoonkin',
+      repo: 'ashare-volpulse',
+      issueNumber: 11,
+      state: 'closed',
+      stateReason: 'not_planned',
+      fetchImpl: mockFetch,
+    });
+    expect(closedNotPlanned).toMatchObject({
+      number: 11,
+      state: 'closed',
+      stateReason: 'not_planned',
+    });
+
+    const reopened = await updateIssueState({
+      token: tokenRes.token,
+      owner: 'LostMoonkin',
+      repo: 'ashare-volpulse',
+      issueNumber: 11,
+      state: 'open',
+      fetchImpl: mockFetch,
+    });
+    expect(reopened).toMatchObject({
+      number: 11,
+      state: 'open',
+      stateReason: 'reopened',
+    });
+
+    await expect(
+      updateIssueState({
+        token: tokenRes.token,
+        owner: 'LostMoonkin',
+        repo: 'ashare-volpulse',
+        issueNumber: 11,
+        state: 'closed',
+        stateReason: 'invalid',
+        fetchImpl: mockFetch,
+      }),
+    ).rejects.toThrow(/关闭原因/);
+
     const failingFetch: typeof fetch = async () =>
       createMockResponse(401, {
         message: `Bad token ghs_secret_install_token_123456 and jwt eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxIn0.c2lnbmF0dXJl ${privateKey}`,
@@ -465,6 +521,25 @@ describe('github-issue-bot', () => {
     expect(() => parseCliArgs(['reply', '5', '--body', 'a', '--body-file', 'b'])).toThrow(
       /只能指定/,
     );
+    expect(parseCliArgs(['close', '1'])).toMatchObject({
+      command: 'close',
+      issueNumber: 1,
+      reason: 'completed',
+      dryRun: false,
+    });
+    expect(parseCliArgs(['close', '3', '--reason', 'not_planned', '--dry-run'])).toMatchObject({
+      command: 'close',
+      issueNumber: 3,
+      reason: 'not_planned',
+      dryRun: true,
+    });
+    expect(() => parseCliArgs(['close', '3', '--reason', 'duplicate'])).toThrow(/--reason/);
+    expect(parseCliArgs(['reopen', '3', '--dry-run'])).toMatchObject({
+      command: 'reopen',
+      issueNumber: 3,
+      dryRun: true,
+    });
+    expect(() => parseCliArgs(['reopen', '3', '--reason', 'completed'])).toThrow(/不支持 --reason/);
     expect(() => parseCliArgs(['unknown-cmd'])).toThrow(/未知子命令/);
 
     const scriptPath = resolve('scripts/github-issue-bot.mjs');
@@ -474,6 +549,8 @@ describe('github-issue-bot', () => {
     expect(helpOut).toContain('whoami');
     expect(helpOut).toContain('list');
     expect(helpOut).toContain('reply');
+    expect(helpOut).toContain('close');
+    expect(helpOut).toContain('reopen');
 
     expect(() =>
       execFileSync(process.execPath, [scriptPath, 'whoami', '--config', 'not-found-bot.json'], {

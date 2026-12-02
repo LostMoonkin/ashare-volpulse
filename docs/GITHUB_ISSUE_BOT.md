@@ -104,6 +104,20 @@ npm run bot:issues -- label 12 --add triage
 npm run bot:issues -- label 12 --remove triage
 ```
 
+### 3.6 关闭与重新打开 Issue
+
+```bash
+# 预检关闭（默认 reason 为 completed，也支持 not_planned）
+node scripts/github-issue-bot.mjs close 12 --reason completed --dry-run
+node scripts/github-issue-bot.mjs close 12 --reason not_planned
+
+# 重新打开 Issue
+node scripts/github-issue-bot.mjs reopen 12 --dry-run
+node scripts/github-issue-bot.mjs reopen 12
+```
+
+> **Windows PowerShell 提示**：PowerShell 会将 `npm run bot:issues -- ...` 中的 `--` 吞掉，导致子命令带有 `--state` / `--reason` 等选项时被 `npm` 拦截；传入子命令选项时建议直接执行 `node scripts/github-issue-bot.mjs ...`。
+
 ---
 
 ## 4. Agent 巡检与回复 SOP

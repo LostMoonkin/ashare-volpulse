@@ -15,6 +15,7 @@ const PLACEHOLDER_PATTERN = /<YOUR_[^>]*>/i;
 const WINDOWS_ABS_PATH_PATTERN = /^[A-Za-z]:[\\/]/;
 const REPO_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
 const ALLOWED_ISSUE_STATES = new Set(['open', 'closed', 'all']);
+const ALLOWED_CLOSE_REASONS = new Set(['completed', 'not_planned']);
 
 /**
  * 将字符串或 Buffer 编码为 RFC 7515 base64url 字符串。
@@ -726,6 +727,59 @@ export async function removeIssueLabel({
   return [];
 }
 
+/**
+ * 更新指定 Issue 的开关状态（closed / open）及关闭原因（completed / not_planned / reopened）。
+ */
+export async function updateIssueState({
+  token,
+  owner,
+  repo,
+  issueNumber,
+  state,
+  stateReason,
+  apiBaseUrl = DEFAULT_API_BASE_URL,
+  fetchImpl,
+}) {
+  const num = assertPositiveIssueNumber(issueNumber);
+  if (state !== 'open' && state !== 'closed') {
+    throw new Error(`无效的目标状态 "${state}"，仅支持 open 或 closed。`);
+  }
+
+  let normalizedReason;
+  if (state === 'closed') {
+    normalizedReason = stateReason ? String(stateReason).trim() : 'completed';
+    if (!ALLOWED_CLOSE_REASONS.has(normalizedReason)) {
+      throw new Error(
+        `无效的关闭原因 "${normalizedReason}"，仅支持 completed 或 not_planned。`,
+      );
+    }
+  } else {
+    normalizedReason = 'reopened';
+  }
+
+  const baseUrl = trimTrailingSlash(apiBaseUrl);
+  const data = await githubRequest({
+    url: `${baseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${num}`,
+    method: 'PATCH',
+    authHeader: `Bearer ${token}`,
+    body: {
+      state,
+      state_reason: normalizedReason,
+    },
+    fetchImpl,
+    secrets: [token],
+  });
+
+  return {
+    number: Number(data?.number ?? num),
+    title: String(data?.title ?? ''),
+    state: String(data?.state ?? state),
+    stateReason: String(data?.state_reason ?? normalizedReason),
+    htmlUrl: String(data?.html_url ?? ''),
+    updatedAt: String(data?.updated_at ?? ''),
+  };
+}
+
 function readNextValue(argv, index, flagName) {
   if (index + 1 >= argv.length) {
     throw new Error(`参数 ${flagName} 缺少对应的值。`);
@@ -775,6 +829,7 @@ export function parseCliArgs(argv = []) {
     stdin: false,
     addLabels: [],
     removeLabel: '',
+    reason: '',
   };
 
   const positionals = [];
@@ -821,6 +876,9 @@ export function parseCliArgs(argv = []) {
       i += 1;
     } else if (arg === '--remove') {
       result.removeLabel = readNextValue(rest, i, arg).trim();
+      i += 1;
+    } else if (arg === '--reason') {
+      result.reason = readNextValue(rest, i, arg).trim();
       i += 1;
     } else if (arg.startsWith('-')) {
       throw new Error(`未知参数：${arg}`);
@@ -883,6 +941,30 @@ export function parseCliArgs(argv = []) {
     return result;
   }
 
+  if (command === 'close') {
+    if (positionals.length !== 1) {
+      throw new Error('close 命令需要且仅需要一个 <issue-number> 参数。');
+    }
+    result.issueNumber = parseIssueNumberArg(positionals[0], 'close');
+    const reason = result.reason || 'completed';
+    if (!ALLOWED_CLOSE_REASONS.has(reason)) {
+      throw new Error(`无效的 --reason "${reason}"，仅支持 completed 或 not_planned。`);
+    }
+    result.reason = reason;
+    return result;
+  }
+
+  if (command === 'reopen') {
+    if (positionals.length !== 1) {
+      throw new Error('reopen 命令需要且仅需要一个 <issue-number> 参数。');
+    }
+    if (result.reason) {
+      throw new Error('reopen 命令不支持 --reason 参数。');
+    }
+    result.issueNumber = parseIssueNumberArg(positionals[0], 'reopen');
+    return result;
+  }
+
   throw new Error(`未知子命令 "${command}"，请运行 help 查看用法。`);
 }
 
@@ -908,6 +990,11 @@ function getHelpText() {
   label <issue-number> [options]            添加或移除标签
     --add <l1,l2>                           添加标签（逗号分隔）
     --remove <label>                        移除指定标签
+    --dry-run                               仅校验并预览，不写入 GitHub
+  close <issue-number> [options]            以 <slug>[bot] 身份关闭指定 Issue
+    --reason <completed|not_planned>        关闭原因，默认 completed
+    --dry-run                               仅校验并预览，不写入 GitHub
+  reopen <issue-number> [options]           以 <slug>[bot] 身份重新打开指定 Issue
     --dry-run                               仅校验并预览，不写入 GitHub
   help                                      显示本帮助信息
 
@@ -1251,6 +1338,63 @@ async function run() {
         `已更新 ${repoFullName}#${detail.number} 标签，当前标签：${
           updatedLabels.length > 0 ? updatedLabels.join(', ') : '(无)'
         }\n`,
+      );
+    }
+    return;
+  }
+
+  if (parsed.command === 'close' || parsed.command === 'reopen') {
+    const detail = await getIssueDetail({
+      token,
+      owner: config.owner,
+      repo: config.repo,
+      issueNumber: parsed.issueNumber,
+    });
+    const targetState = parsed.command === 'close' ? 'closed' : 'open';
+    const targetReason = parsed.command === 'close' ? parsed.reason : 'reopened';
+
+    if (parsed.dryRun) {
+      const preview = {
+        dryRun: true,
+        repository: repoFullName,
+        issueNumber: detail.number,
+        issueTitle: detail.title,
+        currentState: detail.state,
+        targetState,
+        stateReason: targetReason,
+        botLogin: identity.botLogin,
+      };
+      if (parsed.json) {
+        printJson(preview);
+      } else {
+        process.stdout.write(
+          `[DRY-RUN] 未写入 GitHub。拟以 ${identity.botLogin} 身份将 ${repoFullName}#${detail.number} (${detail.title}) 状态从 ${detail.state} 改为 ${targetState}（reason: ${targetReason}）\n`,
+        );
+      }
+      return;
+    }
+
+    const updated = await updateIssueState({
+      token,
+      owner: config.owner,
+      repo: config.repo,
+      issueNumber: detail.number,
+      state: targetState,
+      stateReason: targetReason,
+    });
+
+    if (parsed.json) {
+      printJson({
+        dryRun: false,
+        repository: repoFullName,
+        issueNumber: updated.number,
+        botLogin: identity.botLogin,
+        issue: updated,
+      });
+    } else {
+      const verb = targetState === 'closed' ? '关闭' : '重新打开';
+      process.stdout.write(
+        `已以 ${identity.botLogin} 身份${verb} ${repoFullName}#${updated.number}（state: ${updated.state}, reason: ${updated.stateReason}）：${updated.htmlUrl}\n`,
       );
     }
   }

@@ -77,6 +77,15 @@ export interface PostedCommentResult {
   createdAt: string;
 }
 
+export interface UpdatedIssueStateResult {
+  number: number;
+  title: string;
+  state: string;
+  stateReason: string;
+  htmlUrl: string;
+  updatedAt: string;
+}
+
 export interface ParsedCliArgs {
   command: string;
   configPath?: string;
@@ -93,6 +102,7 @@ export interface ParsedCliArgs {
   stdin?: boolean;
   addLabels?: string[];
   removeLabel?: string;
+  reason?: string;
 }
 
 export type FetchLike = typeof fetch;
@@ -201,5 +211,16 @@ export function removeIssueLabel(options: {
   apiBaseUrl?: string;
   fetchImpl?: FetchLike;
 }): Promise<string[]>;
+
+export function updateIssueState(options: {
+  token: string;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  state: 'open' | 'closed';
+  stateReason?: string;
+  apiBaseUrl?: string;
+  fetchImpl?: FetchLike;
+}): Promise<UpdatedIssueStateResult>;
 
 export function parseCliArgs(argv?: readonly string[]): ParsedCliArgs;
