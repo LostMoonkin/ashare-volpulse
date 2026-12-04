@@ -22,3 +22,4 @@
 | 独立复盘回放控制台 | [独立复盘回放控制台](interactive-replay-console.md) | 已确认 |
 | 应用内全量卸载清理与详情窗任务栏驻留 | [应用内全量卸载清理、文档说明与 Windows 详情窗任务栏驻留](uninstall-cleanup-and-detail-taskbar.md) | 已确认 |
 | 应用内自动更新 | [应用内自动更新（GitHub Release 检查、断点续传与平台更新）](app-auto-update.md) | 已确认 |
+| 全局界面缩放（方案 A） | [界面缩放（方案 A：原生整体缩放与窗体边界联动）](ui-zoom-scaling.md) | 已确认 |
