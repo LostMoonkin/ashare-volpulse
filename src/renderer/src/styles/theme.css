@@ -1833,7 +1833,60 @@ body,
 .zoom-slider-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+}
+
+.zoom-slider-track {
+  position: relative;
+  width: 160px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+}
+
+.zoom-slider-track.dragging {
+  cursor: grabbing;
+}
+
+.zoom-slider-rail {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(139, 148, 158, 0.28);
+  overflow: hidden;
+}
+
+.zoom-slider-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #58a6ff;
+}
+
+.zoom-slider-thumb {
+  position: absolute;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #79c0ff;
+  border: 2px solid #0d1117;
+  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.55);
+  transform: translate(-50%, -50%);
+  transition: transform 0.1s ease, background-color 0.12s ease;
+}
+
+.zoom-slider-track:hover .zoom-slider-thumb,
+.zoom-slider-track.dragging .zoom-slider-thumb {
+  background: #a5d6ff;
+  transform: translate(-50%, -50%) scale(1.12);
+}
+
+.zoom-slider-track:focus-visible .zoom-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.4);
 }
 
 .zoom-toast {

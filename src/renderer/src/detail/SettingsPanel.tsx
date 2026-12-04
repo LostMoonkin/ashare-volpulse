@@ -84,65 +84,42 @@ function parseFiniteOrFallback(raw: string, fallback: number): number {
   return Number.isFinite(num) ? num : fallback;
 }
 
-/** 界面缩放滑块拖动状态归约器（拖动期间仅更新本地预览避免缩放自激漂移，松手后再提交生效） */
-export interface ZoomSliderController {
-  isDragging: () => boolean;
-  getDraftPct: () => number | null;
-  beginDrag: () => void;
-  handleChange: (nextPct: number, currentCommittedFactor: number) => {
-    draftPct: number | null;
-    commitFactor: number | null;
-  };
-  endDrag: (currentCommittedFactor: number) => {
-    draftPct: null;
-    commitFactor: number | null;
-  };
-  cancelDrag: () => void;
+/**
+ * 基于物理屏幕坐标（screenX）的实时缩放滑块状态机：
+ * - 页面执行 setZoomFactor 时，CSS clientX 与元素 getBoundingClientRect 会随之位移，导致原生 range 产生正反馈跳变
+ * - 改用不受网页缩放影响的 screenX 相对位移计算目标倍率，实现拖动全程逐档实时生效且 0 漂移
+ */
+export interface RealtimeZoomDragAnchor {
+  startScreenX: number;
+  startPct: number;
+  trackPhysicalWidth: number;
 }
 
-export function createZoomSliderController(): ZoomSliderController {
-  let dragging = false;
-  let draftPct: number | null = null;
+export function resolveClickedZoomPct(
+  clientX: number,
+  rectLeft: number,
+  rectWidth: number,
+  minPct: number,
+  maxPct: number
+): number {
+  if (!Number.isFinite(rectWidth) || rectWidth <= 0) {
+    return formatUiZoomPct(DEFAULT_UI_ZOOM_FACTOR);
+  }
+  const ratio = Math.max(0, Math.min(1, (clientX - rectLeft) / rectWidth));
+  const rawPct = minPct + ratio * (maxPct - minPct);
+  return formatUiZoomPct(clampUiZoomFactor(rawPct / 100));
+}
 
-  return {
-    isDragging: () => dragging,
-    getDraftPct: () => draftPct,
-    beginDrag: () => {
-      dragging = true;
-    },
-    handleChange: (nextPct: number, currentCommittedFactor: number) => {
-      const normalizedFactor = clampUiZoomFactor(nextPct / 100);
-      const normalizedPct = formatUiZoomPct(normalizedFactor);
-      if (dragging) {
-        draftPct = normalizedPct;
-        return { draftPct: normalizedPct, commitFactor: null };
-      }
-      draftPct = null;
-      const committed = clampUiZoomFactor(currentCommittedFactor);
-      return {
-        draftPct: null,
-        commitFactor: normalizedFactor !== committed ? normalizedFactor : null,
-      };
-    },
-    endDrag: (currentCommittedFactor: number) => {
-      dragging = false;
-      const pending = draftPct;
-      draftPct = null;
-      if (pending === null) {
-        return { draftPct: null, commitFactor: null };
-      }
-      const nextFactor = clampUiZoomFactor(pending / 100);
-      const committed = clampUiZoomFactor(currentCommittedFactor);
-      return {
-        draftPct: null,
-        commitFactor: nextFactor !== committed ? nextFactor : null,
-      };
-    },
-    cancelDrag: () => {
-      dragging = false;
-      draftPct = null;
-    },
-  };
+export function resolveDraggedZoomPct(
+  anchor: RealtimeZoomDragAnchor,
+  currentScreenX: number,
+  minPct: number,
+  maxPct: number
+): number {
+  const safeWidth = Math.max(60, anchor.trackPhysicalWidth);
+  const deltaRatio = (currentScreenX - anchor.startScreenX) / safeWidth;
+  const rawPct = anchor.startPct + deltaRatio * (maxPct - minPct);
+  return formatUiZoomPct(clampUiZoomFactor(rawPct / 100));
 }
 
 function formatSecretSource(source: SecretStatus['source']): string {
@@ -369,13 +346,11 @@ export function SettingsPanel({
 
   const [retention, setRetention] = useState<DatabaseRetentionStats | null>(null);
   const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
-  const [zoomDraftPct, setZoomDraftPct] = useState<number | null>(null);
-  const zoomSliderCtrlRef = useRef<ZoomSliderController | null>(null);
-  if (!zoomSliderCtrlRef.current) {
-    zoomSliderCtrlRef.current = createZoomSliderController();
-  }
-  const zoomCleanupListenersRef = useRef<(() => void) | null>(null);
-  const currentZoomFactorRef = useRef<number>(
+  const [zoomDragging, setZoomDragging] = useState(false);
+  const zoomTrackRef = useRef<HTMLDivElement | null>(null);
+  const zoomDragAnchorRef = useRef<RealtimeZoomDragAnchor | null>(null);
+  const zoomDragPointerIdRef = useRef<number | null>(null);
+  const lastDispatchedZoomRef = useRef<number>(
     clampUiZoomFactor(shell?.settings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR)
   );
   const [cleanupPreview, setCleanupPreview] = useState<UninstallCleanupPreview | null>(null);
@@ -653,71 +628,107 @@ export function SettingsPanel({
 
   const opacityPct = Math.round((shell?.settings.hudOpacity ?? 0.9) * 100);
   const uiZoomFactor = clampUiZoomFactor(shell?.settings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR);
-  currentZoomFactorRef.current = uiZoomFactor;
   const uiZoomPct = formatUiZoomPct(uiZoomFactor);
-  const displayZoomPct = zoomDraftPct ?? uiZoomPct;
-  const displayZoomFactor = clampUiZoomFactor(displayZoomPct / 100);
   const minZoomPct = formatUiZoomPct(MIN_UI_ZOOM_FACTOR);
   const maxZoomPct = formatUiZoomPct(MAX_UI_ZOOM_FACTOR);
+  const zoomRatioPct = ((uiZoomPct - minZoomPct) / Math.max(1, maxZoomPct - minZoomPct)) * 100;
 
-  useEffect(() => {
-    return () => {
-      zoomCleanupListenersRef.current?.();
-      zoomCleanupListenersRef.current = null;
-      zoomSliderCtrlRef.current?.cancelDrag();
+  if (!zoomDragAnchorRef.current) {
+    lastDispatchedZoomRef.current = uiZoomFactor;
+  }
+
+  const dispatchZoomFactorIfChanged = (nextPct: number) => {
+    const nextFactor = clampUiZoomFactor(nextPct / 100);
+    if (nextFactor === lastDispatchedZoomRef.current) return;
+    lastDispatchedZoomRef.current = nextFactor;
+    void window.api.setUiZoomFactor(nextFactor);
+  };
+
+  const endZoomDrag = (target?: HTMLDivElement | null, pointerId?: number) => {
+    zoomDragAnchorRef.current = null;
+    if (
+      target &&
+      typeof pointerId === 'number' &&
+      typeof target.releasePointerCapture === 'function'
+    ) {
+      try {
+        if (target.hasPointerCapture?.(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // 忽略释放捕获时的瞬时状态异常
+      }
+    }
+    zoomDragPointerIdRef.current = null;
+    setZoomDragging(false);
+  };
+
+  const handleZoomTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const track = zoomTrackRef.current;
+    if (!track) return;
+    e.preventDefault();
+    track.focus();
+
+    const rect = track.getBoundingClientRect();
+    const clickedPct = resolveClickedZoomPct(e.clientX, rect.left, rect.width, minZoomPct, maxZoomPct);
+    const trackPhysicalWidth = Math.max(60, rect.width * uiZoomFactor);
+
+    zoomDragAnchorRef.current = {
+      startScreenX: e.screenX,
+      startPct: clickedPct,
+      trackPhysicalWidth,
     };
-  }, []);
+    zoomDragPointerIdRef.current = e.pointerId;
+    setZoomDragging(true);
 
-  const detachZoomDragListeners = () => {
-    zoomCleanupListenersRef.current?.();
-    zoomCleanupListenersRef.current = null;
-  };
-
-  const commitZoomDrag = () => {
-    detachZoomDragListeners();
-    const ctrl = zoomSliderCtrlRef.current;
-    if (!ctrl) return;
-    const { commitFactor } = ctrl.endDrag(currentZoomFactorRef.current);
-    setZoomDraftPct(null);
-    if (commitFactor !== null) {
-      void window.api.setUiZoomFactor(commitFactor);
+    if (typeof track.setPointerCapture === 'function') {
+      try {
+        track.setPointerCapture(e.pointerId);
+      } catch {
+        // 某些无头测试环境不支持 pointer capture，静默跳过
+      }
     }
+
+    dispatchZoomFactorIfChanged(clickedPct);
   };
 
-  const handleZoomSliderPointerDown = () => {
-    const ctrl = zoomSliderCtrlRef.current;
-    if (!ctrl) return;
-    detachZoomDragListeners();
-    ctrl.beginDrag();
-
-    if (typeof window !== 'undefined') {
-      const onFinish = () => commitZoomDrag();
-      window.addEventListener('pointerup', onFinish);
-      window.addEventListener('pointercancel', onFinish);
-      window.addEventListener('blur', onFinish);
-      zoomCleanupListenersRef.current = () => {
-        window.removeEventListener('pointerup', onFinish);
-        window.removeEventListener('pointercancel', onFinish);
-        window.removeEventListener('blur', onFinish);
-      };
+  const handleZoomTrackPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const anchor = zoomDragAnchorRef.current;
+    if (!anchor) return;
+    if (zoomDragPointerIdRef.current !== null && e.pointerId !== zoomDragPointerIdRef.current) {
+      return;
     }
+    const nextPct = resolveDraggedZoomPct(anchor, e.screenX, minZoomPct, maxZoomPct);
+    dispatchZoomFactorIfChanged(nextPct);
   };
 
-  const handleZoomSliderChange = (nextPct: number) => {
-    const ctrl = zoomSliderCtrlRef.current;
-    if (!ctrl) return;
-    const { draftPct, commitFactor } = ctrl.handleChange(nextPct, currentZoomFactorRef.current);
-    setZoomDraftPct(draftPct);
-    if (commitFactor !== null) {
-      void window.api.setUiZoomFactor(commitFactor);
+  const handleZoomTrackPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!zoomDragAnchorRef.current) return;
+    endZoomDrag(e.currentTarget, e.pointerId);
+  };
+
+  const handleZoomSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      dispatchZoomFactorIfChanged(uiZoomPct + 5);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      dispatchZoomFactorIfChanged(uiZoomPct - 5);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      dispatchZoomFactorIfChanged(minZoomPct);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      dispatchZoomFactorIfChanged(maxZoomPct);
     }
   };
 
   const handleApplyZoomPreset = (factor: number) => {
-    detachZoomDragListeners();
-    zoomSliderCtrlRef.current?.cancelDrag();
-    setZoomDraftPct(null);
-    void window.api.setUiZoomFactor(factor);
+    endZoomDrag(zoomTrackRef.current, zoomDragPointerIdRef.current ?? undefined);
+    const normalized = clampUiZoomFactor(factor);
+    lastDispatchedZoomRef.current = normalized;
+    void window.api.setUiZoomFactor(normalized);
   };
   const updateBusy =
     updateState?.phase === 'checking' ||
@@ -1168,11 +1179,9 @@ export function SettingsPanel({
 
           <div className="setting-row setting-row-zoom">
             <div>
-              <div>
-                界面缩放（{displayZoomPct}%{zoomDraftPct !== null ? ' · 松手生效' : ''}）
-              </div>
+              <div>界面缩放（{uiZoomPct}%）</div>
               <div className="setting-desc">
-                支持 {minZoomPct}%–{maxZoomPct}%（步进 5%），拖动滑块松手后生效；快捷键 Ctrl/Cmd + +/-/0
+                支持 {minZoomPct}%–{maxZoomPct}%（步进 5%），同步实时缩放悬浮窗、详情浮层与分时双图；快捷键 Ctrl/Cmd + +/-/0
               </div>
             </div>
             <div className="zoom-controls">
@@ -1183,7 +1192,7 @@ export function SettingsPanel({
                     <button
                       key={preset}
                       type="button"
-                      className={`seg-btn ${displayZoomFactor === preset ? 'active' : ''}`}
+                      className={`seg-btn ${uiZoomFactor === preset ? 'active' : ''}`}
                       onClick={() => handleApplyZoomPreset(preset)}
                     >
                       {pct}%
@@ -1192,21 +1201,38 @@ export function SettingsPanel({
                 })}
               </div>
               <div className="zoom-slider-row">
-                <input
-                  type="range"
+                <div
+                  ref={zoomTrackRef}
+                  role="slider"
+                  tabIndex={0}
                   aria-label="界面缩放比例"
-                  min={minZoomPct}
-                  max={maxZoomPct}
-                  step={5}
-                  value={displayZoomPct}
-                  onPointerDown={handleZoomSliderPointerDown}
-                  onPointerUp={commitZoomDrag}
-                  onChange={(e) => handleZoomSliderChange(Number(e.target.value))}
-                />
+                  aria-valuemin={minZoomPct}
+                  aria-valuemax={maxZoomPct}
+                  aria-valuenow={uiZoomPct}
+                  aria-valuetext={`${uiZoomPct}%`}
+                  className={`zoom-slider-track ${zoomDragging ? 'dragging' : ''}`}
+                  onPointerDown={handleZoomTrackPointerDown}
+                  onPointerMove={handleZoomTrackPointerMove}
+                  onPointerUp={handleZoomTrackPointerUp}
+                  onPointerCancel={handleZoomTrackPointerUp}
+                  onLostPointerCapture={handleZoomTrackPointerUp}
+                  onKeyDown={handleZoomSliderKeyDown}
+                >
+                  <div className="zoom-slider-rail">
+                    <div
+                      className="zoom-slider-fill"
+                      style={{ width: `${zoomRatioPct}%` }}
+                    />
+                  </div>
+                  <div
+                    className="zoom-slider-thumb"
+                    style={{ left: `${zoomRatioPct}%` }}
+                  />
+                </div>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={displayZoomFactor === DEFAULT_UI_ZOOM_FACTOR}
+                  disabled={uiZoomFactor === DEFAULT_UI_ZOOM_FACTOR}
                   onClick={() => handleApplyZoomPreset(DEFAULT_UI_ZOOM_FACTOR)}
                 >
                   恢复默认 100%

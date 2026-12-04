@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { formatZoomToastMessage } from '../../src/renderer/src/components/ZoomToast';
 import {
   SettingsPanel,
-  createZoomSliderController,
+  resolveClickedZoomPct,
+  resolveDraggedZoomPct,
 } from '../../src/renderer/src/detail/SettingsPanel';
 import type { DesktopShellState, MonitorConfig } from '../../src/shared/types';
 
@@ -87,7 +88,7 @@ describe('UI zoom rendering & toast formatting', () => {
     expect(html125).toContain('界面缩放（125%）');
     expect(html125).toContain('85%–150%');
     expect(html125).toContain('class="seg-btn active">125%</button>');
-    expect(html125).toContain('value="125"');
+    expect(html125).toContain('aria-valuenow="125"');
     expect(html125).not.toContain('disabled="">恢复默认 100%');
 
     const html100 = renderToStaticMarkup(
@@ -106,28 +107,26 @@ describe('UI zoom rendering & toast formatting', () => {
     expect(html100).toContain('disabled="">恢复默认 100%</button>');
   });
 
-  it('defers zoom factor commit until pointer release while dragging slider, but commits keyboard changes immediately', () => {
-    const ctrl = createZoomSliderController();
+  it('computes real-time zoom steps strictly from screenX delta without viewport zoom feedback', () => {
+    // 点击轨道中点（100..260 -> 180），在 85..150 范围内约为 117.5 -> 对齐 120%
+    expect(resolveClickedZoomPct(180, 100, 160, 85, 150)).toBe(120);
+    expect(resolveClickedZoomPct(100, 100, 160, 85, 150)).toBe(85);
+    expect(resolveClickedZoomPct(260, 100, 160, 85, 150)).toBe(150);
 
-    // 鼠标按住拖动期间：仅更新本地草稿百分比，不触发 setZoomFactor 防止坐标系漂移自激
-    ctrl.beginDrag();
-    expect(ctrl.isDragging()).toBe(true);
-    expect(ctrl.handleChange(105, 1.0)).toEqual({ draftPct: 105, commitFactor: null });
-    expect(ctrl.handleChange(115, 1.0)).toEqual({ draftPct: 115, commitFactor: null });
-    expect(ctrl.handleChange(120, 1.0)).toEqual({ draftPct: 120, commitFactor: null });
-
-    // 松手后一次性提交最终目标倍率
-    expect(ctrl.endDrag(1.0)).toEqual({ draftPct: null, commitFactor: 1.2 });
-    expect(ctrl.isDragging()).toBe(false);
-    expect(ctrl.getDraftPct()).toBeNull();
-
-    // 拖动后又拖回原值再松手：不产生冗余提交
-    ctrl.beginDrag();
-    expect(ctrl.handleChange(130, 1.2)).toEqual({ draftPct: 130, commitFactor: null });
-    expect(ctrl.handleChange(120, 1.2)).toEqual({ draftPct: 120, commitFactor: null });
-    expect(ctrl.endDrag(1.2)).toEqual({ draftPct: null, commitFactor: null });
-
-    // 键盘方向键微调（非拖拽态）：直接提交目标倍率
-    expect(ctrl.handleChange(125, 1.2)).toEqual({ draftPct: null, commitFactor: 1.25 });
+    // 锁定按下时的 screenX 与物理轨道宽度（160px），即使窗口实时缩放导致 DOM 坐标变化，拖动只随物理位移线性步进
+    const anchor = {
+      startScreenX: 1000,
+      startPct: 100,
+      trackPhysicalWidth: 160,
+    };
+    // 物理右移 13px -> ~5.3% -> 实时进一档到 105%
+    expect(resolveDraggedZoomPct(anchor, 1013, 85, 150)).toBe(105);
+    // 继续右移到 +37px -> ~15% -> 115%
+    expect(resolveDraggedZoomPct(anchor, 1037, 85, 150)).toBe(115);
+    // 往回拖回起点 -> 精确回到 100%
+    expect(resolveDraggedZoomPct(anchor, 1000, 85, 150)).toBe(100);
+    // 超出左右边界自动钳制在 85% / 150%
+    expect(resolveDraggedZoomPct(anchor, 700, 85, 150)).toBe(85);
+    expect(resolveDraggedZoomPct(anchor, 1400, 85, 150)).toBe(150);
   });
 });
