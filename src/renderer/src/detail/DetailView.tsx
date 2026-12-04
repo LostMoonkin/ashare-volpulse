@@ -24,6 +24,7 @@ import {
   resolveSymbolPrice,
   resolveSymbolTurnover,
 } from '../utils/format';
+import { ZoomToast } from '../components/ZoomToast';
 import { AlertsPanel, type AlertHistoryScope } from './AlertsPanel';
 import { EnergyDualChart } from './EnergyDualChart';
 import {
@@ -633,6 +634,7 @@ export function DetailView() {
                   symbol={selectedSymbol}
                   alerts={alerts}
                   slopeWindow={metrics?.slopeWindow ?? monitorConfig?.slopeWindow ?? 5}
+                  uiZoomFactor={shell?.settings.uiZoomFactor}
                 />
                 <div className="chart-meta-bar">
                   <span>
@@ -655,6 +657,7 @@ export function DetailView() {
           {activeTab === 'replay' && (
             <ReplayConsolePanel
               monitorConfig={monitorConfig}
+              uiZoomFactor={shell?.settings.uiZoomFactor}
               launchRequest={replayLaunchRequest}
               onLaunchRequestConsumed={handleLaunchRequestConsumed}
               onMonitorConfigApplied={(next) => setMonitorConfig(next)}
@@ -730,6 +733,7 @@ export function DetailView() {
           onOpenExternalUrl={handleOpenExternalUrl}
         />
       )}
+      <ZoomToast />
     </div>
   );
 }

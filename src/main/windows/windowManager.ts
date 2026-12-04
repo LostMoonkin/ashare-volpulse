@@ -1,17 +1,20 @@
 import path from 'node:path';
 import { app, BrowserWindow, screen, type NativeImage } from 'electron';
 import {
+  DEFAULT_UI_ZOOM_FACTOR,
   DETAIL_DEFAULT_HEIGHT,
   DETAIL_DEFAULT_WIDTH,
   DETAIL_MIN_HEIGHT,
   DETAIL_MIN_WIDTH,
   MARKET_TOTAL_SYMBOL,
+  clampUiZoomFactor,
 } from '../../shared/constants';
 import type {
   DesktopShellSettings,
   DetailTab,
   HudMode,
   OpenDetailOptions,
+  UiZoomShortcutAction,
   WindowPosition,
   WindowSize,
 } from '../../shared/types';
@@ -20,6 +23,7 @@ import {
   clampHudStandardSize,
   computeDetailOverlayBounds,
   computeResizedHudBounds,
+  computeZoomAdjustedHudBounds,
   getHudMaxSizeForMode,
   getHudMinSizeForMode,
   getHudSizeForMode,
@@ -27,6 +31,49 @@ import {
   resolveHudBounds,
   type Rect,
 } from './windowGeometry';
+
+export interface ZoomShortcutInput {
+  type?: string;
+  key?: string;
+  code?: string;
+  control?: boolean;
+  meta?: boolean;
+  alt?: boolean;
+}
+
+/**
+ * 解析窗口内界面缩放快捷键（Ctrl/Cmd + +/-/0）：
+ * - macOS 使用 Cmd（meta）且排除 Ctrl；Windows/Linux 使用 Ctrl 且排除 Meta
+ * - 命中后应由调用方 preventDefault 拦截 Chromium 默认缩放，防止主进程与渲染层状态脱节
+ */
+export function resolveZoomShortcutAction(
+  input: ZoomShortcutInput,
+  platform: NodeJS.Platform = process.platform
+): UiZoomShortcutAction | null {
+  if (input.type !== 'keyDown' || input.alt) {
+    return null;
+  }
+  const hasPrimaryModifier =
+    platform === 'darwin'
+      ? Boolean(input.meta) && !input.control
+      : Boolean(input.control) && !input.meta;
+  if (!hasPrimaryModifier) {
+    return null;
+  }
+
+  const key = input.key ?? '';
+  const code = input.code ?? '';
+  if (key === '+' || key === '=' || code === 'Equal' || code === 'NumpadAdd') {
+    return 'in';
+  }
+  if (key === '-' || key === '_' || code === 'Minus' || code === 'NumpadSubtract') {
+    return 'out';
+  }
+  if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
+    return 'reset';
+  }
+  return null;
+}
 
 export interface WindowVisibilitySnapshot {
   hudVisible: boolean;
@@ -84,6 +131,7 @@ export interface WindowManagerOptions {
   detailWindowIcon?: string | NativeImage;
   onHudPositionCommitted: (position: WindowPosition) => void;
   onHudSizeCommitted?: (size: WindowSize) => void;
+  onZoomShortcut?: (action: UiZoomShortcutAction, view: 'hud' | 'detail') => void;
   onStateChanged: () => void;
   onDetailHidden?: () => void;
   onWindowReady?: (win: BrowserWindow, view: 'hud' | 'detail') => void;
@@ -120,7 +168,12 @@ export class WindowManager {
   constructor(options: WindowManagerOptions) {
     this.options = options;
     this.platform = options.platform ?? process.platform;
-    this.settings = { ...options.initialSettings };
+    this.settings = {
+      ...options.initialSettings,
+      uiZoomFactor: clampUiZoomFactor(
+        options.initialSettings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR
+      ),
+    };
   }
 
   prepareForQuit(options?: { skipFlush?: boolean }): void {
@@ -238,6 +291,17 @@ export class WindowManager {
     }
   }
 
+  private applyZoomToWebContents(win: BrowserWindow): void {
+    if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+    const factor = clampUiZoomFactor(this.settings.uiZoomFactor);
+    if (typeof win.webContents.setZoomFactor === 'function') {
+      win.webContents.setZoomFactor(factor);
+    }
+    if (typeof win.webContents.setVisualZoomLevelLimits === 'function') {
+      void win.webContents.setVisualZoomLevelLimits(1, 1);
+    }
+  }
+
   private getDisplayMetrics(): { workAreas: Rect[]; primaryWorkArea: Rect } {
     const displays = screen.getAllDisplays();
     const primary = screen.getPrimaryDisplay();
@@ -250,7 +314,11 @@ export class WindowManager {
   private ensureHudInVisibleWorkArea(win: BrowserWindow): void {
     const { workAreas, primaryWorkArea } = this.getDisplayMetrics();
     const current = win.getBounds();
-    const modeSize = getHudSizeForMode(this.settings.hudMode, this.settings.hudSize);
+    const modeSize = getHudSizeForMode(
+      this.settings.hudMode,
+      this.settings.hudSize,
+      this.settings.uiZoomFactor
+    );
     const safeBounds = resolveHudBounds(
       { x: current.x, y: current.y },
       { width: current.width || modeSize.width, height: current.height || modeSize.height },
@@ -308,9 +376,10 @@ export class WindowManager {
 
     const { workAreas, primaryWorkArea } = this.getDisplayMetrics();
     const isMinimal = this.settings.hudMode === 'minimal';
-    const hudSize = getHudSizeForMode(this.settings.hudMode, this.settings.hudSize);
-    const minSize = getHudMinSizeForMode(this.settings.hudMode);
-    const maxSize = getHudMaxSizeForMode(this.settings.hudMode);
+    const zoomFactor = clampUiZoomFactor(this.settings.uiZoomFactor);
+    const hudSize = getHudSizeForMode(this.settings.hudMode, this.settings.hudSize, zoomFactor);
+    const minSize = getHudMinSizeForMode(this.settings.hudMode, zoomFactor);
+    const maxSize = getHudMaxSizeForMode(this.settings.hudMode, zoomFactor);
     const bounds = resolveHudBounds(
       this.settings.hudPosition,
       hudSize,
@@ -319,6 +388,8 @@ export class WindowManager {
     );
     const effectiveMinWidth = Math.min(minSize.width, bounds.width);
     const effectiveMinHeight = Math.min(minSize.height, bounds.height);
+    const effectiveMaxWidth = Math.max(effectiveMinWidth, maxSize.width);
+    const effectiveMaxHeight = Math.max(effectiveMinHeight, maxSize.height);
 
     this.hudReady = false;
     this.hudDesiredVisible = true;
@@ -330,8 +401,8 @@ export class WindowManager {
       height: bounds.height,
       minWidth: effectiveMinWidth,
       minHeight: effectiveMinHeight,
-      maxWidth: maxSize.width,
-      maxHeight: maxSize.height,
+      maxWidth: effectiveMaxWidth,
+      maxHeight: effectiveMaxHeight,
       frame: false,
       transparent: true,
       backgroundColor: '#00000000',
@@ -356,12 +427,14 @@ export class WindowManager {
 
     win.setOpacity(clampHudOpacity(this.settings.hudOpacity));
     this.applyWindowPinning(win, this.settings.alwaysOnTop);
+    this.applyZoomToWebContents(win);
 
     win.once('ready-to-show', () => {
       if (win.isDestroyed()) return;
       this.hudReady = true;
       win.setOpacity(clampHudOpacity(this.settings.hudOpacity));
       this.applyWindowPinning(win, this.settings.alwaysOnTop);
+      this.applyZoomToWebContents(win);
 
       if (this.hudDesiredVisible) {
         this.ensureHudInVisibleWorkArea(win);
@@ -381,7 +454,16 @@ export class WindowManager {
       }
     });
 
+    win.webContents.on('before-input-event', (event, input) => {
+      const zoomAction = resolveZoomShortcutAction(input, this.platform);
+      if (zoomAction) {
+        event.preventDefault();
+        this.options.onZoomShortcut?.(zoomAction, 'hud');
+      }
+    });
+
     win.webContents.on('did-finish-load', () => {
+      this.applyZoomToWebContents(win);
       this.options.onWindowReady?.(win, 'hud');
     });
 
@@ -444,8 +526,8 @@ export class WindowManager {
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
-      minWidth: DETAIL_MIN_WIDTH,
-      minHeight: DETAIL_MIN_HEIGHT,
+      minWidth: Math.min(DETAIL_MIN_WIDTH, bounds.width),
+      minHeight: Math.min(DETAIL_MIN_HEIGHT, bounds.height),
       frame: false,
       transparent: true,
       backgroundColor: '#00000000',
@@ -471,10 +553,12 @@ export class WindowManager {
     });
 
     this.applyWindowPinning(win, this.settings.alwaysOnTop);
+    this.applyZoomToWebContents(win);
 
     win.once('ready-to-show', () => {
       if (win.isDestroyed()) return;
       this.detailReady = true;
+      this.applyZoomToWebContents(win);
       if (this.detailDesiredVisible) {
         this.applyWindowPinning(win, this.settings.alwaysOnTop);
         this.withBatchedStateChange(() => {
@@ -483,8 +567,14 @@ export class WindowManager {
       }
     });
 
-    // 失焦不销毁、不自动隐藏；仅按 Esc（且当前无页内模态框打开）或点击收起按钮隐藏
+    // 失焦不销毁、不自动隐藏；拦截缩放热键并支持 Esc（无页内模态框时）隐藏
     win.webContents.on('before-input-event', (event, input) => {
+      const zoomAction = resolveZoomShortcutAction(input, this.platform);
+      if (zoomAction) {
+        event.preventDefault();
+        this.options.onZoomShortcut?.(zoomAction, 'detail');
+        return;
+      }
       if (input.type === 'keyDown' && input.key === 'Escape' && !this.detailEscapeSuppressed) {
         event.preventDefault();
         this.hideDetail();
@@ -492,6 +582,7 @@ export class WindowManager {
     });
 
     win.webContents.on('did-finish-load', () => {
+      this.applyZoomToWebContents(win);
       this.options.onWindowReady?.(win, 'detail');
     });
 
@@ -696,6 +787,94 @@ export class WindowManager {
     return normalized;
   }
 
+  /**
+   * 应用全局界面缩放倍率（方案 A：Electron webContents.setZoomFactor + 窗体边界最小干预联动）：
+   * - HUD 与详情浮层同步应用 setZoomFactor
+   * - 详情浮层不主动改写用户当前窗体大小
+   * - 极简模式 HUD 等比联动尺寸防止 3 条自选股裁切；标准模式仅在超出新合法 [min, max] 时最小干预调整
+   */
+  applyUiZoomFactor(zoomFactor: number): number {
+    const normalized = clampUiZoomFactor(zoomFactor);
+
+    if (this.settings.hudMode === 'standard') {
+      this.flushPendingResizeSave();
+    }
+
+    this.settings = { ...this.settings, uiZoomFactor: normalized };
+
+    for (const win of [this.hudWindow, this.detailWindow]) {
+      if (win && !win.isDestroyed()) {
+        this.applyZoomToWebContents(win);
+      }
+    }
+
+    if (this.hudWindow && !this.hudWindow.isDestroyed()) {
+      const win = this.hudWindow;
+      const current = win.getBounds();
+      const { workAreas, primaryWorkArea } = this.getDisplayMetrics();
+      const adjusted = computeZoomAdjustedHudBounds(
+        this.settings.hudMode,
+        current,
+        normalized,
+        workAreas,
+        primaryWorkArea
+      );
+
+      if (adjusted.shouldResize) {
+        if (this.moveSaveTimer) {
+          clearTimeout(this.moveSaveTimer);
+          this.moveSaveTimer = null;
+        }
+        if (this.resizeSaveTimer) {
+          clearTimeout(this.resizeSaveTimer);
+          this.resizeSaveTimer = null;
+        }
+      }
+
+      this.isApplyingModeBounds = true;
+      try {
+        if (this.settings.hudMode === 'minimal') {
+          win.setResizable(true);
+          if (typeof win.setMaximumSize === 'function') {
+            win.setMaximumSize(
+              Math.max(adjusted.maxSize.width, current.width),
+              Math.max(adjusted.maxSize.height, current.height)
+            );
+          }
+          win.setMinimumSize(adjusted.minSize.width, adjusted.minSize.height);
+          if (adjusted.shouldResize) {
+            win.setBounds(adjusted.nextBounds);
+          }
+          if (typeof win.setMaximumSize === 'function') {
+            win.setMaximumSize(adjusted.maxSize.width, adjusted.maxSize.height);
+          }
+          win.setResizable(false);
+        } else {
+          if (typeof win.setMaximumSize === 'function') {
+            win.setMaximumSize(adjusted.maxSize.width, adjusted.maxSize.height);
+          }
+          win.setMinimumSize(adjusted.minSize.width, adjusted.minSize.height);
+          if (adjusted.shouldResize) {
+            win.setBounds(adjusted.nextBounds);
+          }
+        }
+      } finally {
+        this.isApplyingModeBounds = false;
+      }
+
+      if (
+        adjusted.shouldResize &&
+        (adjusted.nextBounds.x !== current.x || adjusted.nextBounds.y !== current.y)
+      ) {
+        const pos: WindowPosition = { x: adjusted.nextBounds.x, y: adjusted.nextBounds.y };
+        this.settings = { ...this.settings, hudPosition: pos };
+        this.options.onHudPositionCommitted(pos);
+      }
+    }
+
+    return normalized;
+  }
+
   /** 切换 HUD 标准/极简模式并按锚点同步缩放窗体物理尺寸（仅标准模式允许自由缩放） */
   applyHudMode(mode: HudMode): HudMode {
     const normalized: HudMode = mode === 'minimal' ? 'minimal' : 'standard';
@@ -710,9 +889,10 @@ export class WindowManager {
     if (this.hudWindow && !this.hudWindow.isDestroyed()) {
       const win = this.hudWindow;
       const current = win.getBounds();
-      const nextSize = getHudSizeForMode(normalized, this.settings.hudSize);
-      const minSize = getHudMinSizeForMode(normalized);
-      const maxSize = getHudMaxSizeForMode(normalized);
+      const zoomFactor = clampUiZoomFactor(this.settings.uiZoomFactor);
+      const nextSize = getHudSizeForMode(normalized, this.settings.hudSize, zoomFactor);
+      const minSize = getHudMinSizeForMode(normalized, zoomFactor);
+      const maxSize = getHudMaxSizeForMode(normalized, zoomFactor);
       const { workAreas, primaryWorkArea } = this.getDisplayMetrics();
       const nextBounds = computeResizedHudBounds(current, nextSize, workAreas, primaryWorkArea);
 
@@ -730,10 +910,16 @@ export class WindowManager {
         // Windows 下 resizable: false 窗口需先放开 resizable 再调整 min/max 与 bounds
         win.setResizable(true);
         if (normalized === 'minimal') {
-          win.setMinimumSize(minSize.width, minSize.height);
+          win.setMinimumSize(
+            Math.min(minSize.width, nextBounds.width),
+            Math.min(minSize.height, nextBounds.height)
+          );
           win.setBounds(nextBounds);
           if (typeof win.setMaximumSize === 'function') {
-            win.setMaximumSize(maxSize.width, maxSize.height);
+            win.setMaximumSize(
+              Math.min(maxSize.width, nextBounds.width),
+              Math.min(maxSize.height, nextBounds.height)
+            );
           }
           win.setResizable(false);
         } else {
@@ -765,6 +951,14 @@ export class WindowManager {
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
         win.webContents.send(channel, payload);
       }
+    }
+  }
+
+  /** 向指定视图窗口发送消息（用于窗口内缩放快捷键轻提示等） */
+  sendToView(view: 'hud' | 'detail', channel: string, payload: unknown): void {
+    const win = view === 'detail' ? this.detailWindow : this.hudWindow;
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send(channel, payload);
     }
   }
 
@@ -824,7 +1018,11 @@ export class WindowManager {
     if (!this.hudWindow || this.hudWindow.isDestroyed()) return;
     if (this.settings.hudMode !== 'standard') return;
     const bounds = this.hudWindow.getBounds();
-    const size = clampHudStandardSize({ width: bounds.width, height: bounds.height });
+    const size = clampHudStandardSize(
+      { width: bounds.width, height: bounds.height },
+      undefined,
+      this.settings.uiZoomFactor
+    );
     this.settings = { ...this.settings, hudSize: size };
     this.options.onHudSizeCommitted?.(size);
 

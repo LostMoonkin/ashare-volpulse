@@ -1813,3 +1813,40 @@ body,
 .changelog-link-btn:hover {
   color: #79c0ff;
 }
+
+/* ---------------- 界面缩放控制与快捷键轻提示 ---------------- */
+.setting-row-zoom {
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.zoom-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.zoom-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zoom-toast {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 9999;
+  pointer-events: none;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(13, 17, 23, 0.92);
+  border: 1px solid rgba(88, 166, 255, 0.45);
+  color: #e6edf3;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(8px);
+}

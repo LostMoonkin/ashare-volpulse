@@ -296,12 +296,23 @@ export interface OpenDetailOptions {
 /** 悬浮窗展示模式 */
 export type HudMode = 'standard' | 'minimal';
 
+/** 窗口内快捷键触发的界面缩放动作 */
+export type UiZoomShortcutAction = 'in' | 'out' | 'reset';
+
+/** 快捷键缩放后向当前聚焦窗口推送的轻提示载荷 */
+export interface UiZoomToastPayload {
+  zoomFactor: number;
+  action: UiZoomShortcutAction;
+}
+
 /** 持久化在 app_settings 中的桌面外壳设置 */
 export interface DesktopShellSettings {
   hudPosition: WindowPosition | null;
   /** 标准模式下用户自定义的 HUD 宽高（像素）；极简模式不读取也不覆盖该值 */
   hudSize: WindowSize | null;
   hudOpacity: number;
+  /** 全局界面缩放因子（0.85–1.50，步进 0.05，默认 1.0） */
+  uiZoomFactor: number;
   alwaysOnTop: boolean;
   muted: boolean;
   bossKey: string;

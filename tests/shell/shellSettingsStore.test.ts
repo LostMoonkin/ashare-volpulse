@@ -25,6 +25,7 @@ describe('ShellSettingsStore', () => {
       hudPosition: null,
       hudSize: null,
       hudOpacity: 0.9,
+      uiZoomFactor: 1,
       alwaysOnTop: true,
       muted: false,
       bossKey: 'Alt+Shift+A',
@@ -33,13 +34,14 @@ describe('ShellSettingsStore', () => {
     });
   });
 
-  it('persists HUD position, clamped standard size, opacity, alwaysOnTop, muted, bossKey, autoLaunch, and hudMode', () => {
+  it('persists HUD position, clamped standard size, opacity, uiZoomFactor, alwaysOnTop, muted, bossKey, autoLaunch, and hudMode', () => {
     const db = createMemoryDb();
     const store = new ShellSettingsStore(db);
 
     expect(store.setHudPosition({ x: 1200.4, y: 48.6 })).toEqual({ x: 1200, y: 49 });
     expect(store.setHudSize({ width: 512.4, height: 619.6 })).toEqual({ width: 512, height: 620 });
     expect(store.setHudOpacity(0.15)).toBe(0.3);
+    expect(store.setUiZoomFactor(1.24)).toBe(1.25);
     expect(store.setAlwaysOnTop(false)).toBe(false);
     expect(store.setMuted(true)).toBe(true);
     expect(store.setBossKey('  Ctrl+Shift+M  ')).toBe('Ctrl+Shift+M');
@@ -52,6 +54,7 @@ describe('ShellSettingsStore', () => {
       hudPosition: { x: 1200, y: 49 },
       hudSize: { width: 512, height: 620 },
       hudOpacity: 0.3,
+      uiZoomFactor: 1.25,
       alwaysOnTop: false,
       muted: true,
       bossKey: 'Ctrl+Shift+M',
@@ -59,9 +62,18 @@ describe('ShellSettingsStore', () => {
       hudMode: 'minimal',
     });
 
-    // 超界尺寸写入自动钳制到 [MIN, MAX]
+    // 恢复 100% 缩放后，超界尺寸写入自动钳制到 [MIN, MAX]
+    expect(store.setUiZoomFactor(Number.NaN)).toBe(1);
     expect(store.setHudSize({ width: 120, height: 1800 })).toEqual({ width: 340, height: 960 });
     expect(new ShellSettingsStore(db).load().hudSize).toEqual({ width: 340, height: 960 });
+
+    // 缩放倍率上下界钳制与高倍率大尺寸持久化（150% 下允许超过 100% 上限 720x960）
+    expect(store.setUiZoomFactor(0.5)).toBe(0.85);
+    expect(store.setUiZoomFactor(2.4)).toBe(1.5);
+    expect(store.setHudSize({ width: 920, height: 1100 }, 1.5)).toEqual({ width: 920, height: 1100 });
+    const reloadedHighZoom = new ShellSettingsStore(db).load();
+    expect(reloadedHighZoom.uiZoomFactor).toBe(1.5);
+    expect(reloadedHighZoom.hudSize).toEqual({ width: 920, height: 1100 });
 
     // 非法值和切回标准模式均正常落盘并回退默认值
     expect(store.setHudMode('unknown' as unknown as 'standard')).toBe('standard');

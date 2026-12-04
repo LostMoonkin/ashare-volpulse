@@ -11,6 +11,7 @@ import type {
   OpenDetailOptions,
   ReplayMonitorParams,
   ReplaySessionState,
+  UiZoomToastPayload,
   UpdateState,
   WatchlistAddInput,
   WatchlistUpdateInput,
@@ -60,6 +61,8 @@ const api: PreloadApi = {
   setAutoLaunch: (enabled: boolean) =>
     ipcRenderer.invoke(IPC_CHANNELS.SHELL_SET_AUTO_LAUNCH, enabled),
   setHudMode: (mode: HudMode) => ipcRenderer.invoke(IPC_CHANNELS.SHELL_SET_HUD_MODE, mode),
+  setUiZoomFactor: (zoomFactor: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SHELL_SET_UI_ZOOM_FACTOR, zoomFactor),
   setDetailModalOpen: (open: boolean) =>
     ipcRenderer.invoke(IPC_CHANNELS.SHELL_SET_DETAIL_MODAL_OPEN, open),
   retryTray: () => ipcRenderer.invoke(IPC_CHANNELS.SHELL_RETRY_TRAY),
@@ -128,6 +131,16 @@ const api: PreloadApi = {
     ipcRenderer.on(IPC_CHANNELS.SHELL_STATE_UPDATED, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.SHELL_STATE_UPDATED, handler);
+    };
+  },
+
+  onUiZoomToast: (listener: (payload: UiZoomToastPayload) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: UiZoomToastPayload) => {
+      listener(payload);
+    };
+    ipcRenderer.on(IPC_CHANNELS.SHELL_UI_ZOOM_TOAST, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.SHELL_UI_ZOOM_TOAST, handler);
     };
   },
 

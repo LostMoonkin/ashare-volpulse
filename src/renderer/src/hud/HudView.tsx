@@ -11,6 +11,7 @@ import type {
   SymbolEnergySnapshot,
 } from '../../../shared/types';
 import { playAlertSound } from '../audio/alertSound';
+import { ZoomToast } from '../components/ZoomToast';
 import {
   formatClockTime,
   formatPhaseLabel,
@@ -705,30 +706,33 @@ export function HudView() {
   }, []);
 
   return (
-    <HudContent
-      market={market}
-      shell={shell}
-      monitorConfig={monitorConfig}
-      activeAlert={activeAlert}
-      watchlistExpanded={watchlistExpanded}
-      trayBannerDismissed={trayBannerDismissed}
-      onDismissTrayBanner={() => setTrayBannerDismissed(true)}
-      onRetryTray={() => {
-        setTrayBannerDismissed(false);
-        void window.api.retryTray().then(setShell).catch(() => {});
-      }}
-      onQuitApp={() => void window.api.quitApp()}
-      onToggleWatchlistExpanded={() => setWatchlistExpanded((v) => !v)}
-      onSetHudMode={(mode) => void window.api.setHudMode(mode)}
-      onSetAlwaysOnTop={(alwaysOnTop) => void window.api.setAlwaysOnTop(alwaysOnTop)}
-      onSetMuted={(muted) => void window.api.setMuted(muted)}
-      onOpenDetail={(options) => void window.api.openDetail(options)}
-      onHideHud={() => void window.api.hideHud()}
-      onSetHudOpacity={(opacity) => void window.api.setHudOpacity(opacity)}
-      onRefreshMarketNow={() => void window.api.refreshMarketNow()}
-      onSimulate={(direction) =>
-        void window.api.simulateAlert(direction, MARKET_TOTAL_SYMBOL).catch(() => {})
-      }
-    />
+    <>
+      <HudContent
+        market={market}
+        shell={shell}
+        monitorConfig={monitorConfig}
+        activeAlert={activeAlert}
+        watchlistExpanded={watchlistExpanded}
+        trayBannerDismissed={trayBannerDismissed}
+        onDismissTrayBanner={() => setTrayBannerDismissed(true)}
+        onRetryTray={() => {
+          setTrayBannerDismissed(false);
+          void window.api.retryTray().then(setShell).catch(() => {});
+        }}
+        onQuitApp={() => void window.api.quitApp()}
+        onToggleWatchlistExpanded={() => setWatchlistExpanded((v) => !v)}
+        onSetHudMode={(mode) => void window.api.setHudMode(mode)}
+        onSetAlwaysOnTop={(alwaysOnTop) => void window.api.setAlwaysOnTop(alwaysOnTop)}
+        onSetMuted={(muted) => void window.api.setMuted(muted)}
+        onOpenDetail={(options) => void window.api.openDetail(options)}
+        onHideHud={() => void window.api.hideHud()}
+        onSetHudOpacity={(opacity) => void window.api.setHudOpacity(opacity)}
+        onRefreshMarketNow={() => void window.api.refreshMarketNow()}
+        onSimulate={(direction) =>
+          void window.api.simulateAlert(direction, MARKET_TOTAL_SYMBOL).catch(() => {})
+        }
+      />
+      <ZoomToast />
+    </>
   );
 }

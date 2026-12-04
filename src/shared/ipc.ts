@@ -18,6 +18,7 @@ import type {
   ReplaySessionState,
   SecretStatus,
   TickerSearchResult,
+  UiZoomToastPayload,
   UninstallCleanupPreview,
   UninstallCleanupResult,
   UpdateState,
@@ -64,6 +65,8 @@ export const IPC_CHANNELS = {
   SHELL_SET_BOSS_KEY: 'shell:set-boss-key',
   SHELL_SET_AUTO_LAUNCH: 'shell:set-auto-launch',
   SHELL_SET_HUD_MODE: 'shell:set-hud-mode',
+  SHELL_SET_UI_ZOOM_FACTOR: 'shell:set-ui-zoom-factor',
+  SHELL_UI_ZOOM_TOAST: 'shell:ui-zoom-toast',
   SHELL_SET_DETAIL_MODAL_OPEN: 'shell:set-detail-modal-open',
   SHELL_RETRY_TRAY: 'shell:retry-tray',
   SHELL_QUIT_APP: 'shell:quit-app',
@@ -123,6 +126,7 @@ export interface PreloadApi {
   setBossKey(accelerator: string): Promise<BossKeyStatus>;
   setAutoLaunch(enabled: boolean): Promise<DesktopShellState>;
   setHudMode(mode: HudMode): Promise<DesktopShellState>;
+  setUiZoomFactor(zoomFactor: number): Promise<DesktopShellState>;
   setDetailModalOpen(open: boolean): Promise<void>;
   retryTray(): Promise<DesktopShellState>;
   quitApp(): Promise<void>;
@@ -155,6 +159,7 @@ export interface PreloadApi {
   onMarketStateUpdated(listener: (state: MarketDashboardState) => void): () => void;
   onAlertTriggered(listener: (event: AlertDispatchPayload) => void): () => void;
   onShellStateUpdated(listener: (state: DesktopShellState) => void): () => void;
+  onUiZoomToast(listener: (payload: UiZoomToastPayload) => void): () => void;
   onMonitorConfigUpdated(listener: (config: MonitorConfig) => void): () => void;
   onReplayStateUpdated(listener: (state: ReplaySessionState) => void): () => void;
   onUpdateStateUpdated(listener: (state: UpdateState) => void): () => void;

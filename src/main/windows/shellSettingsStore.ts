@@ -2,6 +2,7 @@ import {
   DEFAULT_BOSS_KEY,
   DEFAULT_HUD_MODE,
   DEFAULT_HUD_OPACITY,
+  DEFAULT_UI_ZOOM_FACTOR,
   SETTING_ALWAYS_ON_TOP,
   SETTING_AUTO_LAUNCH,
   SETTING_BOSS_KEY,
@@ -10,6 +11,8 @@ import {
   SETTING_HUD_POSITION,
   SETTING_HUD_SIZE,
   SETTING_MUTED,
+  SETTING_UI_ZOOM_FACTOR,
+  clampUiZoomFactor,
 } from '../../shared/constants';
 import type {
   DesktopShellSettings,
@@ -35,13 +38,13 @@ function parseWindowPosition(raw: unknown): WindowPosition | null {
   };
 }
 
-function parseWindowSize(raw: unknown): WindowSize | null {
+function parseWindowSize(raw: unknown, zoomFactor = DEFAULT_UI_ZOOM_FACTOR): WindowSize | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as { width?: unknown; height?: unknown };
   if (typeof candidate.width !== 'number' || typeof candidate.height !== 'number') return null;
   if (!Number.isFinite(candidate.width) || !Number.isFinite(candidate.height)) return null;
   if (candidate.width <= 0 || candidate.height <= 0) return null;
-  return clampHudStandardSize({ width: candidate.width, height: candidate.height });
+  return clampHudStandardSize({ width: candidate.width, height: candidate.height }, undefined, zoomFactor);
 }
 
 /**
@@ -59,17 +62,24 @@ export class ShellSettingsStore {
     const rawPosition = this.db.getSetting<unknown>(SETTING_HUD_POSITION);
     const rawSize = this.db.getSetting<unknown>(SETTING_HUD_SIZE);
     const rawOpacity = this.db.getSetting<unknown>(SETTING_HUD_OPACITY);
+    const rawZoomFactor = this.db.getSetting<unknown>(SETTING_UI_ZOOM_FACTOR);
     const rawAlwaysOnTop = this.db.getSetting<unknown>(SETTING_ALWAYS_ON_TOP);
     const rawMuted = this.db.getSetting<unknown>(SETTING_MUTED);
     const rawBossKey = this.db.getSetting<unknown>(SETTING_BOSS_KEY);
     const rawAutoLaunch = this.db.getSetting<unknown>(SETTING_AUTO_LAUNCH);
     const rawHudMode = this.db.getSetting<unknown>(SETTING_HUD_MODE);
 
+    const uiZoomFactor =
+      typeof rawZoomFactor === 'number'
+        ? clampUiZoomFactor(rawZoomFactor)
+        : DEFAULT_UI_ZOOM_FACTOR;
+
     return {
       hudPosition: parseWindowPosition(rawPosition),
-      hudSize: parseWindowSize(rawSize),
+      hudSize: parseWindowSize(rawSize, uiZoomFactor),
       hudOpacity:
         typeof rawOpacity === 'number' ? clampHudOpacity(rawOpacity) : DEFAULT_HUD_OPACITY,
+      uiZoomFactor,
       alwaysOnTop: typeof rawAlwaysOnTop === 'boolean' ? rawAlwaysOnTop : true,
       muted: typeof rawMuted === 'boolean' ? rawMuted : false,
       bossKey:
@@ -90,8 +100,8 @@ export class ShellSettingsStore {
     return normalized;
   }
 
-  setHudSize(size: WindowSize): WindowSize {
-    const normalized = clampHudStandardSize(size);
+  setHudSize(size: WindowSize, zoomFactor = DEFAULT_UI_ZOOM_FACTOR): WindowSize {
+    const normalized = clampHudStandardSize(size, undefined, zoomFactor);
     this.db.setSetting(SETTING_HUD_SIZE, normalized);
     return normalized;
   }
@@ -99,6 +109,12 @@ export class ShellSettingsStore {
   setHudOpacity(opacity: number): number {
     const normalized = clampHudOpacity(opacity);
     this.db.setSetting(SETTING_HUD_OPACITY, normalized);
+    return normalized;
+  }
+
+  setUiZoomFactor(zoomFactor: number): number {
+    const normalized = clampUiZoomFactor(zoomFactor);
+    this.db.setSetting(SETTING_UI_ZOOM_FACTOR, normalized);
     return normalized;
   }
 

@@ -1,4 +1,10 @@
 import { Menu, Tray, type MenuItemConstructorOptions } from 'electron';
+import {
+  DEFAULT_UI_ZOOM_FACTOR,
+  UI_ZOOM_PRESETS,
+  clampUiZoomFactor,
+  formatUiZoomPct,
+} from '../../shared/constants';
 import type {
   AlertDirection,
   DesktopShellState,
@@ -15,6 +21,7 @@ export interface TrayManagerActions {
   onToggleAlwaysOnTop: (next: boolean) => void;
   onToggleMuted: (next: boolean) => void;
   onToggleAutoLaunch: (next: boolean) => void;
+  onSetUiZoomFactor?: (zoomFactor: number) => void;
   onRefreshNow: () => void;
   onOpenSettings: () => void;
   onRequestUninstallCleanup?: () => void;
@@ -314,6 +321,37 @@ export class TrayManager {
         checked: shell.settings.autoLaunch,
         click: (menuItem) => this.actions.onToggleAutoLaunch(menuItem.checked),
       },
+      ...(this.actions.onSetUiZoomFactor
+        ? (() => {
+            const currentZoom = clampUiZoomFactor(
+              shell.settings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR
+            );
+            const currentPct = formatUiZoomPct(currentZoom);
+            const submenu: MenuItemConstructorOptions[] = UI_ZOOM_PRESETS.map((preset) => {
+              const pct = formatUiZoomPct(preset);
+              return {
+                label: preset === DEFAULT_UI_ZOOM_FACTOR ? `${pct}%（默认）` : `${pct}%`,
+                type: 'radio' as const,
+                checked: currentZoom === preset,
+                click: () => this.actions.onSetUiZoomFactor?.(preset),
+              };
+            });
+            submenu.push(
+              { type: 'separator' },
+              {
+                label: '恢复默认 (100%)',
+                enabled: currentZoom !== DEFAULT_UI_ZOOM_FACTOR,
+                click: () => this.actions.onSetUiZoomFactor?.(DEFAULT_UI_ZOOM_FACTOR),
+              }
+            );
+            return [
+              {
+                label: `界面缩放 (${currentPct}%)`,
+                submenu,
+              } satisfies MenuItemConstructorOptions,
+            ];
+          })()
+        : []),
       { type: 'separator' },
       {
         label: '手动刷新行情',

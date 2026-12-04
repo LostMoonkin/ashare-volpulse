@@ -82,6 +82,7 @@ function makeShellState(
       hudPosition: null,
       hudSize: null,
       hudOpacity: 0.9,
+      uiZoomFactor: 1,
       alwaysOnTop: true,
       muted: false,
       bossKey: 'Alt+Shift+A',

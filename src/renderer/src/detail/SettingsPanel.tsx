@@ -3,7 +3,13 @@ import {
   ALLOWED_SLOPE_WINDOWS,
   CORE_INDICES,
   CORE_INDEX_SYMBOLS,
+  DEFAULT_UI_ZOOM_FACTOR,
+  MAX_UI_ZOOM_FACTOR,
+  MIN_UI_ZOOM_FACTOR,
   OPTIONAL_INDICES,
+  UI_ZOOM_PRESETS,
+  clampUiZoomFactor,
+  formatUiZoomPct,
   normalizeEnabledCoreIndices,
   normalizeEnabledOptionalIndices,
   type CoreIndexSymbol,
@@ -576,6 +582,10 @@ export function SettingsPanel({
   };
 
   const opacityPct = Math.round((shell?.settings.hudOpacity ?? 0.9) * 100);
+  const uiZoomFactor = clampUiZoomFactor(shell?.settings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR);
+  const uiZoomPct = formatUiZoomPct(uiZoomFactor);
+  const minZoomPct = formatUiZoomPct(MIN_UI_ZOOM_FACTOR);
+  const maxZoomPct = formatUiZoomPct(MAX_UI_ZOOM_FACTOR);
   const updateBusy =
     updateState?.phase === 'checking' ||
     updateState?.phase === 'downloading' ||
@@ -1021,6 +1031,51 @@ export function SettingsPanel({
               value={opacityPct}
               onChange={(e) => void window.api.setHudOpacity(Number(e.target.value) / 100)}
             />
+          </div>
+
+          <div className="setting-row setting-row-zoom">
+            <div>
+              <div>界面缩放（{uiZoomPct}%）</div>
+              <div className="setting-desc">
+                支持 {minZoomPct}%–{maxZoomPct}%（步进 5%），同步缩放悬浮窗、详情浮层与分时双图；快捷键 Ctrl/Cmd + +/-/0
+              </div>
+            </div>
+            <div className="zoom-controls">
+              <div className="segmented-group">
+                {UI_ZOOM_PRESETS.map((preset) => {
+                  const pct = formatUiZoomPct(preset);
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`seg-btn ${uiZoomFactor === preset ? 'active' : ''}`}
+                      onClick={() => void window.api.setUiZoomFactor(preset)}
+                    >
+                      {pct}%
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="zoom-slider-row">
+                <input
+                  type="range"
+                  aria-label="界面缩放比例"
+                  min={minZoomPct}
+                  max={maxZoomPct}
+                  step={5}
+                  value={uiZoomPct}
+                  onChange={(e) => void window.api.setUiZoomFactor(Number(e.target.value) / 100)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={uiZoomFactor === DEFAULT_UI_ZOOM_FACTOR}
+                  onClick={() => void window.api.setUiZoomFactor(DEFAULT_UI_ZOOM_FACTOR)}
+                >
+                  恢复默认 100%
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="setting-row">

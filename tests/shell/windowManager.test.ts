@@ -21,6 +21,9 @@ interface MockBrowserWindowInstance {
   skipTaskbar: boolean;
   destroyed: boolean;
   opacity: number;
+  zoomFactor: number;
+  zoomCalls: number[];
+  visualZoomLimits: [number, number] | null;
   alwaysOnTop: boolean;
   showCalls: number;
   hideCalls: number;
@@ -88,6 +91,9 @@ vi.mock('electron', () => ({
       skipTaskbar: Boolean(opts.skipTaskbar),
       destroyed: false,
       opacity: 1,
+      zoomFactor: 1,
+      zoomCalls: [],
+      visualZoomLimits: null,
       alwaysOnTop: Boolean(opts.alwaysOnTop),
       showCalls: 0,
       hideCalls: 0,
@@ -104,6 +110,13 @@ vi.mock('electron', () => ({
         send: (channel: string, payload: unknown) => {
           instance.sentMessages.push({ channel, payload });
         },
+        setZoomFactor: vi.fn((factor: number) => {
+          instance.zoomFactor = factor;
+          instance.zoomCalls.push(factor);
+        }),
+        setVisualZoomLevelLimits: vi.fn(async (min: number, max: number) => {
+          instance.visualZoomLimits = [min, max];
+        }),
         isDestroyed: () => instance.destroyed,
       },
       on: (event: string, cb: (...args: unknown[]) => void) => addListener(winListeners, event, cb),
@@ -188,7 +201,7 @@ vi.mock('electron', () => ({
   }),
 }));
 
-import { WindowManager } from '../../src/main/windows/windowManager';
+import { WindowManager, resolveZoomShortcutAction } from '../../src/main/windows/windowManager';
 import {
   HUD_DEFAULT_HEIGHT,
   HUD_DEFAULT_WIDTH,
@@ -206,6 +219,7 @@ function makeSettings(overrides?: Partial<DesktopShellSettings>): DesktopShellSe
     hudPosition: null,
     hudSize: null,
     hudOpacity: 0.85,
+    uiZoomFactor: 1,
     alwaysOnTop: true,
     muted: false,
     bossKey: 'Alt+Shift+A',
@@ -688,5 +702,121 @@ describe('WindowManager', () => {
     wm.prepareForQuit({ skipFlush: true });
     vi.advanceTimersByTime(500);
     expect(onPositionCommitted).not.toHaveBeenCalled();
+  });
+
+  it('applies uiZoomFactor to HUD and detail windows, keeps detail bounds untouched, and enforces minimal HUD anti-clipping', () => {
+    const onPositionCommitted = vi.fn();
+    const onSizeCommitted = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings({
+        hudMode: 'standard',
+        hudSize: { width: 380, height: 420 },
+        uiZoomFactor: 1.15,
+      }),
+      onHudPositionCommitted: onPositionCommitted,
+      onHudSizeCommitted: onSizeCommitted,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+    // 115% 下最小尺寸为 391x414，因此 380x420 初始化时被钳制为 391x420 并立即应用 zoomFactor
+    expect(hud.bounds.width).toBe(Math.round(HUD_MIN_WIDTH * 1.15));
+    expect(hud.bounds.height).toBe(420);
+    expect(hud.zoomFactor).toBe(1.15);
+    expect(hud.visualZoomLimits).toEqual([1, 1]);
+
+    hud.emitWebContentsEvent('did-finish-load');
+    expect(hud.zoomCalls.at(-1)).toBe(1.15);
+
+    // 打开详情浮层后同步应用相同缩放
+    wm.openDetail({ tab: 'chart' });
+    const detail = mockWindows[1];
+    expect(detail.zoomFactor).toBe(1.15);
+    const detailBoundsBeforeZoom = { ...detail.bounds };
+
+    // 标准模式下将缩放提升至 125%（新 minSize = 425x450）：HUD 被动撑大至 425x450，详情浮层尺寸纹丝不动，且不污染用户自定义 hudSize
+    expect(wm.applyUiZoomFactor(1.25)).toBe(1.25);
+    expect(hud.zoomFactor).toBe(1.25);
+    expect(detail.zoomFactor).toBe(1.25);
+    expect(detail.bounds).toEqual(detailBoundsBeforeZoom);
+    expect(hud.bounds.width).toBe(Math.round(HUD_MIN_WIDTH * 1.25));
+    expect(hud.bounds.height).toBe(Math.round(HUD_MIN_HEIGHT * 1.25));
+    expect(onSizeCommitted).not.toHaveBeenCalled();
+
+    // 标准模式下将缩放降回 100%：当前 425x450 处于 100% 合法区间内，窗口不强行改大小，仅放开最小尺寸下限至 340x360
+    const boundsBeforeZoomOut = { ...hud.bounds };
+    expect(wm.applyUiZoomFactor(1.0)).toBe(1.0);
+    expect(hud.bounds).toEqual(boundsBeforeZoomOut);
+    expect(hud.minWidth).toBe(HUD_MIN_WIDTH);
+    expect(hud.minHeight).toBe(HUD_MIN_HEIGHT);
+
+    // 切入极简模式后调大缩放至 150%：窗体按 480x318 等比联动且保持不可缩放，不污染标准模式尺寸
+    wm.applyHudMode('minimal');
+    expect(hud.resizable).toBe(false);
+    expect(hud.bounds.width).toBe(HUD_MINIMAL_WIDTH);
+    expect(hud.bounds.height).toBe(HUD_MINIMAL_HEIGHT);
+
+    wm.applyUiZoomFactor(1.5);
+    expect(hud.resizable).toBe(false);
+    expect(hud.bounds.width).toBe(Math.round(HUD_MINIMAL_WIDTH * 1.5));
+    expect(hud.bounds.height).toBe(Math.round(HUD_MINIMAL_HEIGHT * 1.5));
+    expect(onSizeCommitted).not.toHaveBeenCalled();
+  });
+
+  it('intercepts Ctrl/Cmd +/-/0 zoom shortcuts in both HUD and detail windows and routes to onZoomShortcut', () => {
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '=', control: true }, 'win32')).toBe('in');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', code: 'NumpadAdd', control: true }, 'win32')).toBe('in');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '-', control: true }, 'win32')).toBe('out');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '0', control: true }, 'win32')).toBe('reset');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', meta: true }, 'darwin')).toBe('in');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', control: true }, 'darwin')).toBeNull();
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', control: true, alt: true }, 'win32')).toBeNull();
+
+    const onZoomShortcut = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      platform: 'win32',
+      onHudPositionCommitted: vi.fn(),
+      onZoomShortcut,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    wm.openDetail({ tab: 'chart' });
+    const hud = mockWindows[0];
+    const detail = mockWindows[1];
+
+    const hudEvt = { preventDefault: vi.fn() };
+    hud.emitWebContentsEvent('before-input-event', hudEvt, {
+      type: 'keyDown',
+      key: '=',
+      code: 'Equal',
+      control: true,
+    });
+    expect(hudEvt.preventDefault).toHaveBeenCalledTimes(1);
+    expect(onZoomShortcut).toHaveBeenLastCalledWith('in', 'hud');
+
+    const detailEvt = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', detailEvt, {
+      type: 'keyDown',
+      key: '0',
+      code: 'Digit0',
+      control: true,
+    });
+    expect(detailEvt.preventDefault).toHaveBeenCalledTimes(1);
+    expect(onZoomShortcut).toHaveBeenLastCalledWith('reset', 'detail');
+
+    // sendToView 仅发送到目标窗口
+    wm.sendToView('hud', 'shell:ui-zoom-toast', { zoomFactor: 1.05, action: 'in' });
+    expect(hud.sentMessages.at(-1)).toEqual({
+      channel: 'shell:ui-zoom-toast',
+      payload: { zoomFactor: 1.05, action: 'in' },
+    });
+    expect(detail.sentMessages).toHaveLength(0);
   });
 });

@@ -173,6 +173,7 @@ export function resolveReplayKeyboardAction(params: {
 export interface ReplayConsoleContentProps {
   replayState: ReplaySessionState | null;
   selectedSymbol: string;
+  uiZoomFactor?: number;
   replayMuted: boolean;
   paramsOpen: boolean;
   paramDraft: NumericParamDraftStrings | null;
@@ -204,6 +205,7 @@ export interface ReplayConsoleContentProps {
 export function ReplayConsoleContent({
   replayState,
   selectedSymbol,
+  uiZoomFactor,
   replayMuted,
   paramsOpen,
   paramDraft,
@@ -827,6 +829,7 @@ export function ReplayConsoleContent({
             symbol={selectedSymbol}
             alerts={alerts}
             slopeWindow={metrics?.slopeWindow ?? params?.slopeWindow ?? 5}
+            uiZoomFactor={uiZoomFactor}
           />
           <div className="chart-meta-bar">
             <span>
@@ -943,6 +946,7 @@ export interface ReplayLaunchRequest {
 
 export interface ReplayConsolePanelProps {
   monitorConfig: MonitorConfig | null;
+  uiZoomFactor?: number;
   launchRequest: ReplayLaunchRequest | null;
   onLaunchRequestConsumed?: (seq: number) => void;
   onMonitorConfigApplied: (next: MonitorConfig) => void;
@@ -950,6 +954,7 @@ export interface ReplayConsolePanelProps {
 
 export function ReplayConsolePanel({
   monitorConfig,
+  uiZoomFactor,
   launchRequest,
   onLaunchRequestConsumed,
   onMonitorConfigApplied,
@@ -1277,6 +1282,7 @@ export function ReplayConsolePanel({
     <ReplayConsoleContent
       replayState={replayState}
       selectedSymbol={selectedSymbol}
+      uiZoomFactor={uiZoomFactor}
       replayMuted={replayMuted}
       paramsOpen={paramsOpen}
       paramDraft={resolvedDraft}

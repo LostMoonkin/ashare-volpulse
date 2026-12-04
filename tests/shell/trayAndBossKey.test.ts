@@ -311,6 +311,7 @@ describe('TrayManager', () => {
         hudPosition: null,
         hudSize: null,
         hudOpacity: 0.9,
+        uiZoomFactor: 1,
         alwaysOnTop: true,
         muted: false,
         bossKey: 'Alt+Shift+A',
@@ -410,6 +411,7 @@ describe('TrayManager', () => {
           hudPosition: null,
           hudSize: null,
           hudOpacity: 0.9,
+          uiZoomFactor: 1,
           alwaysOnTop: true,
           muted: false,
           bossKey: 'Alt+Shift+A',
@@ -433,6 +435,56 @@ describe('TrayManager', () => {
 
     trayMgr.destroy();
     expect(trayInstance.destroyed).toBe(true);
+  });
+
+  it('exposes UI zoom submenu in tray menu with checked preset and reset action', () => {
+    const onSetUiZoomFactor = vi.fn();
+    const trayMgr = new TrayManager(
+      {
+        onToggleHud: vi.fn(),
+        onToggleDetail: vi.fn(),
+        onToggleMinimalMode: vi.fn(),
+        onToggleAlwaysOnTop: vi.fn(),
+        onToggleMuted: vi.fn(),
+        onToggleAutoLaunch: vi.fn(),
+        onSetUiZoomFactor,
+        onRefreshNow: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onQuit: vi.fn(),
+      },
+      'win32'
+    );
+
+    trayMgr.init(makeShellState(), makeDashboardState());
+    const initialMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const zoomMenu = initialMenu.find((i) => i.label === '界面缩放 (100%)');
+    expect(zoomMenu).toBeDefined();
+    const submenu = (zoomMenu?.submenu ?? []) as Array<Record<string, unknown>>;
+    expect(submenu.find((i) => i.label === '100%（默认）')?.checked).toBe(true);
+    expect(submenu.find((i) => i.label === '恢复默认 (100%)')?.enabled).toBe(false);
+
+    const item125 = submenu.find((i) => i.label === '125%');
+    (item125?.click as () => void)?.();
+    expect(onSetUiZoomFactor).toHaveBeenCalledWith(1.25);
+
+    trayMgr.updateShellState(
+      makeShellState({
+        settings: {
+          ...makeShellState().settings,
+          uiZoomFactor: 1.25,
+        },
+      })
+    );
+    const updatedMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const updatedZoomMenu = updatedMenu.find((i) => i.label === '界面缩放 (125%)');
+    const updatedSubmenu = (updatedZoomMenu?.submenu ?? []) as Array<Record<string, unknown>>;
+    expect(updatedSubmenu.find((i) => i.label === '125%')?.checked).toBe(true);
+    const resetItem = updatedSubmenu.find((i) => i.label === '恢复默认 (100%)');
+    expect(resetItem?.enabled).toBe(true);
+    (resetItem?.click as () => void)?.();
+    expect(onSetUiZoomFactor).toHaveBeenCalledWith(1);
+
+    trayMgr.destroy();
   });
 
   it('does not bind click-to-toggle on macOS so menu bar click only opens context menu', () => {

@@ -260,6 +260,7 @@ export const SETTING_MUTED = 'shell.muted';
 export const SETTING_BOSS_KEY = 'shell.bossKey';
 export const SETTING_AUTO_LAUNCH = 'shell.autoLaunch';
 export const SETTING_HUD_MODE = 'shell.hudMode';
+export const SETTING_UI_ZOOM_FACTOR = 'shell.uiZoomFactor';
 export const SETTING_MONITOR_CONFIG = 'monitor.config';
 export const SETTING_AUTO_CHECK_UPDATE = 'update.autoCheckOnStartup';
 
@@ -279,9 +280,39 @@ export const ALLOWED_SLOPE_WINDOWS = [3, 5, 10] as const;
 export const DEFAULT_HUD_OPACITY = 0.9;
 export const MIN_HUD_OPACITY = 0.3;
 export const MAX_HUD_OPACITY = 1.0;
+export const DEFAULT_UI_ZOOM_FACTOR = 1.0;
+export const MIN_UI_ZOOM_FACTOR = 0.85;
+export const MAX_UI_ZOOM_FACTOR = 1.5;
+export const UI_ZOOM_STEP = 0.05;
+/** 设置页与托盘菜单提供的常用界面缩放快捷档位 */
+export const UI_ZOOM_PRESETS = [0.9, 1.0, 1.15, 1.25, 1.4, 1.5] as const;
 export const DEFAULT_BOSS_KEY = 'Alt+Shift+A';
 export const DEFAULT_HUD_MODE = 'standard' as const;
 export const HUD_MINIMAL_WATCHLIST_LIMIT = 3;
+
+/** 将界面缩放因子钳制到 [0.85, 1.50] 并对齐 0.05（5%）步进；非法值回退默认 1.0 */
+export function clampUiZoomFactor(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_UI_ZOOM_FACTOR;
+  }
+  const clamped = Math.max(MIN_UI_ZOOM_FACTOR, Math.min(MAX_UI_ZOOM_FACTOR, value));
+  const stepped = Math.round(clamped / UI_ZOOM_STEP) * UI_ZOOM_STEP;
+  return Number(Math.max(MIN_UI_ZOOM_FACTOR, Math.min(MAX_UI_ZOOM_FACTOR, stepped)).toFixed(2));
+}
+
+/** 按步数增减界面缩放因子（+1 表示放大 5%，-1 表示缩小 5%），结果保持在合法区间内 */
+export function stepUiZoomFactor(current: number, deltaSteps: number): number {
+  const base = clampUiZoomFactor(current);
+  if (typeof deltaSteps !== 'number' || !Number.isFinite(deltaSteps) || deltaSteps === 0) {
+    return base;
+  }
+  return clampUiZoomFactor(base + deltaSteps * UI_ZOOM_STEP);
+}
+
+/** 将界面缩放因子格式化为整数百分比（如 1.15 -> 115） */
+export function formatUiZoomPct(factor: number): number {
+  return Math.round(clampUiZoomFactor(factor) * 100);
+}
 
 /** 双态窗口默认尺寸与缩放边界（像素） */
 export const HUD_DEFAULT_WIDTH = 400;

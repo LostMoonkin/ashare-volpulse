@@ -7,8 +7,10 @@ import {
   APP_USER_MODEL_ID,
   DATABASE_FILENAME,
   DEFAULT_RETENTION_TRADING_DAYS,
+  DEFAULT_UI_ZOOM_FACTOR,
   ENCRYPTED_KEY_FILENAME,
   MARKET_TOTAL_SYMBOL,
+  stepUiZoomFactor,
   type ReplaySpeedMultiplier,
 } from '../shared/constants';
 import { IPC_CHANNELS } from '../shared/ipc';
@@ -25,6 +27,8 @@ import type {
   ProviderHealthStatus,
   ReplayApplyParamsResult,
   ReplayMonitorParams,
+  UiZoomShortcutAction,
+  UiZoomToastPayload,
   UninstallCleanupPreview,
   UninstallCleanupResult,
   WatchlistAddInput,
@@ -268,6 +272,33 @@ function updateHudMode(mode: HudMode): DesktopShellState {
   shellSettings = { ...shellSettings, hudMode: normalized };
   windowManager.applyHudMode(normalized);
   return syncShellState();
+}
+
+function updateUiZoomFactor(zoomFactor: number): DesktopShellState {
+  if (!settingsStore || !shellSettings || !windowManager) {
+    throw new Error('Desktop shell is not ready.');
+  }
+  const normalized = settingsStore.setUiZoomFactor(zoomFactor);
+  shellSettings = { ...shellSettings, uiZoomFactor: normalized };
+  windowManager.applyUiZoomFactor(normalized);
+  return syncShellState();
+}
+
+function handleUiZoomShortcut(action: UiZoomShortcutAction, sourceView: 'hud' | 'detail'): void {
+  if (!settingsStore || !shellSettings || !windowManager) {
+    return;
+  }
+  const current = shellSettings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR;
+  const target =
+    action === 'reset'
+      ? DEFAULT_UI_ZOOM_FACTOR
+      : stepUiZoomFactor(current, action === 'in' ? 1 : -1);
+  const nextState = target !== current ? updateUiZoomFactor(target) : buildShellState();
+  const payload: UiZoomToastPayload = {
+    zoomFactor: nextState.settings.uiZoomFactor,
+    action,
+  };
+  windowManager.sendToView(sourceView, IPC_CHANNELS.SHELL_UI_ZOOM_TOAST, payload);
 }
 
 function requestQuit(options?: { skipFlush?: boolean }): void {
@@ -616,6 +647,13 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    IPC_CHANNELS.SHELL_SET_UI_ZOOM_FACTOR,
+    (_event, zoomFactor: number): DesktopShellState => {
+      return updateUiZoomFactor(zoomFactor);
+    }
+  );
+
   ipcMain.handle(IPC_CHANNELS.SHELL_SET_DETAIL_MODAL_OPEN, (_event, open: boolean): void => {
     windowManager?.setDetailEscapeSuppressed(Boolean(open));
   });
@@ -897,9 +935,12 @@ async function initServices(): Promise<void> {
     },
     onHudSizeCommitted: (size) => {
       if (!settingsStore || !shellSettings) return;
-      const saved = settingsStore.setHudSize(size);
+      const saved = settingsStore.setHudSize(size, shellSettings.uiZoomFactor);
       shellSettings = { ...shellSettings, hudSize: saved };
       syncShellState();
+    },
+    onZoomShortcut: (action, view) => {
+      handleUiZoomShortcut(action, view);
     },
     onStateChanged: () => {
       if (shellSettings && windowManager && bossKeyManager) {
@@ -959,6 +1000,9 @@ async function initServices(): Promise<void> {
     },
     onToggleAutoLaunch: (next) => {
       updateAutoLaunch(next);
+    },
+    onSetUiZoomFactor: (zoomFactor) => {
+      updateUiZoomFactor(zoomFactor);
     },
     onRefreshNow: () => {
       if (replayEngine) {
