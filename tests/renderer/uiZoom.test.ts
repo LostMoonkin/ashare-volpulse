@@ -2,7 +2,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { formatZoomToastMessage } from '../../src/renderer/src/components/ZoomToast';
-import { SettingsPanel } from '../../src/renderer/src/detail/SettingsPanel';
+import {
+  SettingsPanel,
+  createZoomSliderController,
+} from '../../src/renderer/src/detail/SettingsPanel';
 import type { DesktopShellState, MonitorConfig } from '../../src/shared/types';
 
 function makeShellState(uiZoomFactor: number): DesktopShellState {
@@ -101,5 +104,30 @@ describe('UI zoom rendering & toast formatting', () => {
     );
     expect(html100).toContain('界面缩放（100%）');
     expect(html100).toContain('disabled="">恢复默认 100%</button>');
+  });
+
+  it('defers zoom factor commit until pointer release while dragging slider, but commits keyboard changes immediately', () => {
+    const ctrl = createZoomSliderController();
+
+    // 鼠标按住拖动期间：仅更新本地草稿百分比，不触发 setZoomFactor 防止坐标系漂移自激
+    ctrl.beginDrag();
+    expect(ctrl.isDragging()).toBe(true);
+    expect(ctrl.handleChange(105, 1.0)).toEqual({ draftPct: 105, commitFactor: null });
+    expect(ctrl.handleChange(115, 1.0)).toEqual({ draftPct: 115, commitFactor: null });
+    expect(ctrl.handleChange(120, 1.0)).toEqual({ draftPct: 120, commitFactor: null });
+
+    // 松手后一次性提交最终目标倍率
+    expect(ctrl.endDrag(1.0)).toEqual({ draftPct: null, commitFactor: 1.2 });
+    expect(ctrl.isDragging()).toBe(false);
+    expect(ctrl.getDraftPct()).toBeNull();
+
+    // 拖动后又拖回原值再松手：不产生冗余提交
+    ctrl.beginDrag();
+    expect(ctrl.handleChange(130, 1.2)).toEqual({ draftPct: 130, commitFactor: null });
+    expect(ctrl.handleChange(120, 1.2)).toEqual({ draftPct: 120, commitFactor: null });
+    expect(ctrl.endDrag(1.2)).toEqual({ draftPct: null, commitFactor: null });
+
+    // 键盘方向键微调（非拖拽态）：直接提交目标倍率
+    expect(ctrl.handleChange(125, 1.2)).toEqual({ draftPct: null, commitFactor: 1.25 });
   });
 });

@@ -84,6 +84,67 @@ function parseFiniteOrFallback(raw: string, fallback: number): number {
   return Number.isFinite(num) ? num : fallback;
 }
 
+/** 界面缩放滑块拖动状态归约器（拖动期间仅更新本地预览避免缩放自激漂移，松手后再提交生效） */
+export interface ZoomSliderController {
+  isDragging: () => boolean;
+  getDraftPct: () => number | null;
+  beginDrag: () => void;
+  handleChange: (nextPct: number, currentCommittedFactor: number) => {
+    draftPct: number | null;
+    commitFactor: number | null;
+  };
+  endDrag: (currentCommittedFactor: number) => {
+    draftPct: null;
+    commitFactor: number | null;
+  };
+  cancelDrag: () => void;
+}
+
+export function createZoomSliderController(): ZoomSliderController {
+  let dragging = false;
+  let draftPct: number | null = null;
+
+  return {
+    isDragging: () => dragging,
+    getDraftPct: () => draftPct,
+    beginDrag: () => {
+      dragging = true;
+    },
+    handleChange: (nextPct: number, currentCommittedFactor: number) => {
+      const normalizedFactor = clampUiZoomFactor(nextPct / 100);
+      const normalizedPct = formatUiZoomPct(normalizedFactor);
+      if (dragging) {
+        draftPct = normalizedPct;
+        return { draftPct: normalizedPct, commitFactor: null };
+      }
+      draftPct = null;
+      const committed = clampUiZoomFactor(currentCommittedFactor);
+      return {
+        draftPct: null,
+        commitFactor: normalizedFactor !== committed ? normalizedFactor : null,
+      };
+    },
+    endDrag: (currentCommittedFactor: number) => {
+      dragging = false;
+      const pending = draftPct;
+      draftPct = null;
+      if (pending === null) {
+        return { draftPct: null, commitFactor: null };
+      }
+      const nextFactor = clampUiZoomFactor(pending / 100);
+      const committed = clampUiZoomFactor(currentCommittedFactor);
+      return {
+        draftPct: null,
+        commitFactor: nextFactor !== committed ? nextFactor : null,
+      };
+    },
+    cancelDrag: () => {
+      dragging = false;
+      draftPct = null;
+    },
+  };
+}
+
 function formatSecretSource(source: SecretStatus['source']): string {
   switch (source) {
     case 'safeStorage':
@@ -308,6 +369,15 @@ export function SettingsPanel({
 
   const [retention, setRetention] = useState<DatabaseRetentionStats | null>(null);
   const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
+  const [zoomDraftPct, setZoomDraftPct] = useState<number | null>(null);
+  const zoomSliderCtrlRef = useRef<ZoomSliderController | null>(null);
+  if (!zoomSliderCtrlRef.current) {
+    zoomSliderCtrlRef.current = createZoomSliderController();
+  }
+  const zoomCleanupListenersRef = useRef<(() => void) | null>(null);
+  const currentZoomFactorRef = useRef<number>(
+    clampUiZoomFactor(shell?.settings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR)
+  );
   const [cleanupPreview, setCleanupPreview] = useState<UninstallCleanupPreview | null>(null);
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [cleanupExecuting, setCleanupExecuting] = useState(false);
@@ -583,9 +653,72 @@ export function SettingsPanel({
 
   const opacityPct = Math.round((shell?.settings.hudOpacity ?? 0.9) * 100);
   const uiZoomFactor = clampUiZoomFactor(shell?.settings.uiZoomFactor ?? DEFAULT_UI_ZOOM_FACTOR);
+  currentZoomFactorRef.current = uiZoomFactor;
   const uiZoomPct = formatUiZoomPct(uiZoomFactor);
+  const displayZoomPct = zoomDraftPct ?? uiZoomPct;
+  const displayZoomFactor = clampUiZoomFactor(displayZoomPct / 100);
   const minZoomPct = formatUiZoomPct(MIN_UI_ZOOM_FACTOR);
   const maxZoomPct = formatUiZoomPct(MAX_UI_ZOOM_FACTOR);
+
+  useEffect(() => {
+    return () => {
+      zoomCleanupListenersRef.current?.();
+      zoomCleanupListenersRef.current = null;
+      zoomSliderCtrlRef.current?.cancelDrag();
+    };
+  }, []);
+
+  const detachZoomDragListeners = () => {
+    zoomCleanupListenersRef.current?.();
+    zoomCleanupListenersRef.current = null;
+  };
+
+  const commitZoomDrag = () => {
+    detachZoomDragListeners();
+    const ctrl = zoomSliderCtrlRef.current;
+    if (!ctrl) return;
+    const { commitFactor } = ctrl.endDrag(currentZoomFactorRef.current);
+    setZoomDraftPct(null);
+    if (commitFactor !== null) {
+      void window.api.setUiZoomFactor(commitFactor);
+    }
+  };
+
+  const handleZoomSliderPointerDown = () => {
+    const ctrl = zoomSliderCtrlRef.current;
+    if (!ctrl) return;
+    detachZoomDragListeners();
+    ctrl.beginDrag();
+
+    if (typeof window !== 'undefined') {
+      const onFinish = () => commitZoomDrag();
+      window.addEventListener('pointerup', onFinish);
+      window.addEventListener('pointercancel', onFinish);
+      window.addEventListener('blur', onFinish);
+      zoomCleanupListenersRef.current = () => {
+        window.removeEventListener('pointerup', onFinish);
+        window.removeEventListener('pointercancel', onFinish);
+        window.removeEventListener('blur', onFinish);
+      };
+    }
+  };
+
+  const handleZoomSliderChange = (nextPct: number) => {
+    const ctrl = zoomSliderCtrlRef.current;
+    if (!ctrl) return;
+    const { draftPct, commitFactor } = ctrl.handleChange(nextPct, currentZoomFactorRef.current);
+    setZoomDraftPct(draftPct);
+    if (commitFactor !== null) {
+      void window.api.setUiZoomFactor(commitFactor);
+    }
+  };
+
+  const handleApplyZoomPreset = (factor: number) => {
+    detachZoomDragListeners();
+    zoomSliderCtrlRef.current?.cancelDrag();
+    setZoomDraftPct(null);
+    void window.api.setUiZoomFactor(factor);
+  };
   const updateBusy =
     updateState?.phase === 'checking' ||
     updateState?.phase === 'downloading' ||
@@ -1035,9 +1168,11 @@ export function SettingsPanel({
 
           <div className="setting-row setting-row-zoom">
             <div>
-              <div>界面缩放（{uiZoomPct}%）</div>
+              <div>
+                界面缩放（{displayZoomPct}%{zoomDraftPct !== null ? ' · 松手生效' : ''}）
+              </div>
               <div className="setting-desc">
-                支持 {minZoomPct}%–{maxZoomPct}%（步进 5%），同步缩放悬浮窗、详情浮层与分时双图；快捷键 Ctrl/Cmd + +/-/0
+                支持 {minZoomPct}%–{maxZoomPct}%（步进 5%），拖动滑块松手后生效；快捷键 Ctrl/Cmd + +/-/0
               </div>
             </div>
             <div className="zoom-controls">
@@ -1048,8 +1183,8 @@ export function SettingsPanel({
                     <button
                       key={preset}
                       type="button"
-                      className={`seg-btn ${uiZoomFactor === preset ? 'active' : ''}`}
-                      onClick={() => void window.api.setUiZoomFactor(preset)}
+                      className={`seg-btn ${displayZoomFactor === preset ? 'active' : ''}`}
+                      onClick={() => handleApplyZoomPreset(preset)}
                     >
                       {pct}%
                     </button>
@@ -1063,14 +1198,16 @@ export function SettingsPanel({
                   min={minZoomPct}
                   max={maxZoomPct}
                   step={5}
-                  value={uiZoomPct}
-                  onChange={(e) => void window.api.setUiZoomFactor(Number(e.target.value) / 100)}
+                  value={displayZoomPct}
+                  onPointerDown={handleZoomSliderPointerDown}
+                  onPointerUp={commitZoomDrag}
+                  onChange={(e) => handleZoomSliderChange(Number(e.target.value))}
                 />
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={uiZoomFactor === DEFAULT_UI_ZOOM_FACTOR}
-                  onClick={() => void window.api.setUiZoomFactor(DEFAULT_UI_ZOOM_FACTOR)}
+                  disabled={displayZoomFactor === DEFAULT_UI_ZOOM_FACTOR}
+                  onClick={() => handleApplyZoomPreset(DEFAULT_UI_ZOOM_FACTOR)}
                 >
                   恢复默认 100%
                 </button>
