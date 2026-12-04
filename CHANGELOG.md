@@ -2,6 +2,19 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-04
+
+### Added
+- 新增全局界面缩放能力（`85%–150%`，步进 `5%`，默认 `100%`），基于 Electron 原生缩放同步高清放大悬浮窗 HUD、详情浮层与 ECharts 分时能量双图（Issue #5）：
+  - **多入口实时调节**：详情浮层「设置」页新增「界面缩放」区域，支持常用档位（`90% / 100% / 115% / 125% / 140% / 150%`）、基于物理屏幕坐标（`screenX`）驱动的无漂移实时滑块及一键「恢复默认 100%」；系统托盘右键菜单同步新增「界面缩放」子菜单。
+  - **窗口内快捷热键与轻提示**：焦点位于 HUD 或详情浮层时，支持 `Ctrl/Cmd + + / - / 0` 实时放大、缩小与重置，并拦截原生默认缩放防止状态脱节（含 macOS 自定义应用菜单适配与 Windows `Ctrl+Insert` 防误判），触发后在当前窗口角落展示短暂缩放轻提示。
+  - **窗口边界最小干预与防裁切联动**：极简模式 HUD 按当前倍率等比联动尺寸（`round(320 × scale) × round(212 × scale)`，受显示器工作区钳制）并保持贴边对齐，确保 3 条自选股完整可见且不污染标准模式自定义尺寸；标准模式 HUD 尊重用户当前窗体尺寸，仅在倍率升高导致小于新最小尺寸时自动最小干预扩窗；详情浮层保持用户当前窗体大小，顶栏支持高倍率流式折行。
+  - **ECharts 图表高清同步与持久化**：倍率变更引起 `devicePixelRatio` 变化时自动刷新/重建「分时能量」与「复盘回放」中的 ECharts 双图画布，保证折线与刻度锐利清晰；缩放配置持久化至本地 SQLite 并在重启后自动恢复。
+
+### Docs & Specs
+- 新增全局界面缩放轻量规范 [`docs/specs/ui-zoom-scaling.md`](docs/specs/ui-zoom-scaling.md) 并登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`README.md`](README.md) 与 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 补充全局界面缩放功能与 `Ctrl / Cmd + + / - / 0` 快捷键说明。
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
