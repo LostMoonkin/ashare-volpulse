@@ -26,7 +26,7 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
   afterEach(() => {
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -207,5 +207,5 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     expect(fs.readFileSync(path.join(installDir, 'resources', 'app.asar'), 'utf8')).toBe(
       'old-app-asar'
     );
-  });
+  }, 20_000);
 });

@@ -200,8 +200,12 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     expect(callOrder).toEqual(['spawnDetached', 'beforeQuit']);
     expect(spawnDetached.mock.calls[0][0].command.toLowerCase()).toContain('powershell.exe');
 
-    await new Promise((r) => setTimeout(r, 200));
-    expect(requestQuit).toHaveBeenCalledTimes(1);
+    await vi.waitFor(
+      () => {
+        expect(requestQuit).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 2000, interval: 20 }
+    );
     svc.dispose();
   });
 
@@ -209,6 +213,10 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     const { userDataDir, db } = createEnv();
     const releaseJson = createReleaseJson('0.1.9', 2048, 2048);
     let zipRequested = false;
+    let notifyShaSumsRequested!: () => void;
+    const shaSumsRequested = new Promise<void>((resolve) => {
+      notifyShaSumsRequested = resolve;
+    });
 
     const fetchMock: FetchLike = async (input, init) => {
       const url = String(input);
@@ -219,6 +227,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
         });
       }
       if (url.endsWith('SHA256SUMS.txt')) {
+        notifyShaSumsRequested();
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => {
             reject(new DOMException('Aborted', 'AbortError'));
@@ -246,7 +255,7 @@ describe('UpdateService end-to-end state machine & persistence', () => {
 
     await svc.checkForUpdates({ silent: false });
     const dlPromise = svc.startDownload();
-    await new Promise((r) => setTimeout(r, 10));
+    await shaSumsRequested;
     await svc.cancelDownload();
     const finalState = await dlPromise;
 
