@@ -67,6 +67,15 @@ describe('ShellSettingsStore', () => {
     expect(store.setHudSize({ width: 120, height: 1800 })).toEqual({ width: 340, height: 960 });
     expect(new ShellSettingsStore(db).load().hudSize).toEqual({ width: 340, height: 960 });
 
+    // 100% 下保存较小自定义尺寸 360x400，随后切到极简模式并升至 150% 重启，不应污染原保存的 360x400
+    expect(store.setUiZoomFactor(1.0)).toBe(1);
+    expect(store.setHudSize({ width: 360, height: 400 }, 1.0)).toEqual({ width: 360, height: 400 });
+    expect(store.setHudMode('minimal')).toBe('minimal');
+    expect(store.setUiZoomFactor(1.5)).toBe(1.5);
+    const reloadedMinimalHighZoom = new ShellSettingsStore(db).load();
+    expect(reloadedMinimalHighZoom.uiZoomFactor).toBe(1.5);
+    expect(reloadedMinimalHighZoom.hudSize).toEqual({ width: 360, height: 400 });
+
     // 缩放倍率上下界钳制与高倍率大尺寸持久化（150% 下允许超过 100% 上限 720x960）
     expect(store.setUiZoomFactor(0.5)).toBe(0.85);
     expect(store.setUiZoomFactor(2.4)).toBe(1.5);

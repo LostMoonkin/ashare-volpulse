@@ -478,11 +478,30 @@ describe('TrayManager', () => {
     const updatedMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
     const updatedZoomMenu = updatedMenu.find((i) => i.label === '界面缩放 (125%)');
     const updatedSubmenu = (updatedZoomMenu?.submenu ?? []) as Array<Record<string, unknown>>;
+    expect(updatedSubmenu.find((i) => i.label === '125%')?.type).toBe('checkbox');
     expect(updatedSubmenu.find((i) => i.label === '125%')?.checked).toBe(true);
     const resetItem = updatedSubmenu.find((i) => i.label === '恢复默认 (100%)');
     expect(resetItem?.enabled).toBe(true);
     (resetItem?.click as () => void)?.();
     expect(onSetUiZoomFactor).toHaveBeenCalledWith(1);
+
+    // 处于非预设档位（如 120%）时：标题正确反映 120%，且所有预设项均为 checkbox 且不误勾选首项 90%
+    trayMgr.updateShellState(
+      makeShellState({
+        settings: {
+          ...makeShellState().settings,
+          uiZoomFactor: 1.2,
+        },
+      })
+    );
+    const nonPresetMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const nonPresetZoomMenu = nonPresetMenu.find((i) => i.label === '界面缩放 (120%)');
+    expect(nonPresetZoomMenu).toBeDefined();
+    const nonPresetSubmenu = (nonPresetZoomMenu?.submenu ?? []) as Array<Record<string, unknown>>;
+    const presetItems = nonPresetSubmenu.filter((i) => i.type === 'checkbox');
+    expect(presetItems.length).toBeGreaterThan(0);
+    expect(presetItems.every((i) => i.checked === false)).toBe(true);
+    expect(nonPresetSubmenu.find((i) => i.label === '恢复默认 (100%)')?.enabled).toBe(true);
 
     trayMgr.destroy();
   });

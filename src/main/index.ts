@@ -1,7 +1,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { app, ipcMain, nativeImage, safeStorage, shell, type NativeImage } from 'electron';
+import {
+  Menu,
+  app,
+  ipcMain,
+  nativeImage,
+  safeStorage,
+  shell,
+  type MenuItemConstructorOptions,
+  type NativeImage,
+} from 'electron';
 import { getShanghaiParts } from '../core/tradingClock';
 import {
   APP_USER_MODEL_ID,
@@ -1142,6 +1151,69 @@ async function initServices(): Promise<void> {
   });
 }
 
+function setupApplicationMenu(): void {
+  if (process.platform === 'darwin') {
+    // macOS 下用自定义应用菜单替换默认菜单，移除原生 zoomIn/zoomOut/resetZoom role 防止绕过主进程状态同步，同时保留标准编辑快捷键
+    const routeMenuZoom = (action: UiZoomShortcutAction): void => {
+      const targetView = windowManager?.getFocusedView() ?? 'hud';
+      handleUiZoomShortcut(action, targetView);
+    };
+    const template: MenuItemConstructorOptions[] = [
+      {
+        label: app.name,
+        submenu: [
+          { role: 'hide' },
+          { role: 'hideOthers' },
+          { role: 'unhide' },
+          { type: 'separator' },
+          {
+            label: '退出',
+            accelerator: 'Command+Q',
+            click: () => requestQuit(),
+          },
+        ],
+      },
+      {
+        label: '编辑',
+        submenu: [
+          { role: 'undo' },
+          { role: 'redo' },
+          { type: 'separator' },
+          { role: 'cut' },
+          { role: 'copy' },
+          { role: 'paste' },
+          { role: 'selectAll' },
+        ],
+      },
+      {
+        label: '视图',
+        submenu: [
+          {
+            label: '放大界面',
+            accelerator: 'Command+=',
+            click: () => routeMenuZoom('in'),
+          },
+          {
+            label: '缩小界面',
+            accelerator: 'Command+-',
+            click: () => routeMenuZoom('out'),
+          },
+          {
+            label: '恢复默认缩放 (100%)',
+            accelerator: 'Command+0',
+            click: () => routeMenuZoom('reset'),
+          },
+        ],
+      },
+    ];
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+    return;
+  }
+
+  // Windows / Linux 无原生顶栏菜单需求，移除默认菜单防止其抢占 Ctrl + +/-/0 等缩放快捷键
+  Menu.setApplicationMenu(null);
+}
+
 if (replayCliParseError) {
   // --replay 参数非法时快速失败退出，严禁静默降级为实盘实时轮询
   app.exit(1);
@@ -1155,6 +1227,7 @@ if (replayCliParseError) {
   app
     .whenReady()
     .then(async () => {
+      setupApplicationMenu();
       // macOS 作为菜单栏 + 悬浮窗驻留工具运行，不占用 Dock 图标
       if (process.platform === 'darwin') {
         app.dock?.hide();

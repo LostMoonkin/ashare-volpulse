@@ -72,16 +72,12 @@ export function EnergyDualChart({
     return instance;
   };
 
-  // 初始化单个 ECharts 实例并在卸载时销毁，避免高频更新产生实例泄漏
+  // 初始化单个 ECharts 实例并在卸载时销毁，避免高频更新产生实例泄漏（首次渲染由下方 [dataset] effect 统一 setOption，避免双次构图）
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    const instance = initChartInstance(el);
-    instance.setOption(buildEnergyChartOption(datasetRef.current), {
-      notMerge: false,
-      replaceMerge: ['series'],
-    });
+    initChartInstance(el);
 
     let resizeRaf = 0;
     const observer = new ResizeObserver(() => {

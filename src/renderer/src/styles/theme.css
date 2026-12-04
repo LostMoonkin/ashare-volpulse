@@ -726,15 +726,17 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   padding: 9px 14px;
   background: rgba(22, 27, 34, 0.96);
   border-bottom: 1px solid var(--border-subtle);
-  gap: 12px;
+  gap: 8px 12px;
 }
 
 .detail-tabs {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -749,6 +751,7 @@ body,
   border-radius: 7px;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
 }
 

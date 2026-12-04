@@ -3,6 +3,12 @@ import {
   DEFAULT_HUD_MODE,
   DEFAULT_HUD_OPACITY,
   DEFAULT_UI_ZOOM_FACTOR,
+  HUD_MAX_HEIGHT,
+  HUD_MAX_WIDTH,
+  HUD_MIN_HEIGHT,
+  HUD_MIN_WIDTH,
+  MAX_UI_ZOOM_FACTOR,
+  MIN_UI_ZOOM_FACTOR,
   SETTING_ALWAYS_ON_TOP,
   SETTING_AUTO_LAUNCH,
   SETTING_BOSS_KEY,
@@ -38,13 +44,27 @@ function parseWindowPosition(raw: unknown): WindowPosition | null {
   };
 }
 
-function parseWindowSize(raw: unknown, zoomFactor = DEFAULT_UI_ZOOM_FACTOR): WindowSize | null {
+const STORED_HUD_MIN_WIDTH = Math.round(HUD_MIN_WIDTH * MIN_UI_ZOOM_FACTOR);
+const STORED_HUD_MIN_HEIGHT = Math.round(HUD_MIN_HEIGHT * MIN_UI_ZOOM_FACTOR);
+const STORED_HUD_MAX_WIDTH = Math.round(HUD_MAX_WIDTH * MAX_UI_ZOOM_FACTOR);
+const STORED_HUD_MAX_HEIGHT = Math.round(HUD_MAX_HEIGHT * MAX_UI_ZOOM_FACTOR);
+
+/**
+ * 读取已持久化的标准模式 HUD 尺寸时仅按全局缩放总包络做防脏数据校验，
+ * 避免在高倍率重启或极简模式下提前改写用户原保存的标准模式自定义尺寸（实际展示钳制由 WindowManager 按当前倍率动态执行）。
+ */
+function parseWindowSize(raw: unknown): WindowSize | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as { width?: unknown; height?: unknown };
   if (typeof candidate.width !== 'number' || typeof candidate.height !== 'number') return null;
   if (!Number.isFinite(candidate.width) || !Number.isFinite(candidate.height)) return null;
   if (candidate.width <= 0 || candidate.height <= 0) return null;
-  return clampHudStandardSize({ width: candidate.width, height: candidate.height }, undefined, zoomFactor);
+  return {
+    width: Math.round(Math.max(STORED_HUD_MIN_WIDTH, Math.min(STORED_HUD_MAX_WIDTH, candidate.width))),
+    height: Math.round(
+      Math.max(STORED_HUD_MIN_HEIGHT, Math.min(STORED_HUD_MAX_HEIGHT, candidate.height))
+    ),
+  };
 }
 
 /**
@@ -76,7 +96,7 @@ export class ShellSettingsStore {
 
     return {
       hudPosition: parseWindowPosition(rawPosition),
-      hudSize: parseWindowSize(rawSize, uiZoomFactor),
+      hudSize: parseWindowSize(rawSize),
       hudOpacity:
         typeof rawOpacity === 'number' ? clampHudOpacity(rawOpacity) : DEFAULT_HUD_OPACITY,
       uiZoomFactor,

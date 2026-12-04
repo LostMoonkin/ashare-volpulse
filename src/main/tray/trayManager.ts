@@ -331,7 +331,7 @@ export class TrayManager {
               const pct = formatUiZoomPct(preset);
               return {
                 label: preset === DEFAULT_UI_ZOOM_FACTOR ? `${pct}%（默认）` : `${pct}%`,
-                type: 'radio' as const,
+                type: 'checkbox' as const,
                 checked: currentZoom === preset,
                 click: () => this.actions.onSetUiZoomFactor?.(preset),
               };

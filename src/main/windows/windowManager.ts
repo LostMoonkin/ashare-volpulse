@@ -24,6 +24,7 @@ import {
   computeDetailOverlayBounds,
   computeResizedHudBounds,
   computeZoomAdjustedHudBounds,
+  findTargetWorkArea,
   getHudMaxSizeForMode,
   getHudMinSizeForMode,
   getHudSizeForMode,
@@ -69,7 +70,7 @@ export function resolveZoomShortcutAction(
   if (key === '-' || key === '_' || code === 'Minus' || code === 'NumpadSubtract') {
     return 'out';
   }
-  if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
+  if (key === '0' || code === 'Digit0' || (code === 'Numpad0' && key !== 'Insert')) {
     return 'reset';
   }
   return null;
@@ -229,6 +230,27 @@ export class WindowManager {
     return this.cleanupPromptSeq;
   }
 
+  /** 返回当前获得输入焦点的应用视图窗口（供 macOS 应用菜单缩放项精准定位轻提示目标） */
+  getFocusedView(): 'hud' | 'detail' | null {
+    if (
+      this.detailWindow &&
+      !this.detailWindow.isDestroyed() &&
+      typeof this.detailWindow.isFocused === 'function' &&
+      this.detailWindow.isFocused()
+    ) {
+      return 'detail';
+    }
+    if (
+      this.hudWindow &&
+      !this.hudWindow.isDestroyed() &&
+      typeof this.hudWindow.isFocused === 'function' &&
+      this.hudWindow.isFocused()
+    ) {
+      return 'hud';
+    }
+    return null;
+  }
+
   private syncDetailTaskbarPresence(win: BrowserWindow, visible: boolean): void {
     if (this.platform !== 'win32' || win.isDestroyed()) return;
     if (typeof win.setSkipTaskbar === 'function') {
@@ -298,7 +320,7 @@ export class WindowManager {
       win.webContents.setZoomFactor(factor);
     }
     if (typeof win.webContents.setVisualZoomLevelLimits === 'function') {
-      void win.webContents.setVisualZoomLevelLimits(1, 1);
+      void Promise.resolve(win.webContents.setVisualZoomLevelLimits(1, 1)).catch(() => {});
     }
   }
 
@@ -386,10 +408,13 @@ export class WindowManager {
       workAreas,
       primaryWorkArea
     );
+    const targetWa = findTargetWorkArea(bounds, workAreas, primaryWorkArea);
+    const clampedMaxWidth = Math.min(maxSize.width, Math.max(1, Math.round(targetWa.width)));
+    const clampedMaxHeight = Math.min(maxSize.height, Math.max(1, Math.round(targetWa.height)));
     const effectiveMinWidth = Math.min(minSize.width, bounds.width);
     const effectiveMinHeight = Math.min(minSize.height, bounds.height);
-    const effectiveMaxWidth = Math.max(effectiveMinWidth, maxSize.width);
-    const effectiveMaxHeight = Math.max(effectiveMinHeight, maxSize.height);
+    const effectiveMaxWidth = Math.max(effectiveMinWidth, bounds.width, clampedMaxWidth);
+    const effectiveMaxHeight = Math.max(effectiveMinHeight, bounds.height, clampedMaxHeight);
 
     this.hudReady = false;
     this.hudDesiredVisible = true;
@@ -799,6 +824,7 @@ export class WindowManager {
     if (this.settings.hudMode === 'standard') {
       this.flushPendingResizeSave();
     }
+    this.flushPendingMoveSave();
 
     this.settings = { ...this.settings, uiZoomFactor: normalized };
 
@@ -831,19 +857,28 @@ export class WindowManager {
         }
       }
 
+      const looseMaxW = Math.max(adjusted.maxSize.width, current.width, adjusted.nextBounds.width);
+      const looseMaxH = Math.max(adjusted.maxSize.height, current.height, adjusted.nextBounds.height);
+      const looseMinW = Math.min(adjusted.minSize.width, current.width, adjusted.nextBounds.width);
+      const looseMinH = Math.min(adjusted.minSize.height, current.height, adjusted.nextBounds.height);
+
       this.isApplyingModeBounds = true;
       try {
         if (this.settings.hudMode === 'minimal') {
+          // 先放宽必要约束再一次性按目标锚点 setBounds，最后收紧约束并锁定 resizable，避免跨屏约束冲突或单帧跳动
           win.setResizable(true);
-          if (typeof win.setMaximumSize === 'function') {
-            win.setMaximumSize(
-              Math.max(adjusted.maxSize.width, current.width),
-              Math.max(adjusted.maxSize.height, current.height)
-            );
+          if (
+            typeof win.setMaximumSize === 'function' &&
+            (adjusted.nextBounds.width > current.width || adjusted.nextBounds.height > current.height)
+          ) {
+            win.setMaximumSize(looseMaxW, looseMaxH);
           }
-          win.setMinimumSize(adjusted.minSize.width, adjusted.minSize.height);
+          win.setMinimumSize(looseMinW, looseMinH);
           if (adjusted.shouldResize) {
             win.setBounds(adjusted.nextBounds);
+          }
+          if (adjusted.minSize.width !== looseMinW || adjusted.minSize.height !== looseMinH) {
+            win.setMinimumSize(adjusted.minSize.width, adjusted.minSize.height);
           }
           if (typeof win.setMaximumSize === 'function') {
             win.setMaximumSize(adjusted.maxSize.width, adjusted.maxSize.height);
@@ -851,11 +886,20 @@ export class WindowManager {
           win.setResizable(false);
         } else {
           if (typeof win.setMaximumSize === 'function') {
-            win.setMaximumSize(adjusted.maxSize.width, adjusted.maxSize.height);
+            win.setMaximumSize(looseMaxW, looseMaxH);
           }
-          win.setMinimumSize(adjusted.minSize.width, adjusted.minSize.height);
+          win.setMinimumSize(looseMinW, looseMinH);
           if (adjusted.shouldResize) {
             win.setBounds(adjusted.nextBounds);
+          }
+          if (adjusted.minSize.width !== looseMinW || adjusted.minSize.height !== looseMinH) {
+            win.setMinimumSize(adjusted.minSize.width, adjusted.minSize.height);
+          }
+          if (
+            typeof win.setMaximumSize === 'function' &&
+            (adjusted.maxSize.width !== looseMaxW || adjusted.maxSize.height !== looseMaxH)
+          ) {
+            win.setMaximumSize(adjusted.maxSize.width, adjusted.maxSize.height);
           }
         }
       } finally {
@@ -879,10 +923,11 @@ export class WindowManager {
   applyHudMode(mode: HudMode): HudMode {
     const normalized: HudMode = mode === 'minimal' ? 'minimal' : 'standard';
 
-    // 从标准模式切出前先刷盘刚结束拖拽的自定义尺寸，防止 200ms 防抖未触发而丢失
+    // 从标准模式切出前先刷盘刚结束拖拽的自定义尺寸与坐标，防止 200ms 防抖未触发而丢失
     if (this.settings.hudMode === 'standard' && normalized !== 'standard') {
       this.flushPendingResizeSave();
     }
+    this.flushPendingMoveSave();
 
     this.settings = { ...this.settings, hudMode: normalized };
 
@@ -895,6 +940,21 @@ export class WindowManager {
       const maxSize = getHudMaxSizeForMode(normalized, zoomFactor);
       const { workAreas, primaryWorkArea } = this.getDisplayMetrics();
       const nextBounds = computeResizedHudBounds(current, nextSize, workAreas, primaryWorkArea);
+      const targetWa = findTargetWorkArea(nextBounds, workAreas, primaryWorkArea);
+      const finalMinW = Math.min(minSize.width, nextBounds.width);
+      const finalMinH = Math.min(minSize.height, nextBounds.height);
+      const finalMaxW =
+        normalized === 'minimal'
+          ? Math.min(maxSize.width, nextBounds.width)
+          : Math.max(finalMinW, Math.min(maxSize.width, Math.max(1, Math.round(targetWa.width))));
+      const finalMaxH =
+        normalized === 'minimal'
+          ? Math.min(maxSize.height, nextBounds.height)
+          : Math.max(finalMinH, Math.min(maxSize.height, Math.max(1, Math.round(targetWa.height))));
+      const looseMaxW = Math.max(finalMaxW, current.width, nextBounds.width);
+      const looseMaxH = Math.max(finalMaxH, current.height, nextBounds.height);
+      const looseMinW = Math.min(finalMinW, current.width, nextBounds.width);
+      const looseMinH = Math.min(finalMinH, current.height, nextBounds.height);
 
       if (this.moveSaveTimer) {
         clearTimeout(this.moveSaveTimer);
@@ -907,30 +967,39 @@ export class WindowManager {
 
       this.isApplyingModeBounds = true;
       try {
-        // Windows 下 resizable: false 窗口需先放开 resizable 再调整 min/max 与 bounds
+        // Windows 下 resizable: false 窗口需先放开 resizable，再按最小必要变更放宽 min/max → setBounds → 收紧最终 min/max
         win.setResizable(true);
         if (normalized === 'minimal') {
-          win.setMinimumSize(
-            Math.min(minSize.width, nextBounds.width),
-            Math.min(minSize.height, nextBounds.height)
-          );
+          if (
+            typeof win.setMaximumSize === 'function' &&
+            (nextBounds.width > current.width || nextBounds.height > current.height)
+          ) {
+            win.setMaximumSize(looseMaxW, looseMaxH);
+          }
+          win.setMinimumSize(looseMinW, looseMinH);
           win.setBounds(nextBounds);
+          if (finalMinW !== looseMinW || finalMinH !== looseMinH) {
+            win.setMinimumSize(finalMinW, finalMinH);
+          }
           if (typeof win.setMaximumSize === 'function') {
-            win.setMaximumSize(
-              Math.min(maxSize.width, nextBounds.width),
-              Math.min(maxSize.height, nextBounds.height)
-            );
+            win.setMaximumSize(finalMaxW, finalMaxH);
           }
           win.setResizable(false);
         } else {
           if (typeof win.setMaximumSize === 'function') {
-            win.setMaximumSize(maxSize.width, maxSize.height);
+            win.setMaximumSize(looseMaxW, looseMaxH);
           }
-          win.setMinimumSize(
-            Math.min(minSize.width, nextBounds.width),
-            Math.min(minSize.height, nextBounds.height)
-          );
+          if (looseMinW < current.width || looseMinH < current.height) {
+            win.setMinimumSize(looseMinW, looseMinH);
+          }
           win.setBounds(nextBounds);
+          win.setMinimumSize(finalMinW, finalMinH);
+          if (
+            typeof win.setMaximumSize === 'function' &&
+            (finalMaxW !== looseMaxW || finalMaxH !== looseMaxH)
+          ) {
+            win.setMaximumSize(finalMaxW, finalMaxH);
+          }
         }
       } finally {
         this.isApplyingModeBounds = false;

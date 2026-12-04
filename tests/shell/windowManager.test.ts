@@ -471,11 +471,12 @@ describe('WindowManager', () => {
       width: HUD_DEFAULT_WIDTH,
       height: HUD_DEFAULT_HEIGHT,
     });
+    // 先放宽 maxSize → 一次性按右贴边锚点 setBounds → 再收紧 minSize，避免单帧跳动
     expect(hud.resizeSequence).toEqual([
       'resizable:true',
       `maxSize:${HUD_MAX_WIDTH}x${HUD_MAX_HEIGHT}`,
-      `minSize:${HUD_MIN_WIDTH}x${HUD_MIN_HEIGHT}`,
       `bounds:${HUD_DEFAULT_WIDTH}x${HUD_DEFAULT_HEIGHT}`,
+      `minSize:${HUD_MIN_WIDTH}x${HUD_MIN_HEIGHT}`,
     ]);
   });
 
@@ -771,6 +772,10 @@ describe('WindowManager', () => {
     expect(resolveZoomShortcutAction({ type: 'keyDown', code: 'NumpadAdd', control: true }, 'win32')).toBe('in');
     expect(resolveZoomShortcutAction({ type: 'keyDown', key: '-', control: true }, 'win32')).toBe('out');
     expect(resolveZoomShortcutAction({ type: 'keyDown', key: '0', control: true }, 'win32')).toBe('reset');
+    // NumLock 关闭时 Ctrl+Numpad0 等价 Ctrl+Insert（复制），不得误触发重置缩放
+    expect(
+      resolveZoomShortcutAction({ type: 'keyDown', key: 'Insert', code: 'Numpad0', control: true }, 'win32')
+    ).toBeNull();
     expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', meta: true }, 'darwin')).toBe('in');
     expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', control: true }, 'darwin')).toBeNull();
     expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', control: true, alt: true }, 'win32')).toBeNull();
@@ -818,5 +823,34 @@ describe('WindowManager', () => {
       payload: { zoomFactor: 1.05, action: 'in' },
     });
     expect(detail.sentMessages).toHaveLength(0);
+  });
+
+  it('flushes pending move position before zoom-triggered resize on left half of screen', () => {
+    vi.useFakeTimers();
+    const onPositionCommitted = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings({
+        hudMode: 'standard',
+        hudPosition: { x: 40, y: 80 },
+        hudSize: { width: 360, height: 400 },
+        uiZoomFactor: 1.0,
+      }),
+      onHudPositionCommitted: onPositionCommitted,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+    // 用户刚把 HUD 拖到左半屏新位置，200ms 防抖尚未落盘前立刻触发放大
+    hud.bounds.x = 120;
+    hud.bounds.y = 140;
+    hud.emitWindowEvent('moved');
+
+    wm.applyUiZoomFactor(1.25);
+    expect(onPositionCommitted).toHaveBeenCalledWith({ x: 120, y: 140 });
+    expect(hud.bounds.x).toBe(120);
+    expect(hud.bounds.width).toBe(Math.round(HUD_MIN_WIDTH * 1.25));
   });
 });
