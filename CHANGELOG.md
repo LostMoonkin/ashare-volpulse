@@ -2,6 +2,25 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.2.2] - 2026-12-10
+
+### Fixed
+- **告警总闸门与自选股阈值安全清洗**：修复关闭「启用全局告警」（或复盘回放关闭「开启急缩放推演」）后单股提醒开启的自选股仍继续触发告警的问题，现将全局开关作为独立前置总闸门；实盘调度器与复盘回放统一复用 `parseWatchlistAlertOverride` 清洗 `custom_thresholds_json`，自动忽略 `null`、非法类型、未开放字段并钳制越界数值。
+- **快照源故障转移快速恢复**：修复切入故障转移链末端源（同花顺或新浪）后连续失败或遇限流被 5 分钟主源探测冷却锁死的问题，支持末端失效回切主公开源；用户在运行期清除同花顺 API Key 后，若当前滞留在同花顺兜底且无其他可用凭据，立即切回主公开源并刷新状态。
+- **跨缺口与中途启动 1 分钟增量柱防伪造**：盘中分钟闭合落盘、腾讯分时解析及图表增量构建统一校验紧邻上一分钟与 `09:25` 集合竞价锚点，缺失前序锚点时保持 `null` 而不再将跨多分钟乃至半天累计成交额伪造进单根 1m 增量柱（含既有 SQLite 数据库 `intraday_bars.bar_turnover` 幂等迁可空）；东方财富分时改为先按分钟升序排列后再累加累计成交量与成交额。
+- **原生通知点击跳转稳定性**：`AlertDispatcher` 维护活跃 Electron `Notification` 实例强引用并在 `click` / `close` / `failed`、超时兜底或应用退出时释放，避免 V8 垃圾回收导致通知弹出数秒后点击失效。
+- **同花顺场内 ETF/LOF 兜底与三方搜索过滤**：同花顺紧急兜底快照将沪深场内 ETF/LOF 拆出并逐标调用 `GET /api/fund/market/snapshot`（兼容 `open_price` / `prev_price` 字段），单只基金不支持或失败时不阻断同批次指数与普通 A 股快照；同花顺检索显式限定 `asset_type=a-share,a-share-index,fund-etf,fund-lof`，且同花顺、东方财富与腾讯三方搜索统一过滤外币沪深 B 股（`900xxx.SH` / `200xxx.SZ`）及债券/逆回购代码。
+- **自动更新安装前二次完整性复验**：Windows 解压替换与 macOS 打开 `.dmg` 执行 `applyInstall` 前，强制核对文件体积、`SHA256SUMS.txt` 清单并重新计算本地文件 SHA-256，防止跨重启缓存被篡改或损坏（TOCTOU），校验失败时拦截安装、清理损坏缓存并进入错误提示态。
+- **分时双图收盘标注与纯散点 Tooltip 修正**：统一分时双图槽位 `240` 在 X 轴刻度、十字准星与 Tooltip 标题中的 `15:00` 展示；修复图例隐藏折线/柱状图仅保留异动散点时 Tooltip 错位展示 `09:25` 的问题。
+- **工程配置与测试稳定性**：同步对齐 `package.json` 版本号与发版记录，在 `vitest.config.mts` 补齐 `@renderer` 路径别名，并加固 Windows 更新测试超时与异步时序稳定性。
+
+### Changed
+- 新增跨平台启动前置检查脚本 [`scripts/ensure-electron.mjs`](scripts/ensure-electron.mjs) 与 `npm run ensure:electron` / `predev` / `prepreview` 钩子：新环境本地启动时若缺少 Electron 二进制自动通过国内镜像补全（失败自动回退官方源，CI 保持官方直连），解决 `Error: Electron uninstall` 报错。
+
+### Docs & Specs
+- 新增全量审查报告 [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md) 与缺陷修复规范 [`docs/specs/audit-bugfixes-and-hardening.md`](docs/specs/audit-bugfixes-and-hardening.md) 并登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`README.md`](README.md) 补充新环境镜像安装指引与 `Error: Electron uninstall` 排障说明。
+
 ## [0.2.1] - 2026-12-04
 
 ### Added
