@@ -53,6 +53,7 @@ import {
   loadMarketTotalPredictionProfile,
   loadSymbolPredictionProfile,
 } from '../storage/predictionProfileLoader';
+import { parseWatchlistAlertOverride } from '../storage/watchlistService';
 
 const TOTAL_MINUTE_BARS = 240;
 const TOTAL_REPLAY_STEPS = 241; // 0 = 09:25 集合竞价，1..240 = minuteIndex 0..239
@@ -98,35 +99,6 @@ export interface ReplayFullRunSummary {
   /** 跨午休 13:02 (minuteIndex=122) 滚动斜率是否连续可用 */
   lunchBridgeSlopeAvailable: boolean;
   degradedStepsCount: number;
-}
-
-function parseWatchlistOverride(item: WatchlistItemRow): SymbolAlertOverride {
-  const base: Partial<AlertRuleConfig> = { enabled: item.alertEnabled };
-  if (!item.customThresholdsJson) return base;
-  try {
-    const parsed = JSON.parse(item.customThresholdsJson) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return base;
-    const out: Record<string, unknown> = { ...base };
-    for (const key of [
-      'surgeSlopeThreshold',
-      'surgeMultipleThreshold',
-      'shrinkSlopeThreshold',
-      'shrinkMultipleThreshold',
-      'cooldownMinutes',
-      'coldStartMinutes',
-      'slopeWindow',
-    ] as const) {
-      if (typeof parsed[key] === 'number' && Number.isFinite(parsed[key])) {
-        out[key] = parsed[key];
-      }
-    }
-    if (parsed.matchMode === 'AND' || parsed.matchMode === 'OR') {
-      out.matchMode = parsed.matchMode;
-    }
-    return out as SymbolAlertOverride;
-  } catch {
-    return base;
-  }
 }
 
 function toProviderId(raw: string | undefined): ProviderId | null {
@@ -581,7 +553,7 @@ export class DayReplayEngine {
           isIndex: false,
           minuteIndex,
           timestampMs,
-          symbolOverride: parseWatchlistOverride(item),
+          symbolOverride: parseWatchlistAlertOverride(item),
           emitReplayAlert,
         })
       );

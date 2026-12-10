@@ -36,7 +36,7 @@ export interface EnergyChartDataset {
   name: string;
   tradeDate: string | null;
   prevTradeDate: string | null;
-  /** 241 个横轴标签：['09:25', '09:30', ..., '11:29', '13:00', ..., '14:59'] */
+  /** 241 个横轴标签：['09:25', '09:30', ..., '11:29', '13:00', ..., '15:00'] */
   xLabels: string[];
   /** 今日累计成交额（元），槽位 0 为 09:25 竞价锚点，缺失保持 null */
   todayCum: Array<number | null>;
@@ -68,7 +68,7 @@ export interface EnergyChartDataset {
 const CACHED_X_LABELS: readonly string[] = (() => {
   const labels: string[] = ['09:25'];
   for (let i = 0; i < 240; i++) {
-    labels.push(minuteIndexToLabel(i));
+    labels.push(i === 239 ? '15:00' : minuteIndexToLabel(i));
   }
   return labels;
 })();
@@ -87,20 +87,17 @@ function buildBarIncrements(
     const slot = m + 1;
     const explicit = explicitBars.get(m);
     const curCum = cumArr[slot];
+    // 统一执行相邻性保护：m=0 需存在 09:25 竞价锚点（slot 0），m>0 需存在紧邻上一分钟（slot-1），
+    // 防止旧库或跨缺口残缺数据把多分钟累计额伪造进单根 1m 增量柱
+    const prevAnchorCum = cumArr[slot - 1];
+    if (prevAnchorCum === null) {
+      continue;
+    }
 
     if (explicit !== undefined && isFinitePositiveOrZero(explicit)) {
       result[slot] = explicit;
     } else if (curCum !== null) {
-      if (m === 0) {
-        const auctionCum = cumArr[0];
-        result[slot] = auctionCum !== null ? Math.max(0, curCum - auctionCum) : curCum;
-      } else {
-        // 仅当紧邻上一分钟存在有效累计额时才回退做差，绝不跨缺口把多分钟成交额虚增到单分钟柱上
-        const prevSlotCum = cumArr[slot - 1];
-        if (prevSlotCum !== null) {
-          result[slot] = Math.max(0, curCum - prevSlotCum);
-        }
-      }
+      result[slot] = Math.max(0, curCum - prevAnchorCum);
     }
   }
   return result;
@@ -396,7 +393,7 @@ export function buildEnergyChartDataset(params: {
     alertMarkers.push({
       slotIndex,
       minuteIndex: ev.minuteIndex,
-      minuteLabel: minuteIndexToLabel(ev.minuteIndex),
+      minuteLabel: ev.minuteIndex === 239 ? '15:00' : minuteIndexToLabel(ev.minuteIndex),
       direction: ev.direction,
       marginalDevPct,
       slope: slopeVal,

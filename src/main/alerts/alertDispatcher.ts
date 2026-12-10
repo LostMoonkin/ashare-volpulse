@@ -20,6 +20,9 @@ export interface NativeNotificationRequest {
   symbol?: string;
 }
 
+const DEFAULT_NOTIFICATION_RETENTION_MS = 10 * 60_000;
+const MAX_ACTIVE_NOTIFICATIONS = 50;
+
 export interface AlertDispatcherOptions {
   database: Pick<AppDatabase, 'insertAlertEvent'>;
   isMuted: () => boolean;
@@ -28,6 +31,8 @@ export interface AlertDispatcherOptions {
   sendNativeNotification?: (req: NativeNotificationRequest) => void;
   allowSimulation: boolean;
   nowFn?: () => number;
+  /** 原生通知实例强引用兜底释放时长（毫秒，默认 10 分钟，防止长期未关闭导致泄漏） */
+  notificationRetentionMs?: number;
 }
 
 function formatSignedPct(value: number, digits = 2): string {
@@ -74,6 +79,12 @@ export class AlertDispatcher {
   private readonly sendNativeNotification: (req: NativeNotificationRequest) => void;
   private readonly allowSimulation: boolean;
   private readonly nowFn: () => number;
+  private readonly notificationRetentionMs: number;
+  private readonly activeNotifications = new Set<Notification>();
+  private readonly notificationCleanupTimers = new Map<
+    Notification,
+    ReturnType<typeof setTimeout>
+  >();
 
   constructor(options: AlertDispatcherOptions) {
     this.database = options.database;
@@ -82,6 +93,12 @@ export class AlertDispatcher {
     this.onNotificationClick = options.onNotificationClick;
     this.allowSimulation = options.allowSimulation;
     this.nowFn = options.nowFn ?? Date.now;
+    this.notificationRetentionMs =
+      typeof options.notificationRetentionMs === 'number' &&
+      Number.isFinite(options.notificationRetentionMs) &&
+      options.notificationRetentionMs > 0
+        ? Math.round(options.notificationRetentionMs)
+        : DEFAULT_NOTIFICATION_RETENTION_MS;
     this.sendNativeNotification =
       options.sendNativeNotification ?? ((req) => this.sendElectronNotification(req));
   }
@@ -189,6 +206,29 @@ export class AlertDispatcher {
     }
   }
 
+  /** 释放当前持有的全部原生通知强引用与兜底定时器 */
+  dispose(): void {
+    for (const timer of this.notificationCleanupTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.notificationCleanupTimers.clear();
+    this.activeNotifications.clear();
+  }
+
+  /** 当前保持强引用的原生通知实例数（供测试与诊断） */
+  getActiveNotificationCount(): number {
+    return this.activeNotifications.size;
+  }
+
+  private releaseNotification(notification: Notification): void {
+    const timer = this.notificationCleanupTimers.get(notification);
+    if (timer) {
+      clearTimeout(timer);
+      this.notificationCleanupTimers.delete(notification);
+    }
+    this.activeNotifications.delete(notification);
+  }
+
   private sendElectronNotification(req: NativeNotificationRequest): void {
     if (!Notification.isSupported()) return;
     const n = new Notification({
@@ -196,12 +236,41 @@ export class AlertDispatcher {
       body: req.body,
       silent: req.silent,
     });
-    if (req.symbol && this.onNotificationClick) {
-      const symbol = req.symbol;
-      n.on('click', () => {
-        this.onNotificationClick?.(symbol);
-      });
+
+    // 限制并发强引用上限，避免极端高频且系统不派发 close 时无界增长
+    if (this.activeNotifications.size >= MAX_ACTIVE_NOTIFICATIONS) {
+      const oldest = this.activeNotifications.values().next().value;
+      if (oldest) {
+        this.releaseNotification(oldest);
+      }
     }
-    n.show();
+
+    this.activeNotifications.add(n);
+    const release = (): void => {
+      this.releaseNotification(n);
+    };
+    const cleanupTimer = setTimeout(release, this.notificationRetentionMs);
+    cleanupTimer.unref?.();
+    this.notificationCleanupTimers.set(n, cleanupTimer);
+
+    const symbol = req.symbol;
+    n.on('click', () => {
+      try {
+        if (symbol && this.onNotificationClick) {
+          this.onNotificationClick(symbol);
+        }
+      } finally {
+        release();
+      }
+    });
+    n.on('close', release);
+    n.on('failed', release);
+
+    try {
+      n.show();
+    } catch (err) {
+      release();
+      throw err;
+    }
   }
 }

@@ -1,4 +1,5 @@
 import { minuteIndexToLabel, upstreamMinuteLabelToIndex } from '../../core/tradingClock';
+import { classifySupportedSymbol } from '../../shared/constants';
 import type {
   IntradayBarRow,
   IntradayDayData,
@@ -191,13 +192,14 @@ export function parseTencentIntradayResponse(
     const bars: IntradayBarRow[] = [];
     for (const entry of rawEntries) {
       const prevBar = bars.length > 0 ? bars[bars.length - 1] : null;
-      let barTurnover: number;
-      if (prevBar) {
+      let barTurnover: number | null;
+      if (prevBar && prevBar.minuteIndex === entry.minuteIndex - 1) {
         barTurnover = Math.max(0, entry.cumTurnover - prevBar.cumTurnover);
       } else if (entry.minuteIndex === 0 && auction) {
         barTurnover = Math.max(0, entry.cumTurnover - auction.auctionTurnover);
       } else {
-        barTurnover = entry.cumTurnover;
+        // 跨缺口、首根非 minuteIndex=0 或首分钟缺少 09:30 竞价锚点时无法确定单分钟增量，保持 null
+        barTurnover = null;
       }
 
       bars.push({
@@ -248,6 +250,7 @@ export function parseTencentSearchResponse(text: string, limit = 10): TickerSear
     const typeTag = (parts[4] ?? '').toUpperCase();
 
     if ((market !== 'sh' && market !== 'sz') || !/^\d{6}$/.test(ticker)) continue;
+    if (typeTag.includes('GP-B') || typeTag.includes('ZQ')) continue;
     const isStock = typeTag.includes('GP-A');
     const isIndex = typeTag.includes('ZS');
     const isFund =
@@ -259,6 +262,8 @@ export function parseTencentSearchResponse(text: string, limit = 10): TickerSear
 
     const exchange = market === 'sh' ? 'SH' : 'SZ';
     const symbol = `${ticker}.${exchange}`;
+    const classified = classifySupportedSymbol(symbol);
+    if (!classified) continue;
     if (seen.has(symbol)) continue;
     seen.add(symbol);
 
@@ -267,7 +272,7 @@ export function parseTencentSearchResponse(text: string, limit = 10): TickerSear
       ticker,
       name: name || symbol,
       exchange,
-      assetType: isIndex ? 'INDEX' : isFund ? 'FUND' : 'STOCK',
+      assetType: classified,
       source: 'tencent',
     });
     if (results.length >= limit) break;

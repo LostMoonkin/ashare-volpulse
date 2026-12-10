@@ -1,9 +1,44 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const notificationMockState = vi.hoisted(() => {
+  type Listener = () => void;
+  class FakeNotification {
+    static isSupported = vi.fn(() => true);
+    readonly options: { title: string; body: string; silent?: boolean };
+    readonly listeners = new Map<string, Listener[]>();
+    shown = false;
+
+    constructor(options: { title: string; body: string; silent?: boolean }) {
+      this.options = options;
+      notificationMockState.instances.push(this);
+    }
+
+    on(event: string, listener: Listener): this {
+      const list = this.listeners.get(event) ?? [];
+      list.push(listener);
+      this.listeners.set(event, list);
+      return this;
+    }
+
+    show(): void {
+      this.shown = true;
+    }
+
+    emit(event: string): void {
+      for (const fn of this.listeners.get(event) ?? []) {
+        fn();
+      }
+    }
+  }
+
+  return {
+    FakeNotification,
+    instances: [] as FakeNotification[],
+  };
+});
+
 vi.mock('electron', () => ({
-  Notification: {
-    isSupported: () => true,
-  },
+  Notification: notificationMockState.FakeNotification,
 }));
 
 import {
@@ -24,6 +59,8 @@ function createMemoryDb(): AppDatabase {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
+  notificationMockState.instances.length = 0;
   while (openDbs.length > 0) {
     openDbs.pop()?.close();
   }
@@ -130,5 +167,61 @@ describe('AlertDispatcher', () => {
       allowSimulation: false,
     });
     expect(() => prodDispatcher.dispatchSimulated('SHRINK')).toThrow();
+  });
+
+  it('retains strong references to native Electron Notification instances until click, close, failed, or retention timeout', () => {
+    vi.useFakeTimers();
+    const db = createMemoryDb();
+    const clickedSymbols: string[] = [];
+
+    const dispatcher = new AlertDispatcher({
+      database: db,
+      isMuted: () => false,
+      broadcastAlert: vi.fn(),
+      onNotificationClick: (sym) => clickedSymbols.push(sym),
+      allowSimulation: true,
+      notificationRetentionMs: 5_000,
+    });
+
+    const baseEvent: AlertEventInput = {
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-11-25',
+      minuteIndex: 42,
+      direction: 'SURGE',
+      slope: 3.6,
+      windowMultiple: 1.8,
+      cumRatio: 0.12,
+      message: '贵州茅台快速放量',
+      createdAt: 1764036720000,
+    };
+
+    // 1. 弹出后保持强引用；点击触发跳转并释放引用
+    dispatcher.dispatch(baseEvent);
+    expect(notificationMockState.instances).toHaveLength(1);
+    expect(notificationMockState.instances[0].shown).toBe(true);
+    expect(dispatcher.getActiveNotificationCount()).toBe(1);
+
+    notificationMockState.instances[0].emit('click');
+    expect(clickedSymbols).toEqual(['600519.SH']);
+    expect(dispatcher.getActiveNotificationCount()).toBe(0);
+
+    // 2. close 与 failed 事件均正确释放引用
+    dispatcher.dispatch({ ...baseEvent, symbol: '300750.SZ', name: '宁德时代' });
+    dispatcher.dispatch({ ...baseEvent, symbol: '002594.SZ', name: '比亚迪' });
+    expect(dispatcher.getActiveNotificationCount()).toBe(2);
+
+    notificationMockState.instances[1].emit('close');
+    expect(dispatcher.getActiveNotificationCount()).toBe(1);
+    notificationMockState.instances[2].emit('failed');
+    expect(dispatcher.getActiveNotificationCount()).toBe(0);
+
+    // 3. 若系统未派发任何事件，超过兜底保留时长后自动释放防止内存泄漏
+    dispatcher.dispatch({ ...baseEvent, symbol: '510300.SH', name: '沪深300ETF' });
+    expect(dispatcher.getActiveNotificationCount()).toBe(1);
+    vi.advanceTimersByTime(5_000);
+    expect(dispatcher.getActiveNotificationCount()).toBe(0);
+
+    dispatcher.dispose();
   });
 });

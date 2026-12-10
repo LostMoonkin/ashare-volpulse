@@ -159,7 +159,12 @@ export function inspectCachedDownload(params: {
   const metaMatches =
     meta !== null && meta.version === params.version && meta.assetName === params.assetName;
 
-  if (metaMatches && meta.verified && fs.existsSync(finalPath)) {
+  const hasValidSha256 =
+    meta !== null &&
+    meta.expectedSha256 !== null &&
+    /^[0-9a-f]{64}$/.test(meta.expectedSha256);
+
+  if (metaMatches && meta.verified && hasValidSha256 && fs.existsSync(finalPath)) {
     try {
       const stat = fs.statSync(finalPath);
       if (

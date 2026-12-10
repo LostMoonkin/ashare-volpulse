@@ -384,6 +384,7 @@ function createUninstallCleanupContext(): UninstallCleanupContext {
       interactiveReplayController = null;
       scheduler?.stop();
       scheduler = null;
+      alertDispatcher?.dispose();
       alertDispatcher = null;
       hithinkProvider = null;
       watchlistService = null;
@@ -482,6 +483,7 @@ function registerIpcHandlers(): void {
       throw new Error('SecretStore is not initialized.');
     }
     secretStore.clearStoredApiKey();
+    void scheduler?.handleHithinkKeyCleared().catch(() => {});
     return secretStore.getStatusAsync();
   });
 
@@ -1307,6 +1309,8 @@ if (replayCliParseError) {
     interactiveReplayController = null;
     scheduler?.stop();
     scheduler = null;
+    alertDispatcher?.dispose();
+    alertDispatcher = null;
     hithinkProvider = null;
     windowManager?.destroyAll();
     windowManager = null;

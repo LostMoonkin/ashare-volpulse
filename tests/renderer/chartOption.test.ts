@@ -3,7 +3,8 @@ import {
   buildEnergyChartOption,
   escapeHtml,
   pickTurnoverAxisUnit,
-} from '../../src/renderer/src/detail/chartOption';
+  resolveTooltipSlotIndex,
+} from '@renderer/detail/chartOption';
 import { CHART_SLOT_COUNT, type EnergyChartDataset } from '../../src/shared/chartData';
 
 function makeStockDataset(overrides?: Partial<EnergyChartDataset>): EnergyChartDataset {
@@ -116,5 +117,92 @@ describe('chartOption', () => {
     const html = option.tooltip.formatter([{ dataIndex: 5 }]);
     expect(html).toContain('分时价格：<b>0.622</b>');
     expect(option.yAxis[1].axisLabel.formatter(0.622)).toBe('0.622');
+  });
+
+  it('displays 15:00 on closing slot 240 and resolves true time slot when only alert scatter series are visible', () => {
+    const xLabels = ['09:25', ...Array.from({ length: 240 }, (_, i) => (i === 239 ? '15:00' : `M${i}`))];
+    xLabels[123] = '13:02';
+
+    const todayCum = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    const prevCum = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    const todayBar = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    const prevBar = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    const marginalDevSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    const slopeSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+
+    todayCum[0] = 1e7; // 09:25 竞价（用于断言绝不误显示 09:25 数据）
+    todayCum[123] = 5.5e8;
+    prevCum[123] = 4.0e8;
+    todayBar[123] = 1.2e7;
+    prevBar[123] = 0.6e7;
+    marginalDevSeries[123] = 80;
+    slopeSeries[123] = 4.5;
+
+    todayCum[240] = 9.8e8;
+    prevCum[240] = 9.0e8;
+
+    const marker = {
+      slotIndex: 123,
+      minuteIndex: 122,
+      minuteLabel: '13:02',
+      direction: 'SURGE' as const,
+      marginalDevPct: 80,
+      slope: 4.5,
+      windowMultiple: 1.8,
+      cumRatio: 0.375,
+      message: '快速放量',
+      isSimulated: false,
+      isReplay: false,
+    };
+
+    const ds = makeStockDataset({
+      xLabels,
+      todayCum,
+      prevCum,
+      todayBar,
+      prevBar,
+      marginalDevSeries,
+      slopeSeries,
+      alertMarkers: [marker],
+    });
+
+    const option = buildEnergyChartOption(ds) as {
+      xAxis: Array<{ data: string[] }>;
+      tooltip: { formatter: (params: unknown) => string };
+    };
+
+    // 1. 槽位 240 在 X 轴数据（决定十字准星标签）与 Tooltip 标题均统一展示 15:00
+    expect(option.xAxis[0].data[240]).toBe('15:00');
+    expect(option.xAxis[1].data[240]).toBe('15:00');
+    const closeHtml = option.tooltip.formatter([{ axisValueIndex: 240, dataIndex: 240 }]);
+    expect(closeHtml).toContain('15:00');
+    expect(closeHtml).not.toContain('14:59');
+
+    // 2. 隐藏折线/柱状图仅剩稀疏异动散点（dataIndex=0 为散点序号，真实槽位为 123）时，Tooltip 必须展示 13:02 而非 09:25
+    expect(
+      resolveTooltipSlotIndex(
+        [
+          {
+            seriesType: 'scatter',
+            dataIndex: 0,
+            value: [123, 80],
+            data: { value: [123, 80], meta: marker },
+          },
+        ],
+        xLabels
+      )
+    ).toBe(123);
+
+    const scatterOnlyHtml = option.tooltip.formatter([
+      {
+        seriesType: 'scatter',
+        dataIndex: 0,
+        value: [123, 80],
+        data: { value: [123, 80], meta: marker },
+      },
+    ]);
+    expect(scatterOnlyHtml).toContain('13:02');
+    expect(scatterOnlyHtml).not.toContain('09:25');
+    expect(scatterOnlyHtml).toContain('快速放量');
   });
 });

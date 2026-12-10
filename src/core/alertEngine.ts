@@ -94,15 +94,21 @@ function stripUndefined<T extends object>(obj?: Partial<T> | null): Partial<T> {
 
 /**
  * 合并全局默认配置与单股覆写配置（自动忽略显式 undefined 字段，避免覆盖默认值）。
+ * 全局 enabled 作为总闸门：当全局关闭时，单股覆写不能反向开启告警。
  */
 export function resolveAlertConfig(
   globalConfig: Partial<AlertRuleConfig> = {},
   symbolOverride?: SymbolAlertOverride | null
 ): AlertRuleConfig {
-  return {
+  const mergedGlobal: AlertRuleConfig = {
     ...DEFAULT_ALERT_CONFIG,
     ...stripUndefined(globalConfig),
-    ...stripUndefined(symbolOverride),
+  };
+  const override = stripUndefined(symbolOverride);
+  return {
+    ...mergedGlobal,
+    ...override,
+    enabled: mergedGlobal.enabled && (override.enabled ?? true),
   };
 }
 
@@ -129,7 +135,7 @@ export class AlertEngine {
   }
 
   updateGlobalConfig(nextConfig: Partial<AlertRuleConfig>): void {
-    this.globalConfig = resolveAlertConfig({ ...this.globalConfig, ...nextConfig });
+    this.globalConfig = resolveAlertConfig({ ...this.globalConfig, ...stripUndefined(nextConfig) });
   }
 
   getGlobalConfig(): AlertRuleConfig {
@@ -159,6 +165,11 @@ export class AlertEngine {
    * 评估当前标的能量指标是否触发快速放量 / 快速缩量告警。
    */
   evaluate(input: AlertEvaluationInput): AlertEvaluationResult {
+    // 全局总闸门前置校验：全局关闭时，无论单股开关如何一律抑制
+    if (!this.globalConfig.enabled) {
+      return { triggered: false, event: null, direction: null, skipReason: 'DISABLED' };
+    }
+
     const cfg = resolveAlertConfig(this.globalConfig, input.symbolOverride);
 
     if (!cfg.enabled) {

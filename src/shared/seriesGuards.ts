@@ -54,7 +54,7 @@ export function toAggregatorBars(
     const prev = i > 0 ? bars[i - 1] : null;
     const isContiguous =
       bar.minuteIndex === 0 || (prev !== null && prev.minuteIndex === bar.minuteIndex - 1);
-    return isContiguous
+    return isContiguous && bar.barTurnover !== null
       ? {
           minuteIndex: bar.minuteIndex,
           cumTurnover: bar.cumTurnover,

@@ -76,6 +76,7 @@ import {
   loadSymbolPredictionProfile,
 } from '../storage/predictionProfileLoader';
 import type { SecretStore } from '../storage/secretStore';
+import { parseWatchlistAlertOverride } from '../storage/watchlistService';
 
 const TOTAL_DAY_BARS = 240;
 const MORNING_BARS = 120;
@@ -186,21 +187,6 @@ function resolveSnapshotMinute(
     return { minuteIndex: 239, elapsedSeconds: 60 };
   }
   return null;
-}
-
-function parseWatchlistOverride(item: WatchlistItemRow): SymbolAlertOverride {
-  const base: Partial<AlertRuleConfig> = { enabled: item.alertEnabled };
-  if (!item.customThresholdsJson) return base;
-  try {
-    const parsed = JSON.parse(item.customThresholdsJson) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return base;
-    return {
-      ...parsed,
-      enabled: item.alertEnabled,
-    } as SymbolAlertOverride;
-  } catch {
-    return base;
-  }
 }
 
 /**
@@ -437,6 +423,19 @@ export class PollingScheduler {
   async refreshCalendarNow(): Promise<MarketDashboardState> {
     this.calendarForceReload = true;
     this.calendarNeedsTodayReprobe = false;
+    this.configRevision += 1;
+    return this.refreshNow();
+  }
+
+  /** 运行时清除同花顺 Key 后，若当前滞留在同花顺兜底且已无其他可用凭据，立即切回主公开源并刷新 */
+  async handleHithinkKeyCleared(): Promise<MarketDashboardState | null> {
+    if (this.activeSnapshotProvider !== 'hithink' || this.hithink.isConfigured()) {
+      return null;
+    }
+    this.activeSnapshotProvider = this.primarySnapshot.id;
+    this.consecutiveFailures = 0;
+    this.effectiveIntervalSec = this.configuredIntervalSec;
+    this.lastPrimaryProbeAt = this.nowFn();
     this.configRevision += 1;
     return this.refreshNow();
   }
@@ -1387,6 +1386,14 @@ export class PollingScheduler {
     nowMs: number,
     phase: MarketPhase
   ): Promise<void> {
+    // 若当前滞留在同花顺兜底但运行期已无可用 Key，立即切回主公开源，避免继续请求空凭据并死等 5 分钟探测冷却
+    if (this.activeSnapshotProvider === 'hithink' && !this.hithink.isConfigured()) {
+      this.activeSnapshotProvider = this.primarySnapshot.id;
+      this.consecutiveFailures = 0;
+      this.effectiveIntervalSec = this.configuredIntervalSec;
+      this.lastPrimaryProbeAt = nowMs;
+    }
+
     await this.maybeProbePrimaryRecovery(nowMs);
     if (this.stopped) return;
 
@@ -1523,7 +1530,12 @@ export class PollingScheduler {
       Math.max(this.configuredIntervalSec, this.effectiveIntervalSec) * 2
     );
 
-    const shouldFailover = isRateLimited || this.consecutiveFailures >= FAILOVER_FAILURE_THRESHOLD;
+    const isHithinkUnconfigured =
+      this.activeSnapshotProvider === 'hithink' && !this.hithink.isConfigured();
+    const shouldFailover =
+      isHithinkUnconfigured ||
+      isRateLimited ||
+      this.consecutiveFailures >= FAILOVER_FAILURE_THRESHOLD;
     if (!shouldFailover) {
       return false;
     }
@@ -1551,10 +1563,13 @@ export class PollingScheduler {
     if (current === this.primarySnapshot.id) {
       return this.secondarySnapshot.id;
     }
-    if (current === this.secondarySnapshot.id && this.hithink.isConfigured()) {
-      return 'hithink';
+    if (current === this.secondarySnapshot.id) {
+      return this.hithink.isConfigured() ? 'hithink' : this.primarySnapshot.id;
     }
-    return null;
+    if (current === 'hithink') {
+      return this.primarySnapshot.id;
+    }
+    return this.primarySnapshot.id;
   }
 
   private persistClosedPendingBar(symbol: string, pending: PendingMinuteBar): void {
@@ -1564,20 +1579,15 @@ export class PollingScheduler {
     const prevBar = existing.find((b) => b.minuteIndex === pending.minuteIndex - 1);
     const auction = this.todayAuctions.get(symbol);
 
-    let barTurnover: number;
+    let barTurnover: number | null;
     if (prevBar) {
       barTurnover = Math.max(0, pending.cumTurnover - prevBar.cumTurnover);
     } else if (pending.minuteIndex === 0 && auction) {
       barTurnover = Math.max(0, pending.cumTurnover - auction.auctionTurnover);
-    } else if (existing.length > 0) {
-      const lastBefore = [...existing]
-        .reverse()
-        .find((b) => b.minuteIndex < pending.minuteIndex);
-      barTurnover = lastBefore
-        ? Math.max(0, pending.cumTurnover - lastBefore.cumTurnover)
-        : pending.cumTurnover;
     } else {
-      barTurnover = pending.cumTurnover;
+      // 缺少紧邻上一分钟（如休眠唤醒、盘中中途启动且补齐尚未完成）或首分钟缺少 09:25 竞价锚点时，
+      // 保持 null，绝不将跨多分钟乃至半天的累计成交额伪造进单根 1m 增量柱
+      barTurnover = null;
     }
 
     const bar: IntradayBarRow = {
@@ -1716,7 +1726,7 @@ export class PollingScheduler {
           symbol: item.symbol.trim().toUpperCase(),
           name: item.name,
           isIndex: false,
-          symbolOverride: parseWatchlistOverride(item),
+          symbolOverride: parseWatchlistAlertOverride(item),
           nowMs,
           phase,
           currentMinuteIndex,

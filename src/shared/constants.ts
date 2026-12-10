@@ -210,6 +210,43 @@ export function isExchangeFundSymbol(symbol: string | null | undefined): boolean
   return /^(50|51|52|56|58)\d{4}\.SH$/.test(upper) || /^(15|16|18)\d{4}\.SZ$/.test(upper);
 }
 
+/**
+ * 判断标准 thscode 是否为沪深指数（000xxx.SH / 399xxx.SZ）。
+ */
+export function isMarketIndexSymbol(symbol: string | null | undefined): boolean {
+  if (!symbol) return false;
+  const upper = symbol.trim().toUpperCase();
+  return /^000\d{3}\.SH$/.test(upper) || /^399\d{3}\.SZ$/.test(upper);
+}
+
+/**
+ * 判断标准 thscode 是否为人民币计价的沪深 A 股个股：
+ * - 沪市：600/601/603/605xxx.SH（主板）、688/689xxx.SH（科创板/CDR）
+ * - 深市：000/001/002/003xxx.SZ（主板）、300/301/302xxx.SZ（创业板）
+ * 自动排除沪深 B 股（900xxx.SH / 200xxx.SZ）、可转债、债券/逆回购及北证。
+ */
+export function isAShareStockSymbol(symbol: string | null | undefined): boolean {
+  if (!symbol) return false;
+  const upper = symbol.trim().toUpperCase();
+  return (
+    /^(600|601|603|605|688|689)\d{3}\.SH$/.test(upper) ||
+    /^(000|001|002|003|300|301|302)\d{3}\.SZ$/.test(upper)
+  );
+}
+
+/**
+ * 判断标准 thscode 是否属于本应用支持的人民币计价沪深标的（A 股、指数或场内 ETF/LOF）。
+ */
+export function classifySupportedSymbol(
+  symbol: string | null | undefined
+): 'STOCK' | 'INDEX' | 'FUND' | null {
+  if (!symbol) return null;
+  if (isMarketIndexSymbol(symbol)) return 'INDEX';
+  if (isExchangeFundSymbol(symbol)) return 'FUND';
+  if (isAShareStockSymbol(symbol)) return 'STOCK';
+  return null;
+}
+
 /** 盘中轮询频率与退避预算（依据 Phase 0 压测结论） */
 export const DEFAULT_POLLING_INTERVAL_SEC = 3;
 export const MIN_POLLING_INTERVAL_SEC = 3;

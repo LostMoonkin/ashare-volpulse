@@ -67,12 +67,12 @@ function makeDashboard(): MarketDashboardState {
       todaySeries: todayBars.map((b) => ({
         minuteIndex: b.minuteIndex,
         cumTurnover: b.cumTurnover * 2.1,
-        barTurnover: b.barTurnover * 2.1,
+        barTurnover: b.barTurnover !== null ? b.barTurnover * 2.1 : null,
       })),
       prevSeries: prevBars.map((b) => ({
         minuteIndex: b.minuteIndex,
         cumTurnover: b.cumTurnover * 2.1,
-        barTurnover: b.barTurnover * 2.1,
+        barTurnover: b.barTurnover !== null ? b.barTurnover * 2.1 : null,
       })),
       degraded: false,
       degradedReason: null,
@@ -146,7 +146,7 @@ describe('buildEnergyChartDataset', () => {
     expect(dataset.xLabels[1]).toBe('09:30');
     expect(dataset.xLabels[120]).toBe('11:29');
     expect(dataset.xLabels[LUNCH_DIVIDER_SLOT]).toBe('13:00');
-    expect(dataset.xLabels[240]).toBe('14:59');
+    expect(dataset.xLabels[240]).toBe('15:00');
 
     // 09:25 竞价锚点独立展示，不混入 1m 增量、边际量比与斜率
     expect(dataset.todayCum[0]).toBe(1.5e10);
@@ -314,5 +314,88 @@ describe('buildEnergyChartDataset', () => {
     expect(dataset.priceSeriesName).toBe('上证点位');
     expect(dataset.priceSeries[1]).toBeGreaterThan(0);
     expect(dataset.priceSeries[123]).toBe(3566.88);
+  });
+
+  it('rejects dirty explicit barTurnover across gaps and missing 09:25 auction anchor for individual stocks/indices', () => {
+    const base = makeDashboard();
+    const dirtyTodaySeries: IntradayBarRow[] = [
+      // 首分钟无 09:25 竞价锚点，即便携带 barTurnover 也不得作为纯 1m 增量柱
+      {
+        symbol: '600519.SH',
+        tradeDate: '2026-11-25',
+        minuteIndex: 0,
+        minuteStr: '09:30',
+        price: 1500,
+        cumVolume: 1000,
+        cumTurnover: 5e8,
+        barTurnover: 5e8,
+        source: 'tencent',
+      },
+      // 紧邻 0 -> 1 连续：正常展示
+      {
+        symbol: '600519.SH',
+        tradeDate: '2026-11-25',
+        minuteIndex: 1,
+        minuteStr: '09:31',
+        price: 1505,
+        cumVolume: 1200,
+        cumTurnover: 5.5e8,
+        barTurnover: 0.5e8,
+        source: 'tencent',
+      },
+      // 跨缺口直接跳到 minuteIndex=65（10:35），即便历史脏库写入了巨额 barTurnover 也必须拦截为 null
+      {
+        symbol: '600519.SH',
+        tradeDate: '2026-11-25',
+        minuteIndex: 65,
+        minuteStr: '10:35',
+        price: 1520,
+        cumVolume: 50000,
+        cumTurnover: 4.5e9,
+        barTurnover: 3.95e9,
+        source: 'tencent',
+      },
+      // 紧邻 65 -> 66 连续：正常展示单分钟增量
+      {
+        symbol: '600519.SH',
+        tradeDate: '2026-11-25',
+        minuteIndex: 66,
+        minuteStr: '10:36',
+        price: 1521,
+        cumVolume: 50500,
+        cumTurnover: 4.56e9,
+        barTurnover: 0.06e9,
+        source: 'tencent',
+      },
+    ];
+
+    const dataset = buildEnergyChartDataset({
+      market: {
+        ...base,
+        watchlist: [
+          {
+            symbol: '600519.SH',
+            name: '贵州茅台',
+            isIndex: false,
+            quote: null,
+            metrics: null,
+            auctionTurnover: null,
+            prevAuctionTurnover: null,
+            prevFullDayTurnover: 6e9,
+            todaySeries: dirtyTodaySeries,
+            prevSeries: [],
+            degraded: true,
+            degradedReason: 'MISSING_MINUTES',
+          },
+        ],
+      },
+      symbol: '600519.SH',
+      alerts: [],
+    });
+
+    expect(dataset.todayBar[1]).toBeNull(); // m=0 缺 09:25 竞价锚点
+    expect(dataset.todayBar[2]).toBe(0.5e8); // m=1 与 m=0 相邻
+    expect(dataset.todayBar[66]).toBeNull(); // m=65 跨缺口，拒绝渲染 39.5 亿巨柱
+    expect(dataset.todayBar[67]).toBe(0.06e9); // m=66 与 m=65 相邻
   });
 });

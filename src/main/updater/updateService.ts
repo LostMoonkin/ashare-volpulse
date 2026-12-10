@@ -24,6 +24,7 @@ import {
 } from './releaseUtils';
 import {
   ResumableDownloadTask,
+  computeFileSha256,
   getDownloadPaths,
   inspectCachedDownload,
   type FetchLike,
@@ -134,6 +135,8 @@ export class UpdateService {
   private lastReleaseEtag: string | null = null;
   private hasCachedRelease = false;
   private lastCachedRelease: ReleaseUpdateInfo | null = null;
+  /** 本次运行周期内已从远端 SHA256SUMS.txt 核验过的 `${version}:${assetName}`，跨重启初始为 null */
+  private verifiedSha256SumsAssetKey: string | null = null;
   private disposed = false;
 
   constructor(options: UpdateServiceOptions) {
@@ -447,11 +450,13 @@ export class UpdateService {
 
     try {
       let expectedSha256 = asset.sha256;
-      if (!expectedSha256) {
+      const assetKey = `${release.version}:${asset.name}`;
+      if (!expectedSha256 || this.verifiedSha256SumsAssetKey !== assetKey) {
         const preController = new AbortController();
         this.preDownloadAbortController = preController;
         try {
           expectedSha256 = await this.resolveExpectedSha256(asset, preController.signal);
+          this.verifiedSha256SumsAssetKey = assetKey;
         } finally {
           if (this.preDownloadAbortController === preController) {
             this.preDownloadAbortController = null;
@@ -633,30 +638,61 @@ export class UpdateService {
       return this.getState();
     }
 
+    const release = this.state.release;
+    const asset = release.asset;
     const filePath = this.state.downloadedFilePath;
-    if (!fs.existsSync(filePath)) {
+    if (!asset) {
       this.patchState({
-        phase: 'available',
+        phase: 'error',
         downloadedFilePath: null,
         progress: null,
-        error: '本地已下载安装包不存在，请重新下载。',
+        error: '缺少安装包校验元数据，请重新检查更新并下载。',
       });
+      return this.getState();
+    }
+
+    // 安装前强制执行二次完整性复验（防跨重启 TOCTOU / 磁盘损坏 / 外部篡改 / 远端同版本资产重传）
+    this.patchState({
+      phase: 'verifying',
+      error: null,
+      macInstallGuidance: null,
+    });
+
+    const preInstallVerify = await this.verifyCachedPackageBeforeInstall(release, filePath);
+    if (!preInstallVerify.ok) {
+      if (preInstallVerify.purgeCache) {
+        this.cleanupCachedAssetFiles(release.version, asset.name);
+        this.verifiedSha256SumsAssetKey = null;
+        this.patchState({
+          phase: 'error',
+          downloadedFilePath: null,
+          progress: null,
+          error: preInstallVerify.error,
+        });
+      } else {
+        this.patchState({
+          phase: 'error',
+          error: preInstallVerify.error,
+        });
+      }
       return this.getState();
     }
 
     if (this.strategy === 'mac-dmg-open') {
       const openPathFn = this.opts.openPath;
       if (!openPathFn) {
-        this.patchState({ error: '当前环境未挂载系统文件打开能力。' });
+        this.patchState({ phase: 'ready', error: '当前环境未挂载系统文件打开能力。' });
         return this.getState();
       }
       const openErr = await openPathFn(filePath);
       if (openErr) {
         this.patchState({
+          phase: 'ready',
           error: `打开安装包失败：${openErr}`,
         });
       } else {
         this.patchState({
+          phase: 'ready',
           error: null,
           macInstallGuidance: MAC_DMG_GUIDANCE,
         });
@@ -666,6 +702,7 @@ export class UpdateService {
 
     if (this.strategy !== 'win-auto-replace') {
       this.patchState({
+        phase: 'ready',
         error: '当前运行平台暂不支持应用内自动替换，请手动安装下载包。',
       });
       return this.getState();
@@ -681,6 +718,7 @@ export class UpdateService {
 
     if (!eligibility.eligible || !eligibility.installDir) {
       this.patchState({
+        phase: 'ready',
         canInstall: false,
         installBlockedReason: eligibility.reason,
         error: eligibility.reason,
@@ -850,6 +888,107 @@ export class UpdateService {
     } catch {
       // 忽略清理异常
     }
+  }
+
+  private cleanupCachedAssetFiles(version: string, assetName: string): void {
+    const versionDir = this.getVersionCacheDir(version);
+    const { finalPath, partPath, metaPath } = getDownloadPaths(versionDir, assetName);
+    try {
+      if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+    } catch {
+      // 忽略清理异常
+    }
+  }
+
+  private async verifyCachedPackageBeforeInstall(
+    release: ReleaseUpdateInfo,
+    filePath: string
+  ): Promise<{ ok: true } | { ok: false; error: string; purgeCache: boolean }> {
+    const asset = release.asset;
+    if (!asset) {
+      return {
+        ok: false,
+        error: '缺少目标平台安装包元数据，请重新检查更新。',
+        purgeCache: true,
+      };
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      return {
+        ok: false,
+        error: '本地已下载安装包不存在，请重新下载。',
+        purgeCache: true,
+      };
+    }
+
+    if (!stat.isFile() || stat.size <= 0) {
+      return {
+        ok: false,
+        error: '本地安装包文件异常，已清理损坏缓存，请重新下载。',
+        purgeCache: true,
+      };
+    }
+
+    if (asset.size > 0 && stat.size !== asset.size) {
+      return {
+        ok: false,
+        error: `安装包大小不符（本地 ${stat.size} 字节，预期 ${asset.size} 字节），已清理损坏缓存，请重新下载。`,
+        purgeCache: true,
+      };
+    }
+
+    const assetKey = `${release.version}:${asset.name}`;
+    let expectedSha256 = asset.sha256?.trim().toLowerCase() ?? null;
+    if (
+      this.verifiedSha256SumsAssetKey !== assetKey ||
+      !expectedSha256 ||
+      !/^[0-9a-f]{64}$/.test(expectedSha256)
+    ) {
+      try {
+        expectedSha256 = (await this.resolveExpectedSha256(asset)).trim().toLowerCase();
+        this.verifiedSha256SumsAssetKey = assetKey;
+        if (this.state.release?.asset && this.state.release.version === release.version) {
+          this.patchState({
+            release: {
+              ...this.state.release,
+              asset: { ...this.state.release.asset, sha256: expectedSha256 },
+            },
+          });
+        }
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          error: `安装前核对 SHA256SUMS.txt 失败：${this.formatNetworkError(err)}`,
+          purgeCache: false,
+        };
+      }
+    }
+
+    let actualSha256: string;
+    try {
+      actualSha256 = await computeFileSha256(filePath);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: `读取本地安装包失败：${err instanceof Error ? err.message : String(err)}`,
+        purgeCache: true,
+      };
+    }
+
+    if (actualSha256 !== expectedSha256) {
+      return {
+        ok: false,
+        error: '安装包安装前 SHA-256 校验失败（文件已损坏或被修改），已清理损坏缓存，请重新下载。',
+        purgeCache: true,
+      };
+    }
+
+    return { ok: true };
   }
 
   private getVersionCacheDir(version: string): string {

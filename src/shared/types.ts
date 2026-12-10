@@ -218,7 +218,8 @@ export interface IntradayBarRow {
   price: number;
   cumVolume: number;
   cumTurnover: number;
-  barTurnover: number;
+  /** 单分钟净增量成交额；跨缺口或首分钟缺失竞价锚点无法确定时为 null，绝不补零或伪造 */
+  barTurnover: number | null;
   source: string;
 }
 

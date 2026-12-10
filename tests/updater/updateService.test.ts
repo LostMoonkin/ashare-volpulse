@@ -479,4 +479,130 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     expect(fs.existsSync(errPath)).toBe(false);
     svc.dispose();
   });
+
+  it('re-verifies SHA-256 before applyInstall after restart and blocks tampered Windows/macOS packages while purging corrupted cache', async () => {
+    const { userDataDir, db } = createEnv();
+    const originalZip = Buffer.from('AUTHENTIC_WINDOWS_ZIP_PAYLOAD_022'.repeat(60));
+    const originalZipSha = sha256Hex(originalZip);
+    const tamperedZip = Buffer.from('TAMPERED__WINDOWS_ZIP_PAYLOAD_022'.repeat(60)); // 同等字节长度！
+    expect(tamperedZip.length).toBe(originalZip.length);
+
+    const releaseJson = createReleaseJson('0.2.2', originalZip.length, originalZip.length);
+    const shaSumsText = [
+      `${originalZipSha}  ashare-volpulse-0.2.2-win-x64.zip`,
+      `${originalZipSha}  ashare-volpulse-0.2.2-mac-arm64.dmg`,
+    ].join('\n');
+
+    // 预置跨重启缓存：download-state.json 标记 verified=true 且文件大小完全一致，但字节已被外部篡改
+    const versionDir = path.join(userDataDir, UPDATE_CACHE_DIRNAME, '0.2.2');
+    fs.mkdirSync(versionDir, { recursive: true });
+    const winAssetName = 'ashare-volpulse-0.2.2-win-x64.zip';
+    const { finalPath: winFinalPath, metaPath } = getDownloadPaths(versionDir, winAssetName);
+    fs.writeFileSync(winFinalPath, tamperedZip);
+    writeDownloadMeta(metaPath, {
+      version: '0.2.2',
+      assetName: winAssetName,
+      downloadUrl: releaseJson.assets[0].browser_download_url,
+      etag: '"win-etag"',
+      lastModified: null,
+      totalBytes: originalZip.length,
+      expectedSha256: originalZipSha,
+      verified: true,
+      updatedAt: Date.now(),
+    });
+
+    const fetchMock: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('/releases/latest')) {
+        return new Response(JSON.stringify(releaseJson), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return new Response(shaSumsText, { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const extractZip = vi.fn();
+    const spawnDetached = vi.fn();
+    const beforeQuit = vi.fn();
+    const requestQuit = vi.fn();
+
+    const winSvc = new UpdateService({
+      database: db,
+      currentVersion: '0.2.1',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      pid: 7777,
+      fetchImpl: fetchMock,
+      skipInstallWriteProbeForTest: true,
+      extractZip,
+      spawnDetached,
+      beforeQuitForUpdate: beforeQuit,
+      requestQuit,
+    });
+
+    // 重启检查后恢复为 ready 态
+    const checkedWin = await winSvc.checkForUpdates({ silent: false });
+    expect(checkedWin.phase).toBe('ready');
+
+    // 点击安装时二次 SHA-256 复验必须拦截篡改包、清理缓存并进入 error 态
+    const appliedWin = await winSvc.applyInstall();
+    expect(appliedWin.phase).toBe('error');
+    expect(appliedWin.downloadedFilePath).toBeNull();
+    expect(appliedWin.error).toContain('SHA-256');
+    expect(fs.existsSync(winFinalPath)).toBe(false);
+    expect(fs.existsSync(metaPath)).toBe(false);
+    expect(extractZip).not.toHaveBeenCalled();
+    expect(spawnDetached).not.toHaveBeenCalled();
+    expect(beforeQuit).not.toHaveBeenCalled();
+    expect(requestQuit).not.toHaveBeenCalled();
+    winSvc.dispose();
+
+    // 同样验证 macOS 跨重启恢复的 .dmg 若被篡改，applyInstall 严禁调用 openPath
+    const macAssetName = 'ashare-volpulse-0.2.2-mac-arm64.dmg';
+    const { finalPath: macFinalPath, metaPath: macMetaPath } = getDownloadPaths(
+      versionDir,
+      macAssetName
+    );
+    fs.writeFileSync(macFinalPath, tamperedZip);
+    writeDownloadMeta(macMetaPath, {
+      version: '0.2.2',
+      assetName: macAssetName,
+      downloadUrl: releaseJson.assets[1].browser_download_url,
+      etag: '"mac-etag"',
+      lastModified: null,
+      totalBytes: originalZip.length,
+      expectedSha256: originalZipSha,
+      verified: true,
+      updatedAt: Date.now(),
+    });
+
+    const openPath = vi.fn(async () => '');
+    const macSvc = new UpdateService({
+      database: db,
+      currentVersion: '0.2.1',
+      platform: 'darwin',
+      arch: 'arm64',
+      isPackaged: true,
+      execPath: '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
+      userDataDir,
+      pid: 7778,
+      fetchImpl: fetchMock,
+      openPath,
+    });
+    const checkedMac = await macSvc.checkForUpdates({ silent: false });
+    expect(checkedMac.phase).toBe('ready');
+    const appliedMac = await macSvc.applyInstall();
+    expect(appliedMac.phase).toBe('error');
+    expect(appliedMac.downloadedFilePath).toBeNull();
+    expect(fs.existsSync(macFinalPath)).toBe(false);
+    expect(openPath).not.toHaveBeenCalled();
+    macSvc.dispose();
+  });
 });

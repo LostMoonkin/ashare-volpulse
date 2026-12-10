@@ -1797,4 +1797,359 @@ describe('PollingScheduler', () => {
       db.close();
     }
   });
+
+  it('enforces global alertsEnabled=false master switch on watchlist stocks and sanitizes dirty customThresholdsJson', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const today = '2026-11-25';
+      const prev = '2026-11-24';
+      const nowMs = shanghaiToTimestampMs(today, 9, 45, 59); // minuteIndex = 15
+
+      db.upsertTradingDays([
+        { date: prev, isOpen: true },
+        { date: today, isOpen: true },
+      ]);
+      db.setSetting('calendar.lastSyncedDate', today);
+
+      // 自选股 600519.SH 单股提醒开启，且模拟含 null/越界/未开放字段的脏 JSON
+      db.upsertWatchlistItem({
+        symbol: '600519.SH',
+        name: '贵州茅台',
+        sortOrder: 0,
+        alertEnabled: true,
+        customThresholdsJson: JSON.stringify({
+          surgeSlopeThreshold: null,
+          coldStartMinutes: 0,
+          slopeWindow: 7,
+        }),
+      });
+
+      // 构造 600519.SH 明显加速放量序列（minuteIndex 10..15 逐步加速放量）
+      const seedSymbol = (sym: string, surge: boolean) => {
+        const prevBars = makeIntradayDay({
+          symbol: sym,
+          tradeDate: prev,
+          barCount: 240,
+          baseTurnoverPerMin: 1e8,
+        });
+        db.upsertIntradayBars(prevBars.bars);
+        db.upsertAuctionSnapshot({
+          symbol: sym,
+          tradeDate: prev,
+          openPrice: 100,
+          auctionTurnover: 1e8,
+          capturedAt: nowMs - 86_400_000,
+        });
+
+        let cum = 1e8;
+        const todayBars = [];
+        for (let m = 0; m < 15; m++) {
+          const mult = surge && m >= 10 ? 1 + (m - 9) * 0.45 : 1.0;
+          const barTurn = 1e8 * mult;
+          cum += barTurn;
+          todayBars.push({
+            symbol: sym,
+            tradeDate: today,
+            minuteIndex: m,
+            minuteStr: minuteIndexToLabel(m),
+            price: 100,
+            cumVolume: (m + 1) * 1000,
+            cumTurnover: cum,
+            barTurnover: barTurn,
+            source: 'tencent',
+          });
+        }
+        db.upsertIntradayBars(todayBars);
+        db.upsertAuctionSnapshot({
+          symbol: sym,
+          tradeDate: today,
+          openPrice: 100,
+          auctionTurnover: 1e8,
+          capturedAt: nowMs - 600_000,
+        });
+        return cum;
+      };
+
+      for (const idx of ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH']) {
+        seedSymbol(idx, false);
+      }
+      const stockCumBefore15 = seedSymbol('600519.SH', true);
+
+      const triggered: string[] = [];
+      const primary = createFakeProvider('tencent', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          const map = new Map<string, QuoteSnapshot>();
+          for (const sym of symbols) {
+            const turn = sym === '600519.SH' ? stockCumBefore15 + 4.5e8 : 17e8;
+            map.set(
+              sym,
+              makeSnapshot({ symbol: sym, tradeDate: today, timestampMs: nowMs, turnover: turn, source: 'tencent' })
+            );
+          }
+          return map;
+        }),
+      });
+
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        alertConfig: { enabled: false },
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+        onAlertTriggered: (ev) => triggered.push(ev.symbol),
+      });
+
+      // 1. 全局告警关闭时，单股 alertEnabled=true 的 600519.SH 绝不触发
+      await scheduler.tickOnce();
+      expect(triggered).toEqual([]);
+
+      // 2. 开启全局告警后，脏 JSON 中的 null/非法 slopeWindow 被清洗忽略，600519.SH 按合法默认阈值正常触发
+      scheduler.updateAlertConfig({ enabled: true });
+      await scheduler.tickOnce();
+      expect(triggered).toContain('600519.SH');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('recovers immediately from terminal snapshot provider failures (sina / hithink) and runtime Hithink key clear without 5-minute deadlock', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const today = '2026-11-25';
+      const prev = '2026-11-24';
+      let nowMs = shanghaiToTimestampMs(today, 10, 15, 30);
+      db.upsertTradingDays([
+        { date: prev, isOpen: true },
+        { date: today, isOpen: true },
+      ]);
+      db.setSetting('calendar.lastSyncedDate', today);
+
+      for (const sym of ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH']) {
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: prev, barCount: 240, baseTurnoverPerMin: 1e9 }).bars
+        );
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: today, barCount: 45, baseTurnoverPerMin: 1e9 }).bars
+        );
+        db.upsertAuctionSnapshot({
+          symbol: sym,
+          tradeDate: today,
+          openPrice: 3000,
+          auctionTurnover: 1e9,
+          capturedAt: nowMs - 3600_000,
+        });
+      }
+
+      const makeSnaps = (symbols: readonly string[], source: QuoteSnapshot['source']) => {
+        const map = new Map<string, QuoteSnapshot>();
+        for (const sym of symbols) {
+          map.set(sym, makeSnapshot({ symbol: sym, tradeDate: today, timestampMs: nowMs, turnover: 46e9, source }));
+        }
+        return map;
+      };
+
+      // A) 未配置同花顺 Key 时：腾讯失败切入末端新浪，随后腾讯恢复、新浪连续失败 3 次 → 立刻回切腾讯（无需等 5 分钟）
+      let txFail = true;
+      let sinaFail = false;
+      const primaryA = createFakeProvider('tencent', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (txFail) throw new ProviderRequestError({ provider: 'tencent', message: 'tx down', retryable: true });
+          return makeSnaps(symbols, 'tencent');
+        }),
+      });
+      const secondaryA = createFakeProvider('sina', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (sinaFail) throw new ProviderRequestError({ provider: 'sina', message: 'sina down', retryable: true });
+          return makeSnaps(symbols, 'sina');
+        }),
+      });
+
+      const schedA = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primaryA,
+        secondarySnapshotProvider: secondaryA,
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primaryA,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      // 腾讯连续失败 3 次切入新浪
+      await schedA.tickOnce();
+      await schedA.tickOnce();
+      const switchedToSina = await schedA.tickOnce();
+      expect(switchedToSina.status.activeSnapshotProvider).toBe('sina');
+
+      // 仅过 10 秒（远小于 5 分钟），腾讯已恢复但新浪连续失败 3 次 → 第 3 次立即回切腾讯并拉取成功
+      txFail = false;
+      sinaFail = true;
+      nowMs += 10_000;
+      await schedA.tickOnce();
+      await schedA.tickOnce();
+      const recoveredTx = await schedA.tickOnce();
+      expect(recoveredTx.status.activeSnapshotProvider).toBe('tencent');
+      expect(recoveredTx.status.consecutiveFailures).toBe(0);
+
+      // B) 配置同花顺 Key 切入同花顺后：1) 遇 4001 限流立即回切腾讯；2) 运行时清除 Key 调用 handleHithinkKeyCleared 立即切回腾讯
+      let hasKey = true;
+      let hithinkRateLimited = false;
+      let txFailB = true;
+      let sinaFailB = true;
+      const primaryB = createFakeProvider('tencent', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (txFailB) throw new ProviderRequestError({ provider: 'tencent', message: 'tx down', rateLimited: true });
+          return makeSnaps(symbols, 'tencent');
+        }),
+      });
+      const secondaryB = createFakeProvider('sina', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (sinaFailB) throw new ProviderRequestError({ provider: 'sina', message: 'sina down', rateLimited: true });
+          return makeSnaps(symbols, 'sina');
+        }),
+      });
+      const hithinkB = new HithinkProvider({
+        secretStore: { getApiKey: () => (hasKey ? 'live-key' : null) },
+        sleepImpl: async () => {},
+      });
+      vi.spyOn(hithinkB, 'fetchBatchSnapshots').mockImplementation(async (symbols) => {
+        if (!hasKey) {
+          throw new ProviderRequestError({ provider: 'hithink', message: 'no key', retryable: false });
+        }
+        if (hithinkRateLimited) {
+          throw new ProviderRequestError({
+            provider: 'hithink',
+            message: '4001',
+            apiCode: 4001,
+            rateLimited: true,
+          });
+        }
+        return makeSnaps(symbols, 'hithink');
+      });
+
+      const schedB = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primaryB,
+        secondarySnapshotProvider: secondaryB,
+        hithinkProvider: hithinkB,
+        primaryIntradayProvider: primaryB,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      // 腾讯 429 → 切新浪（当次补拉也 429）→ 切同花顺，下一轮同花顺拉取成功
+      await schedB.tickOnce();
+      const onHithink = await schedB.tickOnce();
+      expect(onHithink.status.activeSnapshotProvider).toBe('hithink');
+      expect(onHithink.status.pollingIntervalSec).toBe(15);
+
+      // 场景 B1：运行时清除同花顺 Key → 立即切回腾讯并恢复 3s 间隔
+      txFailB = false;
+      hasKey = false;
+      const afterClear = await schedB.handleHithinkKeyCleared();
+      expect(afterClear?.status.activeSnapshotProvider).toBe('tencent');
+      expect(afterClear?.status.pollingIntervalSec).toBe(3);
+
+      // 场景 B2：再次切入同花顺后遇 code=4001 限流 → 立即回切腾讯并恢复
+      hasKey = true;
+      txFailB = true;
+      await schedB.tickOnce();
+      const onHithinkAgain = await schedB.tickOnce();
+      expect(onHithinkAgain.status.activeSnapshotProvider).toBe('hithink');
+
+      txFailB = false;
+      hithinkRateLimited = true;
+      const after4001 = await schedB.tickOnce();
+      expect(after4001.status.activeSnapshotProvider).toBe('tencent');
+      expect(after4001.status.consecutiveFailures).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('persists null barTurnover on mid-day startup without previous minute instead of writing half-day cumulative turnover', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const today = '2026-11-25';
+      const prev = '2026-11-24';
+      let nowMs = shanghaiToTimestampMs(today, 10, 35, 30); // minuteIndex = 65
+      let currentTurnover = 500e9;
+
+      db.upsertTradingDays([
+        { date: prev, isOpen: true },
+        { date: today, isOpen: true },
+      ]);
+      db.setSetting('calendar.lastSyncedDate', today);
+      // 仅预置昨日完整基线，今日完全空白且分时补齐失败（模拟 10:35 中途启动且补齐暂未成功）
+      for (const sym of ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH']) {
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: prev, barCount: 240, baseTurnoverPerMin: 2e9 }).bars
+        );
+      }
+
+      const primary = createFakeProvider('tencent', {
+        fetchIntradayMinutes: vi.fn(async () => {
+          throw new Error('intraday backfill temporarily unavailable');
+        }),
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          const map = new Map<string, QuoteSnapshot>();
+          for (const sym of symbols) {
+            map.set(
+              sym,
+              makeSnapshot({ symbol: sym, tradeDate: today, timestampMs: nowMs, turnover: currentTurnover, source: 'tencent' })
+            );
+          }
+          return map;
+        }),
+      });
+      const eastmoney = createFakeProvider('eastmoney', {
+        fetchIntradayMinutes: vi.fn(async () => {
+          throw new Error('eastmoney intraday unavailable');
+        }),
+      });
+
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: eastmoney,
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      // 10:35:30 (minuteIndex=65) 收到首条快照 5000 亿
+      await scheduler.tickOnce();
+      // 10:36:30 (minuteIndex=66) 推进使 minuteIndex=65 闭合落盘
+      nowMs = shanghaiToTimestampMs(today, 10, 36, 30);
+      currentTurnover = 504e9;
+      await scheduler.tickOnce();
+      // 10:37:30 (minuteIndex=67) 推进使 minuteIndex=66 闭合落盘
+      nowMs = shanghaiToTimestampMs(today, 10, 37, 30);
+      currentTurnover = 509e9;
+      await scheduler.tickOnce();
+
+      const shBars = db.getIntradayBars('000001.SH', today);
+      const bar65 = shBars.find((b) => b.minuteIndex === 65);
+      const bar66 = shBars.find((b) => b.minuteIndex === 66);
+      // 缺前序分钟 64：minuteIndex=65 绝不得将 5000 亿累计额写入 barTurnover，必须为 null
+      expect(bar65?.cumTurnover).toBe(500e9);
+      expect(bar65?.barTurnover).toBeNull();
+      // 65 -> 66 紧邻连续：准确落盘 40 亿单分钟增量
+      expect(bar66?.cumTurnover).toBe(504e9);
+      expect(bar66?.barTurnover).toBe(4e9);
+    } finally {
+      db.close();
+    }
+  });
 });

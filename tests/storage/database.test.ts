@@ -494,4 +494,48 @@ describe('AppDatabase', () => {
 
     db.close();
   });
+
+  it('migrates legacy intraday_bars NOT NULL bar_turnover column to nullable and preserves existing rows', () => {
+    const dbPath = createTempDbPath();
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE intraday_bars (
+        symbol TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        minute_str TEXT NOT NULL,
+        price REAL NOT NULL,
+        cum_volume REAL NOT NULL,
+        cum_turnover REAL NOT NULL,
+        bar_turnover REAL NOT NULL,
+        source TEXT NOT NULL,
+        PRIMARY KEY (symbol, trade_date, minute_index)
+      );
+      INSERT INTO intraday_bars VALUES (
+        '000001.SH', '2026-11-24', 0, '09:30', 3300, 1000, 1000000000, 1000000000, 'tencent'
+      );
+    `);
+    legacy.close();
+
+    const db = new AppDatabase(dbPath);
+    expect(db.getIntradayBars('000001.SH', '2026-11-24')).toHaveLength(1);
+    db.upsertIntradayBars([
+      {
+        symbol: '000001.SH',
+        tradeDate: '2026-11-24',
+        minuteIndex: 5,
+        minuteStr: '09:35',
+        price: 3310,
+        cumVolume: 6000,
+        cumTurnover: 6e9,
+        barTurnover: null,
+        source: 'tencent',
+      },
+    ]);
+    const rows = db.getIntradayBars('000001.SH', '2026-11-24');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].barTurnover).toBe(1e9);
+    expect(rows[1].barTurnover).toBeNull();
+    db.close();
+  });
 });

@@ -1,5 +1,6 @@
 import type { EChartsCoreOption } from 'echarts/core';
 import {
+  CHART_SLOT_COUNT,
   LUNCH_DIVIDER_SLOT,
   type ChartAlertMarker,
   type EnergyChartDataset,
@@ -45,6 +46,66 @@ export function formatAxisNumber(val: number, unit: string): string {
   }
   if (Math.abs(val) >= 100) return `${Math.round(val)}${unit}`;
   return `${val.toFixed(1)}${unit}`;
+}
+
+/**
+ * 从 ECharts tooltip 参数安全解析时间轴槽位索引（0..240）：
+ * - 当用户隐藏折线/柱状图仅保留稀疏异动散点时，scatter 的 dataIndex 为散点序号而非时间槽位，
+ *   优先从 axisValueIndex / 散点 meta.slotIndex / 二维坐标 [slotIndex, y] / axisValue 解析真实槽位。
+ */
+export function resolveTooltipSlotIndex(
+  rawParams: unknown,
+  xLabels: readonly string[]
+): number | null {
+  const list = Array.isArray(rawParams) ? rawParams : rawParams ? [rawParams] : [];
+  if (list.length === 0) return null;
+
+  const normalizeSlot = (v: unknown): number | null => {
+    if (typeof v !== 'number' || !Number.isInteger(v)) return null;
+    return v >= 0 && v < xLabels.length ? v : null;
+  };
+
+  for (const rawItem of list) {
+    const item = rawItem as {
+      seriesType?: string;
+      axisValueIndex?: number;
+      axisValue?: string | number;
+      dataIndex?: number;
+      value?: unknown;
+      data?: { value?: unknown; meta?: { slotIndex?: number } };
+    };
+
+    const fromAxisIdx = normalizeSlot(item.axisValueIndex);
+    if (fromAxisIdx !== null) return fromAxisIdx;
+
+    const fromMeta = normalizeSlot(item.data?.meta?.slotIndex);
+    if (fromMeta !== null) return fromMeta;
+
+    const tuple = Array.isArray(item.value)
+      ? item.value
+      : Array.isArray(item.data?.value)
+        ? item.data.value
+        : null;
+    if (tuple && tuple.length > 0) {
+      const fromTuple = normalizeSlot(tuple[0]);
+      if (fromTuple !== null) return fromTuple;
+    }
+
+    if (typeof item.axisValue === 'string') {
+      const matched = xLabels.indexOf(item.axisValue);
+      if (matched >= 0) return matched;
+    } else {
+      const fromAxisNum = normalizeSlot(item.axisValue);
+      if (fromAxisNum !== null) return fromAxisNum;
+    }
+
+    if (item.seriesType !== 'scatter') {
+      const fromDataIdx = normalizeSlot(item.dataIndex);
+      if (fromDataIdx !== null) return fromDataIdx;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -154,15 +215,16 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
       borderColor: 'rgba(139, 148, 158, 0.35)',
       textStyle: { color: '#e6edf3', fontSize: 11 },
       formatter: (rawParams: unknown) => {
-        const list = Array.isArray(rawParams) ? rawParams : [];
-        if (list.length === 0) return '';
-        const slotIndex = Number((list[0] as { dataIndex?: number }).dataIndex ?? 0);
+        const slotIndex = resolveTooltipSlotIndex(rawParams, dataset.xLabels);
+        if (slotIndex === null) return '';
         const timeLabel =
           slotIndex === 0
             ? '09:25（集合竞价锚点）'
             : slotIndex === LUNCH_DIVIDER_SLOT
               ? '13:00（午休折叠衔接）'
-              : escapeHtml(dataset.xLabels[slotIndex] ?? '');
+              : slotIndex === CHART_SLOT_COUNT - 1
+                ? '15:00'
+                : escapeHtml(dataset.xLabels[slotIndex] ?? '');
 
         const tCum = dataset.todayCum[slotIndex];
         const pCum = dataset.prevCum[slotIndex];

@@ -447,4 +447,55 @@ describe('DayReplayEngine', () => {
     expect(prevIncFrames[240].state.marketTotal.degradedReason).toBe('PREV_SERIES_INCOMPLETE');
     expect(prevIncFrames[240].state.status.degraded).toBe(true);
   });
+
+  it('suppresses all watchlist alerts in replay when global alertConfig.enabled is false', () => {
+    const db = createMemoryDb();
+    db.upsertTradingDays([
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    seedFullTradingDay(db, '2026-11-24');
+    seedFullTradingDay(db, '2026-11-25', { surgeMinuteRange: [40, 50] });
+
+    // 添加单股提醒开启且带有非法脏阈值字段的自选股
+    db.upsertWatchlistItem({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: JSON.stringify({
+        surgeSlopeThreshold: null,
+        coldStartMinutes: 0,
+        slopeWindow: 99,
+      }),
+    });
+
+    // 关闭全局急缩放推演总闸门：大盘、指数与 alertEnabled=true 的自选股全部抑制
+    const disabledEngine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-25',
+      stepIntervalMs: 0,
+      alertConfig: { enabled: false },
+    });
+    const disabledSummary = disabledEngine.runAllSteps();
+    expect(disabledSummary.triggeredAlerts).toHaveLength(0);
+
+    // 全局开启且仅关闭该自选股：大盘正常触发，该自选股不触发
+    db.upsertWatchlistItem({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: false,
+      customThresholdsJson: null,
+    });
+    const partialEngine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-25',
+      stepIntervalMs: 0,
+      alertConfig: { enabled: true },
+    });
+    const partialSummary = partialEngine.runAllSteps();
+    expect(partialSummary.triggeredAlerts.length).toBeGreaterThan(0);
+    expect(partialSummary.triggeredAlerts.some((a) => a.symbol === '600519.SH')).toBe(false);
+  });
 });

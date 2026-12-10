@@ -1,3 +1,4 @@
+import type { SymbolAlertOverride } from '../../core';
 import {
   ALLOWED_SLOPE_WINDOWS,
   MONITORED_INDEX_SYMBOLS,
@@ -35,7 +36,7 @@ function clampFinite(value: unknown, min: number, max: number, digits = 2): numb
 export function sanitizeWatchlistThresholds(
   raw: WatchlistThresholdOverride | null | undefined
 ): WatchlistThresholdOverride | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out: WatchlistThresholdOverride = {};
 
   if (
@@ -68,6 +69,31 @@ export function sanitizeWatchlistThresholds(
   if (cooldown !== undefined) out.cooldownMinutes = Math.round(cooldown);
 
   return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * 解析自选股自定义告警覆写配置（实盘调度器与复盘回放统一复用）：
+ * 仅保留白名单合法字段并钳制越界值，自动忽略 null、非法类型、未开放字段及伪造的 enabled 字段。
+ */
+export function parseWatchlistAlertOverride(
+  item: Pick<WatchlistItemRow, 'alertEnabled' | 'customThresholdsJson'>
+): SymbolAlertOverride {
+  const base: SymbolAlertOverride = { enabled: item.alertEnabled };
+  if (!item.customThresholdsJson) return base;
+  try {
+    const parsed = JSON.parse(item.customThresholdsJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return base;
+    }
+    const sanitized = sanitizeWatchlistThresholds(parsed as WatchlistThresholdOverride);
+    if (!sanitized) return base;
+    return {
+      ...sanitized,
+      enabled: item.alertEnabled,
+    };
+  } catch {
+    return base;
+  }
 }
 
 /**
