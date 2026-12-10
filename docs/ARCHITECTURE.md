@@ -112,6 +112,7 @@ ashare-volpulse/
 │   ├── images/                   # 功能界面截图
 │   └── specs/                    # 分阶段 Spec 与独立 Feature Spec
 ├── scripts/
+│   ├── ensure-electron.mjs       # 启动前自动校验并经镜像补全 Electron 二进制（防 Error: Electron uninstall）
 │   ├── spike-data-sources.mjs    # 数据源可用性与限流探针脚本
 │   ├── verify-replay.mjs         # 本地真实录制交易日离线回放校验脚本
 │   ├── package-app.mjs           # Windows / macOS 双端打包脚本
@@ -146,10 +147,17 @@ ashare-volpulse/
 ### 6.2 常用命令
 
 ```bash
-# 安装依赖（零本地 C++ 编译）
+# 安装依赖（零本地 C++ 编译；国内网络建议附带 Electron 镜像加速首次安装）
+# Windows PowerShell:
+#   $env:ELECTRON_MIRROR='https://npmmirror.com/mirrors/electron/'; npm install
+# macOS / Linux:
+#   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npm install
 npm install
 
-# 启动本地开发模式（含 HMR）
+# 若新环境跳过 postinstall 或 Electron 二进制缺失，可手动执行补全（dev/preview 也会自动检查）
+npm run ensure:electron
+
+# 启动本地开发模式（含 HMR；自动检查并补全缺失的 Electron 二进制）
 npm run dev
 
 # TypeScript 严格类型检查（主进程 + 渲染进程）
@@ -167,6 +175,13 @@ npm run package:win
 # 打包 macOS Apple Silicon + Intel 安装包 .dmg（需在 macOS 下执行）
 npm run package:mac
 ```
+
+> **新环境排障：`Error: Electron uninstall`**
+>
+> 该报错表示 `node_modules/electron/path.txt` 或 `node_modules/electron/dist/` 缺失（通常因为本机 npm 开启了 `ignore-scripts=true`，或首次 `npm install` 直连 GitHub 下载 Electron 二进制超时/中断）。
+> - 项目已在 `npm run dev` / `npm run preview` 前挂载 [scripts/ensure-electron.mjs](../scripts/ensure-electron.mjs) 自动检测并通过国内镜像补全；
+> - 如需单独修复，直接执行 `npm run ensure:electron`（或手动运行 `$env:ELECTRON_MIRROR='https://npmmirror.com/mirrors/electron/'; node node_modules/electron/install.js`）。
+> - 为避免影响 npm 11 告警及海外 GitHub Actions CI 下载，仓库刻意不在 `.npmrc` 中硬编码 `electron_mirror`。
 
 ### 6.3 开发态命令行全天回放验证
 

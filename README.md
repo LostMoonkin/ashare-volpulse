@@ -64,7 +64,7 @@
 
 ## 更多文档与开源协议
 
-- **技术架构、算法口径、数据源与本地开发打包**：请参阅 [技术架构与开发指南](docs/ARCHITECTURE.md)
+- **技术架构、算法口径、数据源与本地开发打包**：请参阅 [技术架构与开发指南](docs/ARCHITECTURE.md)（新环境本地运行若遇 `Error: Electron uninstall` 可执行 `npm run ensure:electron`，`npm run dev` 亦会自动经国内镜像补全 Electron 二进制）
 - **版本更新记录**：请参阅 [CHANGELOG.md](CHANGELOG.md)
 - **开源协议**：[MIT License](LICENSE)
 

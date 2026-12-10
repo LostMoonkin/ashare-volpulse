@@ -6,8 +6,11 @@
   "private": true,
   "main": "./out/main/index.js",
   "scripts": {
+    "ensure:electron": "node scripts/ensure-electron.mjs",
+    "predev": "node scripts/ensure-electron.mjs",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
+    "prepreview": "node scripts/ensure-electron.mjs",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
