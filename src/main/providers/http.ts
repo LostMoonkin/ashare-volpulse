@@ -132,6 +132,15 @@ export function isShanghaiIndexThscode(thscode: string): boolean {
   return /^000\d{3}\.SH$/.test(thscode.trim().toUpperCase());
 }
 
+/**
+ * 判断是否为沪市科创板股票或 CDR（688xxx.SH / 689xxx.SH）。
+ * 腾讯快照与分时接口对科创板股票/CDR 原始成交量单位为“股（×1）”，
+ * 其余标的（沪深主板、创业板、全部指数及沪深 ETF/LOF，含 000688.SH 科创50指数与 588xxx.SH 科创 ETF）均为“手（×100）”。
+ */
+export function isStarMarketStockThscode(thscode: string): boolean {
+  return /^(688|689)\d{3}\.SH$/.test(thscode.trim().toUpperCase());
+}
+
 /** 将 YYYYMMDD 或 YYYY-MM-DD 统一标准化为 YYYY-MM-DD */
 export function normalizeDateStr(raw: string): string | null {
   const trimmed = raw.trim();

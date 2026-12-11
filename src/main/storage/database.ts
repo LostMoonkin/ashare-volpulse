@@ -153,6 +153,21 @@ export class AppDatabase {
         `);
       });
     }
+
+    // 兼容旧版数据库平滑订正：修复腾讯源此前对科创板股票/CDR（688/689xxx.SH）多乘 100 倍的 cum_volume。
+    // 双重数量级保护：仅当 source='tencent'、隐含均价低于当前分钟价 10%、且除 100 后落回 [0.5×price, 2.0×price] 区间时订正，天然幂等不误伤正常记录。
+    this.db.exec(`
+      UPDATE intraday_bars
+      SET cum_volume = cum_volume / 100.0
+      WHERE source = 'tencent'
+        AND length(symbol) = 9
+        AND (symbol LIKE '688%.SH' OR symbol LIKE '689%.SH')
+        AND price > 0
+        AND cum_volume > 0
+        AND cum_turnover > 0
+        AND (cum_turnover / cum_volume) < (price * 0.1)
+        AND (cum_turnover / (cum_volume / 100.0)) BETWEEN (price * 0.5) AND (price * 2.0);
+    `);
   }
 
   /** 在单个 SQLite 事务中执行操作，异常时自动回滚 */

@@ -372,6 +372,172 @@ describe('TencentProvider parsers & HTTP', () => {
     expect(batchUrls).toHaveLength(2);
     expect(merged.size).toBe(55);
   });
+
+  it('uses ×1 (shares) for STAR market stocks/CDRs (688/689xxx.SH) and ×100 (hands) for ETFs, indices, and other stocks', () => {
+    const snapshotSample = [
+      // 科创板个股 688981.SH：腾讯原始成交量单位为股（×1）
+      buildTencentLine({
+        txCode: 'sh688981',
+        name: '中芯国际',
+        code: '688981',
+        price: '119.34',
+        prevClose: '125.00',
+        open: '124.01',
+        volHands: '64200428',
+        timeStr: '20261211150000',
+        changeAmt: '-5.66',
+        changePct: '-4.53',
+        high: '127.00',
+        low: '119.15',
+        f35: '119.34/64200428/7761451800',
+        f37Wan: '776145',
+      }),
+      // 科创板 CDR 689009.SH：腾讯原始成交量单位为股（×1）
+      buildTencentLine({
+        txCode: 'sh689009',
+        name: '九号公司-WD',
+        code: '689009',
+        price: '36.70',
+        prevClose: '36.50',
+        open: '36.60',
+        volHands: '5000000',
+        timeStr: '20261211150000',
+        changeAmt: '0.20',
+        changePct: '0.55',
+        high: '37.10',
+        low: '36.20',
+        f35: '36.70/5000000/183500000',
+        f37Wan: '18350',
+      }),
+      // 科创50指数 000688.SH：仍为手（×100），不可误判为科创板个股
+      buildTencentLine({
+        txCode: 'sh000688',
+        name: '科创50',
+        code: '000688',
+        price: '1250.09',
+        prevClose: '1240.00',
+        open: '1245.00',
+        volHands: '12000000',
+        timeStr: '20261211150000',
+        changeAmt: '10.09',
+        changePct: '0.81',
+        high: '1260.00',
+        low: '1238.00',
+        f35: '1250.09/12000000/100124000000',
+        f37Wan: '10012400',
+      }),
+      // 沪市科创 ETF 588000.SH：仍为手（×100）
+      buildTencentLine({
+        txCode: 'sh588000',
+        name: '科创50ETF华夏',
+        code: '588000',
+        price: '1.427',
+        prevClose: '1.431',
+        open: '1.431',
+        volHands: '72075693',
+        timeStr: '20261211150000',
+        changeAmt: '-0.004',
+        changePct: '-0.28',
+        high: '1.470',
+        low: '1.411',
+        f35: '1.427/72075693/10263152384',
+        f37Wan: '1026315',
+      }),
+      // 深市创业板 ETF 159915.SZ：仍为手（×100）
+      buildTencentLine({
+        txCode: 'sz159915',
+        name: '创业板ETF易方达',
+        code: '159915',
+        price: '2.338',
+        prevClose: '2.300',
+        open: '2.300',
+        volHands: '62400478',
+        timeStr: '20261211150000',
+        changeAmt: '0.038',
+        changePct: '1.65',
+        high: '2.358',
+        low: '2.281',
+        f35: '2.338/62400478/14452624322',
+        f37Wan: '1445262',
+      }),
+    ].join('\n');
+
+    const snaps = parseTencentSnapshotResponse(snapshotSample);
+    expect(snaps.get('688981.SH')?.volumeShares).toBe(64_200_428);
+    expect(snaps.get('688981.SH')!.turnover / snaps.get('688981.SH')!.volumeShares).toBeCloseTo(
+      120.894,
+      2
+    );
+    expect(snaps.get('689009.SH')?.volumeShares).toBe(5_000_000);
+    expect(snaps.get('689009.SH')!.turnover / snaps.get('689009.SH')!.volumeShares).toBeCloseTo(
+      36.7,
+      4
+    );
+    expect(snaps.get('000688.SH')?.volumeShares).toBe(1_200_000_000);
+    expect(snaps.get('588000.SH')?.volumeShares).toBe(7_207_569_300);
+    expect(snaps.get('588000.SH')!.turnover / snaps.get('588000.SH')!.volumeShares).toBeCloseTo(
+      1.4239,
+      4
+    );
+    expect(snaps.get('159915.SZ')?.volumeShares).toBe(6_240_047_800);
+    expect(snaps.get('159915.SZ')!.turnover / snaps.get('159915.SZ')!.volumeShares).toBeCloseTo(
+      2.3161,
+      4
+    );
+
+    // 验证 day/query 分时接口同样区分科创板（×1）与 ETF（×100）
+    const starIntraday = parseTencentIntradayResponse(
+      {
+        data: {
+          sh688981: {
+            data: [
+              {
+                date: '20261211',
+                prec: '125.00',
+                data: [
+                  '0930 124.01 781977 96972968',
+                  '0931 123.74 2289265 283182301',
+                ],
+              },
+            ],
+          },
+        },
+      },
+      '688981.SH',
+      1
+    );
+    expect(starIntraday[0].bars[0].cumVolume).toBe(2_289_265);
+    expect(starIntraday[0].bars[0].cumTurnover / starIntraday[0].bars[0].cumVolume).toBeCloseTo(
+      123.7,
+      2
+    );
+
+    const etfIntraday = parseTencentIntradayResponse(
+      {
+        data: {
+          sh588000: {
+            data: [
+              {
+                date: '20261211',
+                prec: '1.431',
+                data: [
+                  '0930 1.431 300000 42930000',
+                  '0931 1.434 1000000 143048600',
+                ],
+              },
+            ],
+          },
+        },
+      },
+      '588000.SH',
+      1
+    );
+    expect(etfIntraday[0].bars[0].cumVolume).toBe(100_000_000);
+    expect(etfIntraday[0].bars[0].cumTurnover / etfIntraday[0].bars[0].cumVolume).toBeCloseTo(
+      1.4305,
+      4
+    );
+  });
 });
 
 describe('SinaProvider parsers & HTTP', () => {

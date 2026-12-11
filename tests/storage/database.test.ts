@@ -538,4 +538,72 @@ describe('AppDatabase', () => {
     expect(rows[1].barTurnover).toBeNull();
     db.close();
   });
+
+  it('idempotently repairs legacy 100x inflated Tencent STAR market cum_volume rows without touching normal or non-STAR rows', () => {
+    const dbPath = createTempDbPath();
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE intraday_bars (
+        symbol TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        minute_str TEXT NOT NULL,
+        price REAL NOT NULL,
+        cum_volume REAL NOT NULL,
+        cum_turnover REAL NOT NULL,
+        bar_turnover REAL,
+        source TEXT NOT NULL,
+        PRIMARY KEY (symbol, trade_date, minute_index)
+      );
+      -- 1) 科创板 688981.SH 旧版腾讯脏数据（cum_volume 被误乘 100，隐含均价约 1.21 vs 现价 119.34）→ 应除以 100
+      INSERT INTO intraday_bars VALUES (
+        '688981.SH', '2026-12-11', 239, '15:00', 119.34, 6420042800, 7761451800, 10000000, 'tencent'
+      );
+      -- 2) 科创板 CDR 689009.SH 旧版腾讯脏数据 → 应除以 100
+      INSERT INTO intraday_bars VALUES (
+        '689009.SH', '2026-12-11', 239, '15:00', 36.70, 500000000, 183500000, 1000000, 'tencent'
+      );
+      -- 3) 科创板 688256.SH 已是正确的腾讯数据 → 绝不修改
+      INSERT INTO intraday_bars VALUES (
+        '688256.SH', '2026-12-11', 239, '15:00', 1001.55, 10918149, 10807759571, 20000000, 'tencent'
+      );
+      -- 4) 非腾讯源（eastmoney）记录 → 绝不修改
+      INSERT INTO intraday_bars VALUES (
+        '688981.SH', '2026-12-10', 239, '15:00', 120.00, 1000000000, 1200000000, 5000000, 'eastmoney'
+      );
+      -- 5) 科创 ETF 588000.SH 正常记录 → 绝不误伤
+      INSERT INTO intraday_bars VALUES (
+        '588000.SH', '2026-12-11', 239, '15:00', 1.427, 7207569300, 10263152384, 50000000, 'tencent'
+      );
+    `);
+    legacy.close();
+
+    // 首次打开：自动完成订正
+    const db1 = new AppDatabase(dbPath);
+    const smic = db1.getIntradayBars('688981.SH', '2026-12-11')[0];
+    expect(smic.cumVolume).toBe(64_200_428);
+    expect(smic.cumTurnover / smic.cumVolume).toBeCloseTo(120.894, 2);
+
+    const ninebot = db1.getIntradayBars('689009.SH', '2026-12-11')[0];
+    expect(ninebot.cumVolume).toBe(5_000_000);
+
+    const cambricon = db1.getIntradayBars('688256.SH', '2026-12-11')[0];
+    expect(cambricon.cumVolume).toBe(10_918_149);
+
+    const emRow = db1.getIntradayBars('688981.SH', '2026-12-10')[0];
+    expect(emRow.cumVolume).toBe(1_000_000_000);
+
+    const etfRow = db1.getIntradayBars('588000.SH', '2026-12-11')[0];
+    expect(etfRow.cumVolume).toBe(7_207_569_300);
+
+    // 验证不污染 app_settings
+    expect(db1.getAllSettings()).toEqual({});
+    db1.close();
+
+    // 二次打开：天然幂等，绝不重复除 100
+    const db2 = new AppDatabase(dbPath);
+    expect(db2.getIntradayBars('688981.SH', '2026-12-11')[0].cumVolume).toBe(64_200_428);
+    expect(db2.getIntradayBars('689009.SH', '2026-12-11')[0].cumVolume).toBe(5_000_000);
+    db2.close();
+  });
 });

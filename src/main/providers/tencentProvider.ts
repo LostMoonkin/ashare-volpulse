@@ -11,6 +11,7 @@ import {
   chunkSymbols,
   decodeGb18030,
   fetchBufferWithTimeout,
+  isStarMarketStockThscode,
   normalizeDateStr,
   parseCompactShanghaiTimestamp,
   parseStrictFiniteNumber,
@@ -33,9 +34,9 @@ function unescapeUnicode(raw: string): string {
 
 /**
  * 解析腾讯批量实时快照响应（GB18030 解码后的文本）。
- * 严格对齐 docs/DATA_SOURCES.md §4.1 A：
+ * 严格对齐 docs/DATA_SOURCES.md §4.1 A & §8.3：
  * - 成交额首选 parts[35] 第三段（精确到元，×1），缺失时回退 parts[37] × 10000（万元 → 元）
- * - 成交量 parts[6] 为手，统一 × 100 转为股
+ * - 成交量 parts[6]：科创板股票/CDR（688/689xxx.SH）原始为股（×1），其余标的为手（×100 转股/份）
  */
 export function parseTencentSnapshotResponse(text: string): Map<string, QuoteSnapshot> {
   const result = new Map<string, QuoteSnapshot>();
@@ -56,7 +57,8 @@ export function parseTencentSnapshotResponse(text: string): Map<string, QuoteSna
     const price = parseStrictFiniteNumber(parts[3]);
     const prevClose = parseStrictFiniteNumber(parts[4]);
     const open = parseStrictFiniteNumber(parts[5]);
-    const volumeHands = parseStrictFiniteNumber(parts[6]);
+    const volumeRaw = parseStrictFiniteNumber(parts[6]);
+    const volumeMultiplier = isStarMarketStockThscode(symbol) ? 1 : 100;
     const changeAmt = parseStrictFiniteNumber(parts[31]);
     const changePct = parseStrictFiniteNumber(parts[32]);
     const high = parseStrictFiniteNumber(parts[33]);
@@ -92,7 +94,8 @@ export function parseTencentSnapshotResponse(text: string): Map<string, QuoteSna
       low: Number.isFinite(low) ? low : price,
       changeAmt: Number.isFinite(changeAmt) ? changeAmt : 0,
       changePct: Number.isFinite(changePct) ? changePct : 0,
-      volumeShares: Number.isFinite(volumeHands) && volumeHands >= 0 ? volumeHands * 100 : 0,
+      volumeShares:
+        Number.isFinite(volumeRaw) && volumeRaw >= 0 ? volumeRaw * volumeMultiplier : 0,
       turnover,
       tradeDate: parsedTime.tradeDate,
       timestampMs: parsedTime.timestampMs,
@@ -123,6 +126,7 @@ interface TencentDayQueryPayload {
  * - 1300 → 丢弃（午休重复锚点）
  * - >1500 → 丢弃（沪深个股盘后定价交易）
  * - 仅保留 0931..1130 (0..119) 与 1301..1500 (120..239)，缺失分钟绝不补零
+ * - 累计成交量单位：科创板股票/CDR（688/689xxx.SH）原始为股（×1），其余标的为手（×100 转股/份）
  */
 export function parseTencentIntradayResponse(
   payload: unknown,
@@ -148,7 +152,7 @@ export function parseTencentIntradayResponse(
     const rawEntries: Array<{
       minuteIndex: number;
       price: number;
-      cumVolHands: number;
+      cumVolRaw: number;
       cumTurnover: number;
     }> = [];
     const seenIndices = new Set<number>();
@@ -158,12 +162,12 @@ export function parseTencentIntradayResponse(
       if (cols.length < 4) continue;
       const hhmm = cols[0];
       const price = parseStrictFiniteNumber(cols[1]);
-      const cumVolHands = parseStrictFiniteNumber(cols[2]);
+      const cumVolRaw = parseStrictFiniteNumber(cols[2]);
       const cumTurnover = parseStrictFiniteNumber(cols[3]);
 
       if (
         !Number.isFinite(price) ||
-        !Number.isFinite(cumVolHands) ||
+        !Number.isFinite(cumVolRaw) ||
         !Number.isFinite(cumTurnover) ||
         cumTurnover < 0
       ) {
@@ -183,12 +187,14 @@ export function parseTencentIntradayResponse(
         continue;
       }
       seenIndices.add(minuteIndex);
-      rawEntries.push({ minuteIndex, price, cumVolHands, cumTurnover });
+      rawEntries.push({ minuteIndex, price, cumVolRaw, cumTurnover });
     }
 
     // 先按 minuteIndex 升序排列后再差分计算单分钟增量，防止上游乱序导致 barTurnover 错算
     rawEntries.sort((a, b) => a.minuteIndex - b.minuteIndex);
 
+    const upperSymbol = symbol.toUpperCase();
+    const volumeMultiplier = isStarMarketStockThscode(upperSymbol) ? 1 : 100;
     const bars: IntradayBarRow[] = [];
     for (const entry of rawEntries) {
       const prevBar = bars.length > 0 ? bars[bars.length - 1] : null;
@@ -203,12 +209,12 @@ export function parseTencentIntradayResponse(
       }
 
       bars.push({
-        symbol: symbol.toUpperCase(),
+        symbol: upperSymbol,
         tradeDate,
         minuteIndex: entry.minuteIndex,
         minuteStr: minuteIndexToLabel(entry.minuteIndex),
         price: entry.price,
-        cumVolume: Math.max(0, entry.cumVolHands) * 100,
+        cumVolume: Math.max(0, entry.cumVolRaw) * volumeMultiplier,
         cumTurnover: entry.cumTurnover,
         barTurnover,
         source: 'tencent',
