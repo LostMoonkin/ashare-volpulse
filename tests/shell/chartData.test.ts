@@ -398,4 +398,425 @@ describe('buildEnergyChartDataset', () => {
     expect(dataset.todayBar[66]).toBeNull(); // m=65 跨缺口，拒绝渲染 39.5 亿巨柱
     expect(dataset.todayBar[67]).toBe(0.06e9); // m=66 与 m=65 相邻
   });
+
+  it('computes intraday VWAP only for A-share stocks and exchange ETFs with 09:25 anchor, live tick, and null-safe gaps', () => {
+    const base = makeDashboard();
+
+    // 1. 沪深两市总成交额与上证指数均不得生成分时均线
+    const totalDs = buildEnergyChartDataset({
+      market: base,
+      symbol: MARKET_TOTAL_SYMBOL,
+      alerts: [],
+    });
+    expect(totalDs.avgPriceSeries.every((v) => v === null)).toBe(true);
+
+    const indexDs = buildEnergyChartDataset({
+      market: base,
+      symbol: '000001.SH',
+      alerts: [],
+    });
+    expect(indexDs.avgPriceSeries.every((v) => v === null)).toBe(true);
+
+    // 2. 科创板个股（688981.SH）与场内 ETF（588000.SH）正确计算分时均线，同时排除被误放入自选的指数代码（000300.SH）
+    const marketWithWatchlist: MarketDashboardState = {
+      ...base,
+      watchlist: [
+        {
+          symbol: '688981.SH',
+          name: '中芯国际',
+          isIndex: false,
+          auctionOpenPrice: 124.01,
+          auctionTurnover: 96_972_968,
+          prevAuctionTurnover: 90_000_000,
+          prevFullDayTurnover: 7e9,
+          quote: {
+            symbol: '688981.SH',
+            name: '中芯国际',
+            price: 122.5,
+            prevClose: 125.0,
+            open: 124.01,
+            high: 125.0,
+            low: 122.0,
+            changeAmt: -2.5,
+            changePct: -2.0,
+            volumeShares: 5_000_000,
+            turnover: 615_000_000, // 实时均价 = 123.00
+            tradeDate: '2026-11-25',
+            timestampMs: Date.now(),
+            source: 'tencent',
+          },
+          metrics: {
+            minuteIndex: 3, // 未闭合实时分钟 → slot 4
+            elapsedSeconds: 30,
+            todayCumTurnover: 615_000_000,
+            prevAlignedCumTurnover: 600_000_000,
+            cumDiff: 15_000_000,
+            cumRatio: 0.025,
+            cumRatioPct: 2.5,
+            predictedFullDayTurnover: 7.2e9,
+            volumeState: 'FLAT',
+            slope: null,
+            windowMultiple: null,
+            windowDeviationPct: null,
+            slopeWindow: 5,
+          },
+          todaySeries: [
+            {
+              symbol: '688981.SH',
+              tradeDate: '2026-11-25',
+              minuteIndex: 0,
+              minuteStr: '09:30',
+              price: 123.74,
+              cumVolume: 2_289_265,
+              cumTurnover: 283_182_301, // 123.6999...
+              barTurnover: 186_209_333,
+              source: 'tencent',
+            },
+            // minuteIndex=1 成交量为 0 → 必须保持 null，绝不产生 Infinity 或 0
+            {
+              symbol: '688981.SH',
+              tradeDate: '2026-11-25',
+              minuteIndex: 1,
+              minuteStr: '09:31',
+              price: 123.5,
+              cumVolume: 0,
+              cumTurnover: 283_182_301,
+              barTurnover: 0,
+              source: 'tencent',
+            },
+            // minuteIndex=2 缺失 → 保持 null
+          ],
+          prevSeries: [],
+          degraded: false,
+          degradedReason: null,
+        },
+        {
+          symbol: '588000.SH',
+          name: '科创50ETF华夏',
+          isIndex: false,
+          auctionOpenPrice: null, // 无 09:25 竞价锚点 → slot 0 必须保持 null
+          auctionTurnover: null,
+          prevAuctionTurnover: null,
+          prevFullDayTurnover: 9e9,
+          quote: null,
+          metrics: null,
+          todaySeries: [
+            {
+              symbol: '588000.SH',
+              tradeDate: '2026-11-25',
+              minuteIndex: 0,
+              minuteStr: '09:30',
+              price: 1.434,
+              cumVolume: 100_000_000,
+              cumTurnover: 143_048_600, // 1.430486
+              barTurnover: null,
+              source: 'tencent',
+            },
+          ],
+          prevSeries: [],
+          degraded: false,
+          degradedReason: null,
+        },
+        {
+          symbol: '000300.SH',
+          name: '沪深300',
+          isIndex: false, // 即便误标 isIndex=false，也应被指数代码判定过滤
+          auctionOpenPrice: 4000,
+          auctionTurnover: 1e9,
+          prevAuctionTurnover: null,
+          prevFullDayTurnover: 4e11,
+          quote: null,
+          metrics: null,
+          todaySeries: [
+            {
+              symbol: '000300.SH',
+              tradeDate: '2026-11-25',
+              minuteIndex: 0,
+              minuteStr: '09:30',
+              price: 4005,
+              cumVolume: 1e8,
+              cumTurnover: 2e9,
+              barTurnover: 1e9,
+              source: 'tencent',
+            },
+          ],
+          prevSeries: [],
+          degraded: false,
+          degradedReason: null,
+        },
+      ],
+    };
+
+    const starDs = buildEnergyChartDataset({
+      market: marketWithWatchlist,
+      symbol: '688981.SH',
+      alerts: [],
+    });
+    expect(starDs.avgPriceSeries[0]).toBe(124.01); // 09:25 竞价开盘价锚点
+    expect(starDs.avgPriceSeries[1]).toBeCloseTo(123.7, 2); // minuteIndex=0 闭合分钟
+    expect(starDs.avgPriceSeries[2]).toBeNull(); // cumVolume=0 防补零/防 Infinity
+    expect(starDs.avgPriceSeries[3]).toBeNull(); // 缺失分钟保持 null
+    expect(starDs.avgPriceSeries[4]).toBeCloseTo(123.0, 4); // 盘中未闭合实时点
+    expect(starDs.avgPriceSeries[5]).toBeNull();
+
+    const etfDs = buildEnergyChartDataset({
+      market: marketWithWatchlist,
+      symbol: '588000.SH',
+      alerts: [],
+    });
+    expect(etfDs.avgPriceSeries[0]).toBeNull();
+    expect(etfDs.avgPriceSeries[1]).toBeCloseTo(1.430486, 6);
+
+    const guardedIdxDs = buildEnergyChartDataset({
+      market: marketWithWatchlist,
+      symbol: '000300.SH',
+      alerts: [],
+    });
+    expect(guardedIdxDs.avgPriceSeries.every((v) => v === null)).toBe(true);
+  });
+
+  it('guards VWAP against stale quotes in REPLAY/cross-date modes, zero-volume ticks, zero-turnover auctions, and non-stock/ETF codes', () => {
+    const base = makeDashboard();
+
+    // 1. REPLAY（盘后/午休）模式下，残留的同日旧 quote 绝不得覆写已闭合收盘分钟的分时均价
+    const replayMarket: MarketDashboardState = {
+      ...base,
+      status: { ...base.status, mode: 'REPLAY', phase: 'POST_MARKET' },
+      watchlist: [
+        {
+          symbol: '688981.SH',
+          name: '中芯国际',
+          isIndex: false,
+          auctionOpenPrice: 124.01,
+          auctionTurnover: 0, // 09:25 零成交（如停牌/无竞价成交）→ 不得生成伪造槽位 0 均价
+          prevAuctionTurnover: null,
+          prevFullDayTurnover: 7e9,
+          quote: {
+            symbol: '688981.SH',
+            name: '中芯国际',
+            price: 118.0,
+            prevClose: 125.0,
+            open: 124.01,
+            high: 125.0,
+            low: 118.0,
+            changeAmt: -7.0,
+            changePct: -5.6,
+            volumeShares: 1_000_000,
+            turnover: 118_000_000, // 残留旧快照均价 118.00
+            tradeDate: '2026-11-25',
+            timestampMs: Date.now(),
+            source: 'tencent',
+          },
+          metrics: {
+            minuteIndex: 239,
+            elapsedSeconds: 60,
+            todayCumTurnover: 7_761_451_800,
+            prevAlignedCumTurnover: 7e9,
+            cumDiff: 761_451_800,
+            cumRatio: 0.1,
+            cumRatioPct: 10,
+            predictedFullDayTurnover: 7_761_451_800,
+            volumeState: 'EXPANDING',
+            slope: null,
+            windowMultiple: null,
+            windowDeviationPct: null,
+            slopeWindow: 5,
+          },
+          todaySeries: [
+            {
+              symbol: '688981.SH',
+              tradeDate: '2026-11-25',
+              minuteIndex: 239,
+              minuteStr: '15:00',
+              price: 119.34,
+              cumVolume: 64_200_428,
+              cumTurnover: 7_761_451_800, // 权威收盘均价 120.894
+              barTurnover: 50_000_000,
+              source: 'tencent',
+            },
+          ],
+          prevSeries: [],
+          degraded: false,
+          degradedReason: null,
+        },
+        // 非 A 股/非场内基金代码（如可转债 113050.SH）被白名单严格拦截
+        {
+          symbol: '113050.SH',
+          name: '南银转债',
+          isIndex: false,
+          auctionOpenPrice: 120,
+          auctionTurnover: 1_000_000,
+          prevAuctionTurnover: null,
+          prevFullDayTurnover: 1e8,
+          quote: null,
+          metrics: null,
+          todaySeries: [
+            {
+              symbol: '113050.SH',
+              tradeDate: '2026-11-25',
+              minuteIndex: 0,
+              minuteStr: '09:30',
+              price: 120.5,
+              cumVolume: 10000,
+              cumTurnover: 1_205_000,
+              barTurnover: 205_000,
+              source: 'tencent',
+            },
+          ],
+          prevSeries: [],
+          degraded: false,
+          degradedReason: null,
+        },
+      ],
+    };
+
+    const replayDs = buildEnergyChartDataset({
+      market: replayMarket,
+      symbol: '688981.SH',
+      alerts: [],
+    });
+    expect(replayDs.avgPriceSeries[0]).toBeNull(); // auctionTurnover=0 拒绝伪造槽位 0 均价
+    expect(replayDs.avgPriceSeries[240]).toBeCloseTo(120.894, 2); // 不被残留 quote(118.00) 覆写
+
+    const bondDs = buildEnergyChartDataset({
+      market: replayMarket,
+      symbol: '113050.SH',
+      alerts: [],
+    });
+    expect(bondDs.avgPriceSeries.every((v) => v === null)).toBe(true);
+
+    // 2. LIVE 模式下：跨日陈旧 quote 与零成交量实时快照均不得污染或清空已闭合分钟均价
+    const liveCrossDateMarket: MarketDashboardState = {
+      ...base,
+      status: { ...base.status, mode: 'LIVE', tradeDate: '2026-11-25' },
+      watchlist: [
+        {
+          symbol: '300750.SZ',
+          name: '宁德时代',
+          isIndex: false,
+          auctionOpenPrice: 200,
+          auctionTurnover: 1e8,
+          prevAuctionTurnover: null,
+          prevFullDayTurnover: 8e9,
+          quote: {
+            symbol: '300750.SZ',
+            name: '宁德时代',
+            price: 180,
+            prevClose: 199,
+            open: 180,
+            high: 180,
+            low: 180,
+            changeAmt: -19,
+            changePct: -9.5,
+            volumeShares: 1_000_000,
+            turnover: 180_000_000,
+            tradeDate: '2026-11-24', // 昨日陈旧快照
+            timestampMs: Date.now() - 86_400_000,
+            source: 'tencent',
+          },
+          metrics: {
+            minuteIndex: 0,
+            elapsedSeconds: 30,
+            todayCumTurnover: 200_000_000,
+            prevAlignedCumTurnover: 200_000_000,
+            cumDiff: 0,
+            cumRatio: 0,
+            cumRatioPct: 0,
+            predictedFullDayTurnover: 8e9,
+            volumeState: 'FLAT',
+            slope: null,
+            windowMultiple: null,
+            windowDeviationPct: null,
+            slopeWindow: 5,
+          },
+          todaySeries: [
+            {
+              symbol: '300750.SZ',
+              tradeDate: '2026-11-25',
+              minuteIndex: 0,
+              minuteStr: '09:30',
+              price: 201,
+              cumVolume: 1_000_000,
+              cumTurnover: 200_500_000, // 200.50
+              barTurnover: 100_500_000,
+              source: 'tencent',
+            },
+          ],
+          prevSeries: [],
+          degraded: false,
+          degradedReason: null,
+        },
+        {
+          symbol: '600519.SH',
+          name: '贵州茅台',
+          isIndex: false,
+          auctionOpenPrice: 1500,
+          auctionTurnover: 1e8,
+          prevAuctionTurnover: null,
+          prevFullDayTurnover: 6e9,
+          quote: {
+            symbol: '600519.SH',
+            name: '贵州茅台',
+            price: 1505,
+            prevClose: 1495,
+            open: 1500,
+            high: 1505,
+            low: 1500,
+            changeAmt: 10,
+            changePct: 0.67,
+            volumeShares: 0, // 异常零成交量实时快照不得清空已有闭合分钟
+            turnover: 150_500_000,
+            tradeDate: '2026-11-25',
+            timestampMs: Date.now(),
+            source: 'tencent',
+          },
+          metrics: {
+            minuteIndex: 0,
+            elapsedSeconds: 30,
+            todayCumTurnover: 150_500_000,
+            prevAlignedCumTurnover: 150_000_000,
+            cumDiff: 500_000,
+            cumRatio: 0.003,
+            cumRatioPct: 0.3,
+            predictedFullDayTurnover: 6e9,
+            volumeState: 'FLAT',
+            slope: null,
+            windowMultiple: null,
+            windowDeviationPct: null,
+            slopeWindow: 5,
+          },
+          todaySeries: [
+            {
+              symbol: '600519.SH',
+              tradeDate: '2026-11-25',
+              minuteIndex: 0,
+              minuteStr: '09:30',
+              price: 1505,
+              cumVolume: 100_000,
+              cumTurnover: 150_200_000, // 1502.00
+              barTurnover: 50_200_000,
+              source: 'tencent',
+            },
+          ],
+          prevSeries: [],
+          degraded: false,
+          degradedReason: null,
+        },
+      ],
+    };
+
+    const crossDateDs = buildEnergyChartDataset({
+      market: liveCrossDateMarket,
+      symbol: '300750.SZ',
+      alerts: [],
+    });
+    expect(crossDateDs.avgPriceSeries[1]).toBeCloseTo(200.5, 4);
+
+    const zeroVolTickDs = buildEnergyChartDataset({
+      market: liveCrossDateMarket,
+      symbol: '600519.SH',
+      alerts: [],
+    });
+    expect(zeroVolTickDs.avgPriceSeries[1]).toBeCloseTo(1502.0, 4);
+  });
 });

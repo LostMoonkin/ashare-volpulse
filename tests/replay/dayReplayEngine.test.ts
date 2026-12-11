@@ -8,6 +8,7 @@ import {
 } from '../../src/core';
 import { DayReplayEngine, parseReplayArgs, resolvePrevReplayTradeDate } from '../../src/main/replay';
 import { AppDatabase } from '../../src/main/storage/database';
+import { buildEnergyChartDataset } from '../../src/shared/chartData';
 import {
   MARKET_TOTAL_SYMBOL,
   MONITORED_INDEX_SYMBOLS,
@@ -497,5 +498,82 @@ describe('DayReplayEngine', () => {
     const partialSummary = partialEngine.runAllSteps();
     expect(partialSummary.triggeredAlerts.length).toBeGreaterThan(0);
     expect(partialSummary.triggeredAlerts.some((a) => a.symbol === '600519.SH')).toBe(false);
+  });
+
+  it('advances watchlist stock/ETF VWAP progressively across replay frames without leaking future minutes', () => {
+    const db = createMemoryDb();
+    db.upsertTradingDays([
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    seedFullTradingDay(db, '2026-11-24');
+    seedFullTradingDay(db, '2026-11-25');
+
+    // 添加一只自选 ETF 并写入竞价开盘价 + 240 分钟记录
+    db.upsertWatchlistItem({
+      symbol: '588000.SH',
+      name: '科创50ETF华夏',
+      sortOrder: 0,
+      alertEnabled: false,
+      customThresholdsJson: null,
+    });
+    db.upsertAuctionSnapshot({
+      symbol: '588000.SH',
+      tradeDate: '2026-11-25',
+      openPrice: 1.431,
+      auctionTurnover: 42_930_000,
+      capturedAt: 1700000000000,
+    });
+    const etfBars = Array.from({ length: 240 }, (_, m) => {
+      const cumVolume = (m + 1) * 1_000_000;
+      const vwap = 1.43 + m * 0.0002;
+      return {
+        symbol: '588000.SH',
+        tradeDate: '2026-11-25',
+        minuteIndex: m,
+        minuteStr: `M${m}`,
+        price: vwap + 0.005,
+        cumVolume,
+        cumTurnover: cumVolume * vwap,
+        barTurnover: 1_000_000 * vwap,
+        source: 'tencent',
+      };
+    });
+    db.upsertIntradayBars(etfBars);
+
+    const engine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-25',
+      stepIntervalMs: 0,
+    });
+    const frames = engine.computeAllFrames();
+
+    // 帧 0（09:25 集合竞价）：仅槽位 0 有竞价开盘价均价锚点，1..240 全为 null
+    const dsFrame0 = buildEnergyChartDataset({
+      market: frames[0].state,
+      symbol: '588000.SH',
+      alerts: [],
+    });
+    expect(dsFrame0.avgPriceSeries[0]).toBe(1.431);
+    expect(dsFrame0.avgPriceSeries.slice(1).every((v) => v === null)).toBe(true);
+
+    // 帧 30（minuteIndex = 29）：仅推进至槽位 30，不泄漏 31..240 未来数据
+    const dsFrame30 = buildEnergyChartDataset({
+      market: frames[30].state,
+      symbol: '588000.SH',
+      alerts: [],
+    });
+    expect(dsFrame30.avgPriceSeries[0]).toBe(1.431);
+    expect(dsFrame30.avgPriceSeries[30]).toBeCloseTo(1.43 + 29 * 0.0002, 6);
+    expect(dsFrame30.avgPriceSeries[31]).toBeNull();
+    expect(dsFrame30.avgPriceSeries[240]).toBeNull();
+
+    // 同期指数 000001.SH 绝不产出分时均线
+    const dsIdxFrame30 = buildEnergyChartDataset({
+      market: frames[30].state,
+      symbol: '000001.SH',
+      alerts: [],
+    });
+    expect(dsIdxFrame30.avgPriceSeries.every((v) => v === null)).toBe(true);
   });
 });

@@ -109,6 +109,8 @@ export interface SymbolEnergySnapshot {
   scopeDetail?: string;
   quote: QuoteSnapshot | null;
   metrics: SymbolEnergyMetricsView | null;
+  /** 09:25 开盘集合竞价开盘价（用于个股/场内基金槽位 0 的分时均价锚点，缺失为 null） */
+  auctionOpenPrice?: number | null;
   auctionTurnover: number | null;
   prevAuctionTurnover: number | null;
   prevFullDayTurnover: number | null;

@@ -38,6 +38,7 @@ function makeStockDataset(overrides?: Partial<EnergyChartDataset>): EnergyChartD
     prevCum,
     priceSeries: empty(), // 无价格曲线
     priceSeriesName: '分时<价>',
+    avgPriceSeries: empty(), // 无分时均价曲线
     todayBar,
     prevBar,
     marginalDevSeries,
@@ -204,5 +205,91 @@ describe('chartOption', () => {
     expect(scatterOnlyHtml).toContain('13:02');
     expect(scatterOnlyHtml).not.toContain('09:25');
     expect(scatterOnlyHtml).toContain('快速放量');
+  });
+
+  it('renders VWAP series, legend toggle, right axis sharing, and signed deviation tooltip for stocks/ETFs while omitting it when absent', () => {
+    // 1. 无分时均价数据（如指数/大盘）时，图例、系列与 Tooltip 均不出现「分时均价」
+    const noAvgOption = buildEnergyChartOption(makeStockDataset()) as {
+      legend: { data: string[] };
+      series: Array<{ name: string }>;
+      tooltip: { formatter: (params: unknown) => string };
+    };
+    expect(noAvgOption.legend.data).not.toContain('分时均价');
+    expect(noAvgOption.series.some((s) => s.name === '分时均价')).toBe(false);
+    expect(noAvgOption.tooltip.formatter([{ dataIndex: 5 }])).not.toContain('分时均价');
+
+    // 2. 个股同时存在分时价与分时均价：共享右轴 yAxisIndex=1，Tooltip 展示 2 位小数及红涨绿跌偏离
+    const priceSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    const avgPriceSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    avgPriceSeries[0] = 100.0; // 09:25 仅有均价无分时价 → 不展示偏离
+    priceSeries[5] = 102.0;
+    avgPriceSeries[5] = 100.0; // +2.00% 红
+    priceSeries[6] = 98.5;
+    avgPriceSeries[6] = 100.0; // -1.50% 绿
+    priceSeries[7] = 100.0;
+    avgPriceSeries[7] = 100.0; // 0.00% 中性
+    priceSeries[8] = 100.002;
+    avgPriceSeries[8] = 100.0; // +0.002% 舍入归零后保持中性色 0.00%，不显示红色 (+0.00%)
+    priceSeries[9] = 99.998;
+    avgPriceSeries[9] = 100.0; // -0.002% 舍入归零后保持中性色 0.00%，不显示绿色 (-0.00%)
+
+    const stockOption = buildEnergyChartOption(
+      makeStockDataset({
+        symbol: '688981.SH',
+        name: '中芯国际',
+        priceSeries,
+        priceSeriesName: '分时价',
+        avgPriceSeries,
+      })
+    ) as {
+      legend: { data: string[] };
+      yAxis: Array<{ show?: boolean; scale?: boolean }>;
+      series: Array<{ name: string; yAxisIndex?: number; lineStyle?: { color?: string } }>;
+      tooltip: { formatter: (params: unknown) => string };
+    };
+
+    expect(stockOption.legend.data).toContain('分时均价');
+    expect(stockOption.yAxis[1].show).toBe(true);
+    expect(stockOption.yAxis[1].scale).toBe(true);
+    const avgLine = stockOption.series.find((s) => s.name === '分时均价');
+    expect(avgLine?.yAxisIndex).toBe(1);
+    expect(avgLine?.lineStyle?.color).toBe('#e3b341');
+
+    const auctionHtml = stockOption.tooltip.formatter([{ dataIndex: 0 }]);
+    expect(auctionHtml).toContain('分时均价：<b style="color:#e3b341;">100.00</b>');
+    expect(auctionHtml).not.toContain('%');
+
+    const aboveHtml = stockOption.tooltip.formatter([{ dataIndex: 5 }]);
+    expect(aboveHtml).toContain('分时均价：<b style="color:#e3b341;">100.00</b>');
+    expect(aboveHtml).toContain('color:#ff7b72;font-weight:600;">(+2.00%)');
+
+    const belowHtml = stockOption.tooltip.formatter([{ dataIndex: 6 }]);
+    expect(belowHtml).toContain('分时均价：<b style="color:#e3b341;">100.00</b>');
+    expect(belowHtml).toContain('color:#56d364;font-weight:600;">(-1.50%)');
+
+    for (const flatSlot of [7, 8, 9]) {
+      const flatHtml = stockOption.tooltip.formatter([{ dataIndex: flatSlot }]);
+      expect(flatHtml).toContain('color:#e6edf3;font-weight:600;">(0.00%)');
+      expect(flatHtml).not.toContain('(+0.00%)');
+      expect(flatHtml).not.toContain('(-0.00%)');
+    }
+
+    // 3. 场内 ETF 均价保留 3 位小数；仅有均价无分时价时右轴依然可见
+    const etfAvgOnly = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    etfAvgOnly[0] = 1.431;
+    const etfOption = buildEnergyChartOption(
+      makeStockDataset({
+        symbol: '588000.SH',
+        name: '科创50ETF华夏',
+        priceSeries: new Array<number | null>(CHART_SLOT_COUNT).fill(null),
+        avgPriceSeries: etfAvgOnly,
+      })
+    ) as {
+      yAxis: Array<{ show?: boolean; name?: string }>;
+      tooltip: { formatter: (params: unknown) => string };
+    };
+    expect(etfOption.yAxis[1].show).toBe(true);
+    expect(etfOption.yAxis[1].name).toBe('分时均价');
+    expect(etfOption.tooltip.formatter([{ dataIndex: 0 }])).toContain('1.431');
   });
 });

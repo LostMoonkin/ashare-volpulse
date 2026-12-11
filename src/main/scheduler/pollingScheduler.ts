@@ -1993,7 +1993,16 @@ export class PollingScheduler {
     const { symbol, name } = params;
     const todaySeries = this.todayBars.get(symbol) ?? [];
     const prevSeries = this.prevBars.get(symbol) ?? [];
-    const todayAuction = this.todayAuctions.get(symbol)?.auctionTurnover ?? null;
+    const todayAuctionObj = this.todayAuctions.get(symbol) ?? null;
+    const todayAuction = todayAuctionObj?.auctionTurnover ?? null;
+    const todayAuctionOpenPrice =
+      todayAuctionObj &&
+      Number.isFinite(todayAuctionObj.auctionTurnover) &&
+      todayAuctionObj.auctionTurnover > 0 &&
+      Number.isFinite(todayAuctionObj.openPrice) &&
+      todayAuctionObj.openPrice > 0
+        ? todayAuctionObj.openPrice
+        : null;
     const prevAuction = this.prevAuctions.get(symbol)?.auctionTurnover ?? null;
     const prevFullDayTurnover =
       prevSeries.length > 0 ? prevSeries[prevSeries.length - 1].cumTurnover : null;
@@ -2099,6 +2108,7 @@ export class PollingScheduler {
       scopeDetail: params.scopeDetail,
       quote: snap,
       metrics,
+      auctionOpenPrice: todayAuctionOpenPrice,
       auctionTurnover: todayAuction,
       prevAuctionTurnover: prevAuction,
       prevFullDayTurnover,

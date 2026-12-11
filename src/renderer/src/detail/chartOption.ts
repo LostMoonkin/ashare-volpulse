@@ -177,6 +177,9 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
   }
 
   const hasPrice = dataset.priceSeries.some((p) => p !== null);
+  const hasAvgPrice = dataset.avgPriceSeries.some((p) => p !== null);
+  const showRightPriceAxis = hasPrice || hasAvgPrice;
+  const avgPriceLegendName = '分时均价';
   const marginalLegendName = `滚动${dataset.slopeWindow}m量比`;
   const safeName = escapeHtml(dataset.name);
   const safePriceName = escapeHtml(dataset.priceSeriesName);
@@ -198,6 +201,7 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         '今日累计',
         '昨日累计',
         ...(hasPrice ? [dataset.priceSeriesName] : []),
+        ...(hasAvgPrice ? [avgPriceLegendName] : []),
         '今日1m增量',
         '昨日1m增量',
         marginalLegendName,
@@ -231,6 +235,7 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         const diff = tCum !== null && pCum !== null ? tCum - pCum : null;
         const pct = tCum !== null && pCum !== null && pCum > 0 ? ((tCum - pCum) / pCum) * 100 : null;
         const priceVal = dataset.priceSeries[slotIndex];
+        const avgPriceVal = dataset.avgPriceSeries[slotIndex];
         const tBar = dataset.todayBar[slotIndex];
         const pBar = dataset.prevBar[slotIndex];
         const marginalDevVal = dataset.marginalDevSeries[slotIndex];
@@ -248,9 +253,22 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
             `<div>累计同比：<span style="color:${color};font-weight:600;">${formatSignedPct(pct, 1)} (${sign}${formatTurnover(Math.abs(diff))})</span></div>`
           );
         }
+        const priceDigits = isExchangeFundSymbol(dataset.symbol) ? 3 : 2;
         if (priceVal !== null) {
-          const priceDigits = isExchangeFundSymbol(dataset.symbol) ? 3 : 2;
           lines.push(`<div>${safePriceName}：<b>${priceVal.toFixed(priceDigits)}</b></div>`);
+        }
+        if (avgPriceVal !== null) {
+          let devHtml = '';
+          if (priceVal !== null && avgPriceVal > 0) {
+            const rawDevPct = ((priceVal - avgPriceVal) / avgPriceVal) * 100;
+            const roundedDev = Math.round(rawDevPct * 100) / 100;
+            const displayDev = Object.is(roundedDev, -0) ? 0 : roundedDev;
+            const devColor = getSignedToneColor(displayDev);
+            devHtml = ` <span style="color:${devColor};font-weight:600;">(${formatSignedPct(displayDev, 2)})</span>`;
+          }
+          lines.push(
+            `<div>${avgPriceLegendName}：<b style="color:#e3b341;">${avgPriceVal.toFixed(priceDigits)}</b>${devHtml}</div>`
+          );
         }
         if (slotIndex > 0) {
           lines.push(
@@ -343,8 +361,8 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
       {
         type: 'value',
         gridIndex: 0,
-        show: hasPrice,
-        name: dataset.priceSeriesName,
+        show: showRightPriceAxis,
+        name: hasPrice ? dataset.priceSeriesName : avgPriceLegendName,
         nameGap: 10,
         nameTextStyle: { color: '#79c0ff', fontSize: 10, align: 'left', padding: [0, 0, 0, 4] },
         scale: true,
@@ -523,6 +541,23 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
               lineStyle: { color: '#58a6ff', width: 1.3 },
               itemStyle: { color: '#58a6ff' },
               data: dataset.priceSeries,
+            },
+          ]
+        : []),
+      // 右轴叠加分时均价（VWAP）曲线（仅个股与场内基金，暖琥珀色细线与蓝色分时价区分）
+      ...(hasAvgPrice
+        ? [
+            {
+              name: avgPriceLegendName,
+              type: 'line',
+              xAxisIndex: 0,
+              yAxisIndex: 1,
+              showSymbol: false,
+              connectNulls: false,
+              z: 4,
+              lineStyle: { color: '#e3b341', width: 1.3 },
+              itemStyle: { color: '#e3b341' },
+              data: dataset.avgPriceSeries,
             },
           ]
         : []),

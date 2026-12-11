@@ -923,7 +923,16 @@ export class DayReplayEngine {
     const todayVisible =
       minuteIndex === null ? [] : todayAll.filter((b) => b.minuteIndex <= minuteIndex);
 
-    const todayAuc = this.todayAuctionBySymbol.get(symbol)?.auctionTurnover ?? null;
+    const todayAucObj = this.todayAuctionBySymbol.get(symbol) ?? null;
+    const todayAuc = todayAucObj?.auctionTurnover ?? null;
+    const todayAucOpenPrice =
+      todayAucObj &&
+      Number.isFinite(todayAucObj.auctionTurnover) &&
+      todayAucObj.auctionTurnover > 0 &&
+      Number.isFinite(todayAucObj.openPrice) &&
+      todayAucObj.openPrice > 0
+        ? todayAucObj.openPrice
+        : null;
     const prevAuc = this.prevAuctionBySymbol.get(symbol)?.auctionTurnover ?? null;
     const prevFullDayTurnover =
       prevAll.length > 0 ? prevAll[prevAll.length - 1].cumTurnover : null;
@@ -947,6 +956,7 @@ export class DayReplayEngine {
         scopeDetail: params.scopeDetail,
         quote: null,
         metrics: null,
+        auctionOpenPrice: todayAucOpenPrice,
         auctionTurnover: todayAuc,
         prevAuctionTurnover: prevAuc,
         prevFullDayTurnover,
@@ -1050,6 +1060,7 @@ export class DayReplayEngine {
       scopeDetail: params.scopeDetail,
       quote,
       metrics,
+      auctionOpenPrice: todayAucOpenPrice,
       auctionTurnover: todayAuc,
       prevAuctionTurnover: prevAuc,
       prevFullDayTurnover,

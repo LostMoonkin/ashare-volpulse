@@ -160,8 +160,9 @@ export class AppDatabase {
       UPDATE intraday_bars
       SET cum_volume = cum_volume / 100.0
       WHERE source = 'tencent'
-        AND length(symbol) = 9
-        AND (symbol LIKE '688%.SH' OR symbol LIKE '689%.SH')
+        AND symbol >= '688000.SH'
+        AND symbol < '690000.SH'
+        AND symbol GLOB '68[89][0-9][0-9][0-9].SH'
         AND price > 0
         AND cum_volume > 0
         AND cum_turnover > 0

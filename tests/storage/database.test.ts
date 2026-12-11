@@ -575,6 +575,10 @@ describe('AppDatabase', () => {
       INSERT INTO intraday_bars VALUES (
         '588000.SH', '2026-12-11', 239, '15:00', 1.427, 7207569300, 10263152384, 50000000, 'tencent'
       );
+      -- 6) 科创50指数 000688.SH 记录（即便是低单价/高成交量）→ 绝不误伤
+      INSERT INTO intraday_bars VALUES (
+        '000688.SH', '2026-12-11', 239, '15:00', 1250.09, 10000000000, 100124000000, 500000000, 'tencent'
+      );
     `);
     legacy.close();
 
@@ -595,6 +599,9 @@ describe('AppDatabase', () => {
 
     const etfRow = db1.getIntradayBars('588000.SH', '2026-12-11')[0];
     expect(etfRow.cumVolume).toBe(7_207_569_300);
+
+    const starIndexRow = db1.getIntradayBars('000688.SH', '2026-12-11')[0];
+    expect(starIndexRow.cumVolume).toBe(10_000_000_000);
 
     // 验证不污染 app_settings
     expect(db1.getAllSettings()).toEqual({});

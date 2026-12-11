@@ -1,6 +1,8 @@
 import { evaluateEnergySeries, type MinuteTurnoverPoint } from '../core/energyEngine';
 import { minuteIndexToLabel } from '../core/tradingClock';
 import {
+  isAShareStockSymbol,
+  isExchangeFundSymbol,
   MARKET_TOTAL_SYMBOL,
   REPLAY_ALERT_PREFIX,
   SIMULATED_ALERT_PREFIX,
@@ -45,6 +47,8 @@ export interface EnergyChartDataset {
   /** 叠加在右轴的价格 / 点位曲线（大盘总成交额自动参照上证指数点位） */
   priceSeries: Array<number | null>;
   priceSeriesName: string;
+  /** 叠加在右轴的分时均价（VWAP）曲线（仅沪深 A 股个股与场内基金有效，大盘及指数全为 null） */
+  avgPriceSeries: Array<number | null>;
   /** 今日 1 分钟增量成交额（元），槽位 0 固定为 null */
   todayBar: Array<number | null>;
   /** 昨日 1 分钟增量成交额（元），槽位 0 固定为 null */
@@ -103,6 +107,63 @@ function buildBarIncrements(
   return result;
 }
 
+function computeVwap(
+  cumTurnover: number | null | undefined,
+  cumVolume: number | null | undefined
+): number | null {
+  if (
+    typeof cumTurnover !== 'number' ||
+    !Number.isFinite(cumTurnover) ||
+    cumTurnover <= 0 ||
+    typeof cumVolume !== 'number' ||
+    !Number.isFinite(cumVolume) ||
+    cumVolume <= 0
+  ) {
+    return null;
+  }
+  const vwap = cumTurnover / cumVolume;
+  return Number.isFinite(vwap) && vwap > 0 ? vwap : null;
+}
+
+function fillAvgPriceFromBars(params: {
+  bars: readonly IntradayBarRow[];
+  auctionOpenPrice: number | null;
+  liveMinuteIndex: number | null;
+  liveTurnover: number | null;
+  liveVolumeShares: number | null;
+}): Array<number | null> {
+  const avgPrices = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+
+  // 槽位 0（09:25 集合竞价锚点）：仅存在有效开盘价时锚定开盘价，缺失保持 null
+  if (
+    params.auctionOpenPrice !== null &&
+    Number.isFinite(params.auctionOpenPrice) &&
+    params.auctionOpenPrice > 0
+  ) {
+    avgPrices[0] = params.auctionOpenPrice;
+  }
+
+  for (const b of params.bars) {
+    if (b.minuteIndex >= 0 && b.minuteIndex <= 239) {
+      avgPrices[b.minuteIndex + 1] = computeVwap(b.cumTurnover, b.cumVolume);
+    }
+  }
+
+  // 盘中实时未闭合分钟点平滑更新（实时快照无有效成交量/额时不覆盖为空）
+  if (
+    params.liveMinuteIndex !== null &&
+    params.liveMinuteIndex >= 0 &&
+    params.liveMinuteIndex <= 239
+  ) {
+    const liveVwap = computeVwap(params.liveTurnover, params.liveVolumeShares);
+    if (liveVwap !== null) {
+      avgPrices[params.liveMinuteIndex + 1] = liveVwap;
+    }
+  }
+
+  return avgPrices;
+}
+
 function fillPriceFromBars(
   bars: readonly IntradayBarRow[],
   liveMinuteIndex: number | null,
@@ -154,6 +215,7 @@ export function buildEnergyChartDataset(params: {
       prevCum: emptyCum(),
       priceSeries: emptyCum(),
       priceSeriesName: '价格',
+      avgPriceSeries: emptyCum(),
       todayBar: emptyCum(),
       prevBar: emptyCum(),
       marginalDevSeries: emptyCum(),
@@ -184,6 +246,7 @@ export function buildEnergyChartDataset(params: {
   let degradedReason: string | null = null;
   let priceSeries = emptyCum();
   let priceSeriesName = '分时价';
+  let avgPriceSeries = emptyCum();
   let liveMetricsMinute: number | null = null;
   let liveMetricsSlope: number | null = null;
   let liveMetricsDevPct: number | null = null;
@@ -340,6 +403,32 @@ export function buildEnergyChartDataset(params: {
         target.metrics?.minuteIndex ?? null,
         target.quote?.price ?? null
       );
+
+      // 仅对沪深 A 股个股与场内基金（白名单）计算分时均线（VWAP）
+      const isVwapEligible =
+        !target.isIndex &&
+        (isAShareStockSymbol(target.symbol) || isExchangeFundSymbol(target.symbol));
+      if (isVwapEligible) {
+        const displayTradeDate = market.status.tradeDate;
+        const isLiveMode = market.status.mode === 'LIVE';
+        const quoteMatchesDate =
+          isLiveMode &&
+          target.quote !== null &&
+          (!displayTradeDate || !target.quote.tradeDate || target.quote.tradeDate === displayTradeDate);
+        const validAuctionOpenPrice =
+          todayAuctionTurnover !== null &&
+          Number.isFinite(todayAuctionTurnover) &&
+          todayAuctionTurnover > 0
+            ? (target.auctionOpenPrice ?? null)
+            : null;
+        avgPriceSeries = fillAvgPriceFromBars({
+          bars: target.todaySeries,
+          auctionOpenPrice: validAuctionOpenPrice,
+          liveMinuteIndex: quoteMatchesDate ? (target.metrics?.minuteIndex ?? null) : null,
+          liveTurnover: quoteMatchesDate ? (target.quote?.turnover ?? null) : null,
+          liveVolumeShares: quoteMatchesDate ? (target.quote?.volumeShares ?? null) : null,
+        });
+      }
     }
   }
 
@@ -408,7 +497,8 @@ export function buildEnergyChartDataset(params: {
   const hasData =
     todayCum.some((v) => v !== null) ||
     prevCum.some((v) => v !== null) ||
-    priceSeries.some((v) => v !== null);
+    priceSeries.some((v) => v !== null) ||
+    avgPriceSeries.some((v) => v !== null);
 
   return {
     symbol,
@@ -420,6 +510,7 @@ export function buildEnergyChartDataset(params: {
     prevCum,
     priceSeries,
     priceSeriesName,
+    avgPriceSeries,
     todayBar,
     prevBar,
     marginalDevSeries,
