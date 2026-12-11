@@ -24,3 +24,4 @@
 | 应用内自动更新 | [应用内自动更新（GitHub Release 检查、断点续传与平台更新）](app-auto-update.md) | 已确认 |
 | 全局界面缩放（方案 A） | [界面缩放（方案 A：原生整体缩放与窗体边界联动）](ui-zoom-scaling.md) | 已确认 |
 | 全量审查缺陷修复与加固 | [全量审查缺陷修复与稳定性加固](audit-bugfixes-and-hardening.md) | 已确认 |
+| 个股与场内基金分时均线（VWAP） | [个股与场内基金分时均线（VWAP）](intraday-vwap-line.md) | 已确认 |
