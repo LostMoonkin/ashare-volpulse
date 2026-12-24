@@ -1,0 +1,716 @@
+import {
+  AlertEngine,
+  DEFAULT_ENERGY_CONFIG,
+  aggregateMarketTotalAuction,
+  aggregateMarketTotalSeries,
+  aggregateMarketTotalSnapshot,
+  evaluateEnergy,
+  getElapsedSecondsInMinute,
+  resolveAlertConfig,
+  timestampToMinuteIndex,
+  type AlertRuleConfig,
+  type EnergyEngineConfig,
+  type IntradayPredictionProfile,
+  type MarketPhase,
+  type SymbolAlertOverride,
+  type SymbolTurnoverSnapshot,
+} from '../../core';
+import {
+  MARKET_TOTAL_COMPONENTS,
+  MARKET_TOTAL_SYMBOL,
+  resolveDisplayedIndices,
+  type CoreIndexSymbol,
+  type OptionalIndexSymbol,
+} from '../../shared/constants';
+import {
+  hasCybCrossSourceMismatch,
+  hasSeriesGap,
+  toAggregatorBars,
+} from '../../shared/seriesGuards';
+import type {
+  AlertEventInput,
+  CalendarSource,
+  CollectorMode,
+  CollectorStatus,
+  MarketDashboardState,
+  MarketTotalState,
+  ProviderId,
+  SymbolEnergySnapshot,
+  WatchlistItemRow,
+} from '../../shared/types';
+import type { AppDatabase } from '../storage/database';
+import { parseWatchlistAlertOverride } from '../storage/watchlistService';
+import {
+  MAX_RECENT_ALERTS,
+  MORNING_BARS,
+  TOTAL_DAY_BARS,
+  UPSTREAM_SNAPSHOT_STALE_MIN_MS,
+  resolveSnapshotMinute,
+  type SchedulerMarketStore,
+} from './schedulerHelpers';
+import type { SnapshotFailoverStatus } from './snapshotFailoverManager';
+
+export interface DashboardStateBuilderOptions {
+  database: AppDatabase;
+  store: SchedulerMarketStore;
+  getPredictionProfile: (
+    symbol: string,
+    displayTradeDate: string | null
+  ) => IntradayPredictionProfile | null;
+  energyConfig?: Partial<EnergyEngineConfig>;
+  alertConfig?: Partial<AlertRuleConfig>;
+  isStopped: () => boolean;
+  onAlertTriggered?: (event: AlertEventInput) => void;
+}
+
+export interface DashboardBuildContext {
+  mode: CollectorMode;
+  phase: MarketPhase;
+  nowMs: number;
+  displayTradeDate: string | null;
+  prevTradeDate: string | null;
+  calendarSource: CalendarSource;
+  calendarDegraded: boolean;
+  activeIntradayProvider: ProviderId | null;
+  failoverStatus: SnapshotFailoverStatus;
+  enabledCoreIndices: readonly CoreIndexSymbol[];
+  enabledOptionalIndices: readonly OptionalIndexSymbol[];
+  watchlistItems: readonly WatchlistItemRow[];
+}
+
+export interface StoppedFallbackContext {
+  phase: MarketPhase;
+  displayTradeDate: string | null;
+  prevTradeDate: string | null;
+  calendarSource: CalendarSource;
+  calendarDegraded: boolean;
+  activeIntradayProvider: ProviderId | null;
+  failoverStatus: SnapshotFailoverStatus;
+}
+
+/**
+ * 看板全量状态与告警组装器：
+ * - 统一调用 src/core/ 聚合沪深两市总成交额（000001.SH + 399106.SZ）、计算指数与自选股能量指标
+ * - 负责数据陈旧判定、跨源口径降级保护、缺口检测与快速放缩量告警评估派发
+ */
+export class DashboardStateBuilder {
+  private readonly db: AppDatabase;
+  private readonly store: SchedulerMarketStore;
+  private readonly getPredictionProfile: DashboardStateBuilderOptions['getPredictionProfile'];
+  private readonly isStopped: () => boolean;
+  private readonly onAlertTriggered?: (event: AlertEventInput) => void;
+
+  private readonly alertEngine: AlertEngine;
+  private energyConfig: EnergyEngineConfig;
+  private readonly recentAlerts: AlertEventInput[] = [];
+
+  constructor(options: DashboardStateBuilderOptions) {
+    this.db = options.database;
+    this.store = options.store;
+    this.getPredictionProfile = options.getPredictionProfile;
+    this.isStopped = options.isStopped;
+    this.onAlertTriggered = options.onAlertTriggered;
+
+    this.energyConfig = {
+      ...DEFAULT_ENERGY_CONFIG,
+      ...(options.energyConfig ?? {}),
+    };
+    this.alertEngine = new AlertEngine({
+      ...(options.energyConfig?.slopeWindow !== undefined
+        ? { slopeWindow: options.energyConfig.slopeWindow }
+        : {}),
+      ...(options.alertConfig ?? {}),
+    });
+  }
+
+  updateEnergyConfig(next: Partial<EnergyEngineConfig>): void {
+    this.energyConfig = {
+      ...this.energyConfig,
+      ...next,
+    };
+    if (next.slopeWindow !== undefined) {
+      this.alertEngine.updateGlobalConfig({ slopeWindow: next.slopeWindow });
+    }
+  }
+
+  updateAlertConfig(next: Partial<AlertRuleConfig>): void {
+    this.alertEngine.updateGlobalConfig(next);
+    if (next.slopeWindow !== undefined) {
+      this.energyConfig = {
+        ...this.energyConfig,
+        slopeWindow: next.slopeWindow,
+      };
+    }
+  }
+
+  resetAlertContextForDate(displayDate: string | null): void {
+    this.alertEngine.resetCooldowns();
+    this.loadRecentAlertsFromDb(displayDate);
+  }
+
+  buildStoppedFallbackState(
+    latestState: MarketDashboardState | null,
+    ctx: StoppedFallbackContext
+  ): MarketDashboardState {
+    if (latestState) {
+      return latestState;
+    }
+    return {
+      status: {
+        mode: 'IDLE',
+        phase: ctx.phase,
+        tradeDate: ctx.displayTradeDate,
+        prevTradeDate: ctx.prevTradeDate,
+        activeSnapshotProvider: null,
+        activeIntradayProvider: ctx.activeIntradayProvider,
+        calendarSource: ctx.calendarSource,
+        calendarDegraded: ctx.calendarDegraded,
+        pollingIntervalSec: ctx.failoverStatus.effectiveIntervalSec,
+        configuredIntervalSec: ctx.failoverStatus.configuredIntervalSec,
+        lastUpdatedAt: ctx.failoverStatus.lastUpdatedAt,
+        lastLatencyMs: ctx.failoverStatus.lastLatencyMs,
+        consecutiveFailures: ctx.failoverStatus.consecutiveFailures,
+        stale: false,
+        degraded: false,
+        degradedReasons: [],
+      },
+      marketTotal: {
+        symbol: MARKET_TOTAL_SYMBOL,
+        name: '沪深两市',
+        tradeDate: ctx.displayTradeDate,
+        prevTradeDate: ctx.prevTradeDate,
+        cumTurnover: null,
+        shTurnover: null,
+        szTurnover: null,
+        auctionTurnover: null,
+        prevAuctionTurnover: null,
+        prevFullDayTurnover: null,
+        metrics: null,
+        todaySeries: [],
+        prevSeries: [],
+        degraded: true,
+        degradedReason: 'SCHEDULER_STOPPED',
+      },
+      indices: [],
+      watchlist: [],
+      recentAlerts: [...this.recentAlerts],
+    };
+  }
+
+  buildDashboardState(ctx: DashboardBuildContext): MarketDashboardState {
+    const degradedReasons: string[] = [];
+
+    if (ctx.calendarDegraded) {
+      degradedReasons.push(`CALENDAR_${ctx.calendarSource.toUpperCase()}`);
+    }
+    if (ctx.failoverStatus.activeSnapshotProvider === 'hithink') {
+      degradedReasons.push('SNAPSHOT_HITHINK_EMERGENCY_FALLBACK');
+    }
+    if (ctx.failoverStatus.consecutiveFailures > 0) {
+      degradedReasons.push(`SNAPSHOT_FAILURES_${ctx.failoverStatus.consecutiveFailures}`);
+    }
+
+    const stale = this.isLiveSnapshotStale(ctx);
+    if (stale) {
+      degradedReasons.push('DATA_STALE');
+    }
+
+    const currentMinuteIndex = timestampToMinuteIndex(ctx.nowMs);
+    const currentElapsedSec = getElapsedSecondsInMinute(ctx.nowMs) ?? 60;
+
+    // 1. 计算沪深两市总成交额（严格使用 000001.SH + 399106.SZ）
+    const marketTotal = this.buildMarketTotalState(
+      ctx,
+      currentMinuteIndex,
+      currentElapsedSec,
+      stale
+    );
+    if (marketTotal.degraded) {
+      degradedReasons.push(`MARKET_TOTAL_${marketTotal.degradedReason ?? 'DEGRADED'}`);
+    }
+
+    // 2. 计算已开启展示的主要板块指数 + 可选扩展指数
+    const displayedIndices = resolveDisplayedIndices(
+      ctx.enabledOptionalIndices,
+      ctx.enabledCoreIndices
+    );
+    const displayedIndexSet = new Set(displayedIndices.map((meta) => meta.symbol));
+    const indices = displayedIndices.map((meta) =>
+      this.buildSymbolState({
+        ctx,
+        symbol: meta.symbol,
+        name: meta.name,
+        isIndex: true,
+        scope: meta.scope,
+        scopeDetail: meta.scopeDetail,
+        symbolOverride: null,
+        currentMinuteIndex,
+        currentElapsedSec,
+        globalStale: stale,
+      })
+    );
+
+    // 3. 计算用户自选股（若历史库存在已开启为展示指数的同代码，去重避免重复渲染与告警）
+    const watchlist = ctx.watchlistItems
+      .filter((item) => !displayedIndexSet.has(item.symbol.trim().toUpperCase()))
+      .map((item) =>
+        this.buildSymbolState({
+          ctx,
+          symbol: item.symbol.trim().toUpperCase(),
+          name: item.name,
+          isIndex: false,
+          symbolOverride: parseWatchlistAlertOverride(item),
+          currentMinuteIndex,
+          currentElapsedSec,
+          globalStale: stale,
+        })
+      );
+
+    const status: CollectorStatus = {
+      mode: ctx.mode,
+      phase: ctx.phase,
+      tradeDate: ctx.displayTradeDate,
+      prevTradeDate: ctx.prevTradeDate,
+      activeSnapshotProvider:
+        ctx.mode === 'LIVE' ? ctx.failoverStatus.activeSnapshotProvider : null,
+      activeIntradayProvider: ctx.activeIntradayProvider,
+      calendarSource: ctx.calendarSource,
+      calendarDegraded: ctx.calendarDegraded,
+      pollingIntervalSec: ctx.failoverStatus.effectiveIntervalSec,
+      configuredIntervalSec: ctx.failoverStatus.configuredIntervalSec,
+      lastUpdatedAt: ctx.failoverStatus.lastUpdatedAt,
+      lastLatencyMs: ctx.failoverStatus.lastLatencyMs,
+      consecutiveFailures: ctx.failoverStatus.consecutiveFailures,
+      stale,
+      degraded: degradedReasons.length > 0,
+      degradedReasons,
+    };
+
+    return {
+      status,
+      marketTotal,
+      indices,
+      watchlist,
+      recentAlerts: [...this.recentAlerts],
+    };
+  }
+
+  private loadRecentAlertsFromDb(tradeDate: string | null): void {
+    this.recentAlerts.length = 0;
+    if (!tradeDate || this.isStopped()) return;
+
+    const rows = this.db.getAlertEvents(tradeDate, MAX_RECENT_ALERTS);
+    for (const row of rows) {
+      this.recentAlerts.push({
+        symbol: row.symbol,
+        name: row.name,
+        tradeDate: row.tradeDate,
+        minuteIndex: row.minuteIndex,
+        direction: row.direction,
+        slope: row.slope,
+        windowMultiple: row.windowMultiple,
+        cumRatio: row.cumRatio,
+        message: row.message,
+        createdAt: row.createdAt,
+      });
+    }
+  }
+
+  private isLiveSnapshotStale(ctx: DashboardBuildContext): boolean {
+    if (ctx.mode !== 'LIVE') return false;
+
+    const { effectiveIntervalSec, lastUpdatedAt } = ctx.failoverStatus;
+    const pollStaleThresholdMs = Math.max(15_000, effectiveIntervalSec * 3_000);
+    if (lastUpdatedAt === null || ctx.nowMs - lastUpdatedAt > pollStaleThresholdMs) {
+      return true;
+    }
+
+    // 连续竞价阶段同时校验核心行情自带时间戳，捕获上游冻结返回过期数据的场景
+    if (ctx.phase === 'MORNING_SESSION' || ctx.phase === 'AFTERNOON_SESSION') {
+      const upstreamStaleThresholdMs = Math.max(
+        UPSTREAM_SNAPSHOT_STALE_MIN_MS,
+        effectiveIntervalSec * 4_000
+      );
+      for (const sym of MARKET_TOTAL_COMPONENTS) {
+        const snap = this.store.latestSnapshots.get(sym);
+        if (!snap) continue;
+        if (ctx.displayTradeDate && snap.tradeDate !== ctx.displayTradeDate) {
+          return true;
+        }
+        if (ctx.nowMs - snap.timestampMs > upstreamStaleThresholdMs) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private expectedTodayLastClosedIndex(
+    mode: CollectorMode,
+    phase: MarketPhase,
+    evalMinuteIndex: number | null
+  ): number | null {
+    if (mode === 'REPLAY') {
+      if (phase === 'LUNCH_BREAK') return MORNING_BARS - 1;
+      return TOTAL_DAY_BARS - 1;
+    }
+    if (evalMinuteIndex === null) return null;
+    return evalMinuteIndex - 1;
+  }
+
+  private buildMarketTotalState(
+    ctx: DashboardBuildContext,
+    currentMinuteIndex: number | null,
+    currentElapsedSec: number,
+    globalStale: boolean
+  ): MarketTotalState {
+    const [shSym, szSym] = MARKET_TOTAL_COMPONENTS;
+    const shTodayBars = this.store.todayBars.get(shSym) ?? [];
+    const szTodayBars = this.store.todayBars.get(szSym) ?? [];
+    const shPrevBars = this.store.prevBars.get(shSym) ?? [];
+    const szPrevBars = this.store.prevBars.get(szSym) ?? [];
+
+    const todayAggSeries = aggregateMarketTotalSeries(
+      toAggregatorBars(shTodayBars),
+      toAggregatorBars(szTodayBars)
+    );
+    const prevAggSeries = aggregateMarketTotalSeries(
+      toAggregatorBars(shPrevBars),
+      toAggregatorBars(szPrevBars)
+    );
+
+    const todayAuctionInputs = [shSym, szSym]
+      .map((sym) => {
+        const a = this.store.todayAuctions.get(sym);
+        return a && ctx.displayTradeDate
+          ? { symbol: sym, tradeDate: ctx.displayTradeDate, auctionTurnover: a.auctionTurnover }
+          : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const todayAggAuction = aggregateMarketTotalAuction(todayAuctionInputs);
+
+    const prevAuctionInputs = [shSym, szSym]
+      .map((sym) => {
+        const a = this.store.prevAuctions.get(sym);
+        return a && ctx.prevTradeDate
+          ? { symbol: sym, tradeDate: ctx.prevTradeDate, auctionTurnover: a.auctionTurnover }
+          : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const prevAggAuction = aggregateMarketTotalAuction(prevAuctionInputs);
+
+    const prevFullDayTurnover =
+      prevAggSeries.bars.length > 0
+        ? prevAggSeries.bars[prevAggSeries.bars.length - 1].cumTurnover
+        : null;
+
+    let cumTurnover: number | null = null;
+    let shTurnover: number | null = null;
+    let szTurnover: number | null = null;
+    let degraded = false;
+    let degradedReason: string | null = null;
+    let alertDegraded = globalStale;
+    let evalMinuteIndex: number | null = null;
+    let evalElapsedSec = 60;
+
+    if (ctx.mode === 'LIVE') {
+      const shSnap = this.store.latestSnapshots.get(shSym);
+      const szSnap = this.store.latestSnapshots.get(szSym);
+      const snapInputs: SymbolTurnoverSnapshot[] = [];
+      if (shSnap) {
+        snapInputs.push({
+          symbol: shSnap.symbol,
+          tradeDate: shSnap.tradeDate,
+          minuteIndex: resolveSnapshotMinute(shSnap.timestampMs)?.minuteIndex ?? null,
+          timestampMs: shSnap.timestampMs,
+          cumTurnover: shSnap.turnover,
+        });
+      }
+      if (szSnap) {
+        snapInputs.push({
+          symbol: szSnap.symbol,
+          tradeDate: szSnap.tradeDate,
+          minuteIndex: resolveSnapshotMinute(szSnap.timestampMs)?.minuteIndex ?? null,
+          timestampMs: szSnap.timestampMs,
+          cumTurnover: szSnap.turnover,
+        });
+      }
+
+      const aggSnap = aggregateMarketTotalSnapshot(snapInputs);
+      cumTurnover = aggSnap.cumTurnover;
+      shTurnover = aggSnap.shTurnover;
+      szTurnover = aggSnap.szTurnover;
+      evalMinuteIndex = aggSnap.minuteIndex ?? currentMinuteIndex;
+      evalElapsedSec =
+        aggSnap.timestampMs !== null
+          ? (resolveSnapshotMinute(aggSnap.timestampMs)?.elapsedSeconds ?? currentElapsedSec)
+          : currentElapsedSec;
+
+      if (aggSnap.degraded) {
+        degraded = true;
+        degradedReason = aggSnap.reason;
+        alertDegraded = true;
+      }
+
+      if (
+        todayAggSeries.missingShMinutes.length > 0 ||
+        todayAggSeries.missingSzMinutes.length > 0
+      ) {
+        degraded = true;
+        degradedReason = degradedReason ?? 'SERIES_INCOMPLETE';
+      }
+    } else {
+      // REPLAY 模式：采用最新已聚合收盘分钟
+      const lastBar =
+        todayAggSeries.bars.length > 0
+          ? todayAggSeries.bars[todayAggSeries.bars.length - 1]
+          : null;
+      cumTurnover = lastBar?.cumTurnover ?? null;
+      shTurnover = lastBar?.shCumTurnover ?? null;
+      szTurnover = lastBar?.szCumTurnover ?? null;
+      evalMinuteIndex = lastBar?.minuteIndex ?? null;
+      evalElapsedSec = 60;
+
+      if (lastBar === null) {
+        degraded = true;
+        degradedReason = 'NO_SERIES_DATA';
+        alertDegraded = true;
+      } else if (todayAggSeries.degraded) {
+        degraded = true;
+        degradedReason = 'SERIES_INCOMPLETE';
+      }
+    }
+
+    const expectedTodayLast = this.expectedTodayLastClosedIndex(ctx.mode, ctx.phase, evalMinuteIndex);
+    const todaySeriesHasGap = hasSeriesGap(todayAggSeries.bars, expectedTodayLast);
+    const prevSeriesMissing = prevAggSeries.bars.length === 0;
+    const prevSeriesIncomplete =
+      !prevSeriesMissing &&
+      (prevAggSeries.degraded || hasSeriesGap(prevAggSeries.bars, TOTAL_DAY_BARS - 1));
+
+    if (prevSeriesMissing) {
+      degraded = true;
+      degradedReason = degradedReason ?? 'MISSING_PREV_BASELINE';
+      alertDegraded = true;
+    } else if (todaySeriesHasGap || prevSeriesIncomplete) {
+      degraded = true;
+      degradedReason = degradedReason ?? (todaySeriesHasGap ? 'SERIES_GAP' : 'PREV_SERIES_INCOMPLETE');
+    }
+
+    const alertCfg = resolveAlertConfig(this.alertEngine.getGlobalConfig());
+    const metrics =
+      evalMinuteIndex !== null
+        ? evaluateEnergy({
+            todaySeries: todayAggSeries.bars,
+            prevSeries: prevAggSeries.bars,
+            minuteIndex: evalMinuteIndex,
+            currentTodayCumTurnover: cumTurnover,
+            elapsedSeconds: evalElapsedSec,
+            prevFullDayTurnover,
+            prevAuctionTurnover: prevAggAuction.auctionTurnover,
+            predictionProfile: this.getPredictionProfile(MARKET_TOTAL_SYMBOL, ctx.displayTradeDate),
+            config: {
+              ...this.energyConfig,
+              slopeWindow: alertCfg.slopeWindow,
+            },
+          })
+        : null;
+
+    if (ctx.mode === 'LIVE' && metrics && ctx.displayTradeDate) {
+      this.evaluateAndDispatchAlert({
+        symbol: MARKET_TOTAL_SYMBOL,
+        name: '沪深两市',
+        tradeDate: ctx.displayTradeDate,
+        timestampMs: ctx.nowMs,
+        metrics,
+        degraded: alertDegraded,
+      });
+    }
+
+    return {
+      symbol: MARKET_TOTAL_SYMBOL,
+      name: '沪深两市',
+      tradeDate: ctx.displayTradeDate,
+      prevTradeDate: ctx.prevTradeDate,
+      cumTurnover,
+      shTurnover,
+      szTurnover,
+      auctionTurnover: todayAggAuction.auctionTurnover,
+      prevAuctionTurnover: prevAggAuction.auctionTurnover,
+      prevFullDayTurnover,
+      metrics,
+      todaySeries: todayAggSeries.bars.map((b) => ({
+        minuteIndex: b.minuteIndex,
+        cumTurnover: b.cumTurnover,
+        barTurnover: b.barTurnover,
+      })),
+      prevSeries: prevAggSeries.bars.map((b) => ({
+        minuteIndex: b.minuteIndex,
+        cumTurnover: b.cumTurnover,
+        barTurnover: b.barTurnover,
+      })),
+      shReference: {
+        todaySeries: [...shTodayBars],
+        minuteIndex: metrics?.minuteIndex ?? currentMinuteIndex,
+        livePrice: ctx.mode === 'LIVE' ? (this.store.latestSnapshots.get(shSym)?.price ?? null) : null,
+      },
+      degraded,
+      degradedReason,
+    };
+  }
+
+  private buildSymbolState(params: {
+    ctx: DashboardBuildContext;
+    symbol: string;
+    name: string;
+    isIndex: boolean;
+    scope?: SymbolEnergySnapshot['scope'];
+    scopeDetail?: string;
+    symbolOverride: SymbolAlertOverride | null;
+    currentMinuteIndex: number | null;
+    currentElapsedSec: number;
+    globalStale: boolean;
+  }): SymbolEnergySnapshot {
+    const { ctx, symbol, name } = params;
+    const todaySeries = this.store.todayBars.get(symbol) ?? [];
+    const prevSeries = this.store.prevBars.get(symbol) ?? [];
+    const todayAuction = this.store.todayAuctions.get(symbol)?.auctionTurnover ?? null;
+    const prevAuction = this.store.prevAuctions.get(symbol)?.auctionTurnover ?? null;
+    const prevFullDayTurnover =
+      prevSeries.length > 0 ? prevSeries[prevSeries.length - 1].cumTurnover : null;
+
+    const snap = this.store.latestSnapshots.get(symbol) ?? null;
+
+    // 399006.SZ 跨源口径防跳变检查（同时覆盖 LIVE 与 REPLAY）
+    const crossSourceMismatch = hasCybCrossSourceMismatch({
+      symbol,
+      todayBars: todaySeries,
+      prevBars: prevSeries,
+      liveSnap: ctx.mode === 'LIVE' ? snap : null,
+    });
+
+    let degraded = false;
+    let degradedReason: string | null = null;
+    let alertDegraded = params.globalStale;
+    let evalMinuteIndex: number | null = null;
+    let evalTodayTurnover: number | null = null;
+    let evalElapsedSec = 60;
+
+    if (ctx.mode === 'LIVE') {
+      if (!snap || (ctx.displayTradeDate && snap.tradeDate !== ctx.displayTradeDate)) {
+        degraded = true;
+        degradedReason = 'MISSING_OR_STALE_SNAPSHOT';
+        alertDegraded = true;
+      } else if (crossSourceMismatch) {
+        degraded = true;
+        degradedReason = 'CROSS_SOURCE_SCOPE_MISMATCH';
+        alertDegraded = true;
+      } else {
+        const resolved = resolveSnapshotMinute(snap.timestampMs);
+        evalMinuteIndex = resolved?.minuteIndex ?? params.currentMinuteIndex;
+        evalTodayTurnover = snap.turnover;
+        evalElapsedSec = resolved?.elapsedSeconds ?? params.currentElapsedSec;
+      }
+    } else {
+      const lastBar = todaySeries.length > 0 ? todaySeries[todaySeries.length - 1] : null;
+      if (!lastBar) {
+        degraded = true;
+        degradedReason = 'NO_SERIES_DATA';
+        alertDegraded = true;
+      } else if (crossSourceMismatch) {
+        degraded = true;
+        degradedReason = 'CROSS_SOURCE_SCOPE_MISMATCH';
+        alertDegraded = true;
+      } else {
+        evalMinuteIndex = lastBar.minuteIndex;
+        evalTodayTurnover = lastBar.cumTurnover;
+        evalElapsedSec = 60;
+      }
+    }
+
+    const expectedTodayLast = this.expectedTodayLastClosedIndex(
+      ctx.mode,
+      ctx.phase,
+      evalMinuteIndex
+    );
+    if (prevSeries.length === 0) {
+      degraded = true;
+      degradedReason = degradedReason ?? 'MISSING_PREV_BASELINE';
+      alertDegraded = true;
+    } else if (
+      hasSeriesGap(todaySeries, expectedTodayLast) ||
+      hasSeriesGap(prevSeries, TOTAL_DAY_BARS - 1)
+    ) {
+      degraded = true;
+      degradedReason = degradedReason ?? 'MISSING_MINUTES';
+    }
+
+    const alertCfg = resolveAlertConfig(this.alertEngine.getGlobalConfig(), params.symbolOverride);
+    const metrics =
+      evalMinuteIndex !== null && !crossSourceMismatch
+        ? evaluateEnergy({
+            todaySeries,
+            prevSeries,
+            minuteIndex: evalMinuteIndex,
+            currentTodayCumTurnover: evalTodayTurnover,
+            elapsedSeconds: evalElapsedSec,
+            prevFullDayTurnover,
+            prevAuctionTurnover: prevAuction,
+            predictionProfile: this.getPredictionProfile(symbol, ctx.displayTradeDate),
+            config: {
+              ...this.energyConfig,
+              slopeWindow: alertCfg.slopeWindow,
+            },
+          })
+        : null;
+
+    if (ctx.mode === 'LIVE' && metrics && ctx.displayTradeDate) {
+      this.evaluateAndDispatchAlert({
+        symbol,
+        name: snap?.name ?? name,
+        tradeDate: ctx.displayTradeDate,
+        timestampMs: ctx.nowMs,
+        metrics,
+        degraded: alertDegraded,
+        symbolOverride: params.symbolOverride,
+      });
+    }
+
+    return {
+      symbol,
+      name: snap?.name ?? name,
+      isIndex: params.isIndex,
+      scope: params.scope,
+      scopeDetail: params.scopeDetail,
+      quote: snap,
+      metrics,
+      auctionTurnover: todayAuction,
+      prevAuctionTurnover: prevAuction,
+      prevFullDayTurnover,
+      todaySeries,
+      prevSeries,
+      degraded,
+      degradedReason,
+    };
+  }
+
+  private evaluateAndDispatchAlert(params: {
+    symbol: string;
+    name: string;
+    tradeDate: string;
+    timestampMs: number;
+    metrics: NonNullable<SymbolEnergySnapshot['metrics']>;
+    degraded: boolean;
+    symbolOverride?: SymbolAlertOverride | null;
+  }): void {
+    const res = this.alertEngine.evaluate(params);
+    if (!res.triggered || !res.event) return;
+
+    this.recentAlerts.unshift(res.event);
+    if (this.recentAlerts.length > MAX_RECENT_ALERTS) {
+      this.recentAlerts.length = MAX_RECENT_ALERTS;
+    }
+    this.onAlertTriggered?.(res.event);
+  }
+}
