@@ -25,3 +25,6 @@
 | 全局界面缩放（方案 A） | [界面缩放（方案 A：原生整体缩放与窗体边界联动）](ui-zoom-scaling.md) | 已确认 |
 | 全量审查缺陷修复与加固 | [全量审查缺陷修复与稳定性加固](audit-bugfixes-and-hardening.md) | 已确认 |
 | 技术债治理：大模块拆分与回放回归基线 | [大模块拆分与真实交易日回放回归基线](tech-debt-module-split-and-replay-fixtures.md) | 已确认 |
+| v0.3 对比基线可选 | [能量对比基线可选：上一交易日 / 近 5 日同期均值](multi-day-baseline.md) | 已确认 |
+| v0.3 量价四象限 | [量价四象限徽章](volume-price-quadrant.md) | 已确认 |
+| v0.3 阈值提醒 | [阈值提醒：两市成交额里程碑与个股价格/涨跌幅提醒](threshold-alerts.md) | 已确认 |
