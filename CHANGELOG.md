@@ -2,6 +2,40 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **能量对比基线可选（上一交易日 / 近 5 日同期均值）**：
+  - 在「设置 → 行情与监控」与「复盘回放」支持切换对比基线为 `上一交易日`（默认）或 `近 5 日同期均值`，均值仅取本地 SQLite 最近 2–5 个完整 240 分钟交易日计算，不足 2 日自动回退上一交易日（两市均值要求 `000001.SH` 与 `399106.SZ` 双边完整，`399006.SZ` 仅限同口径组历史日；不覆写昨日真实价格参照，全天预测沿用多日占比模板）。
+  - HUD、详情指标卡、分时双图、系统托盘提示、原生通知、异动事件流与离线回放校验（`npm run verify:replay`）全面同步基线口径与历史触发标签。
+- **量价四象限徽章**：
+  - 基于实时放缩量状态与涨跌幅判定「放量上涨 / 放量下跌 / 缩量上涨 / 缩量下跌」（含平盘浮点精度边界保护），统一展示于 HUD（含窄列适配）、详情浮层、ECharts 分时双图 Tooltip 与复盘回放视图。
+- **阈值提醒（两市成交额 / 全天预测 + 指数与自选股点位/涨跌幅）**：
+  - 支持在「设置 → 阈值提醒」配置两市累计成交额多档里程碑、两市全天预测成交额上下限（`10:00` 后解禁判定）及 8 只核心/扩展指数的点位上破/下破与涨跌幅提醒；支持在「自选股管理 → 阈值」配置个股/场内 ETF 价格（最高 4 位小数）与涨跌幅提醒。
+  - 仅在连续竞价观测到穿越时触发，当日每条规则最多提醒一次，首次观测已满足自动标记当日已达成不补发；统一接入 HUD 呼吸高亮、提示音、系统原生通知与异动事件流。
+- **设置页面子页面拆分与响应式侧边导航**：
+  - 将原单页长卷轴设置拆分为「行情与监控」「阈值提醒」「外观与窗口」「数据与系统」4 个子页面，采用左侧固定子导航 + 右侧独立滚动布局（窄窗或 `125%–150%` 高缩放倍率下自动折叠为顶部横向导航）。
+  - 支持会话内切页记忆、键盘方向键 / `Home` / `End` 切换、监控与阈值未保存草稿跨子页保留（API Key 明文框切离自动清空）、草稿/老板键冲突/新版本导航提示点，以及托盘「全量清理并退出」跨页直达确认弹窗。
+
+### Changed
+- **模块拆分与真实交易日回放回归基线**：按领域职责拆分主进程 IPC、行情轮询调度器（`PollingScheduler`）与设置面板分组组件，新增真实交易日脱敏回放夹具与端到端回放回归测试。
+
+### Fixed
+- **设置表单草稿保护与数据库迁移加固**：修复重复 IPC 配置推送冲刷设置表单草稿与阈值保存竞态问题；修正未配置规则指数的默认勾选状态与窄屏对齐排版；`alert_events` 表迁移保留 `sqlite_sequence` 高水位，避免历史记录清理后复用意料外的告警 ID。
+
+### 升级与回退说明
+- **升级（从 `v0.2.2` 及更早版本升级）**：支持平滑无损原地升级。首次启动会自动在事务内幂等迁移本地 SQLite `alert_events` 表结构，完整保留既有历史分时、告警记录、自选股、参数配置与软件内加密 API Key，无需手动操作。
+- **回退（从 `v0.3.0` 降级回 `v0.2.2` 或更早版本）**：**存在降级不兼容**。因本版本新增阈值提醒并放宽了 `alert_events` 表的 `direction / slope / window_multiple / cum_ratio` 为可空（`NULL`），一旦新版触发并写入过阈值提醒，直接换回旧版打开「异动事件流」将因空值引发界面异常。若确需回退，请按以下步骤操作：
+  1. 从系统托盘**彻底退出应用**（确认无残留后台进程）。
+  2. 打开本地用户数据目录：Windows 为 `%APPDATA%\ashare-volpulse\`，macOS 为 `~/Library/Application Support/ashare-volpulse/`。
+  3. 删除以下 3 个 SQLite 文件（存在几个删几个，务必连同 WAL 伴随文件一并删除）：`ashare-volpulse.sqlite`、`ashare-volpulse.sqlite-wal`、`ashare-volpulse.sqlite-shm`。
+  4. 替换回旧版程序并启动，旧版会自动重建兼容空库。
+- **回退数据影响**：上述操作会清空本地历史分时、告警记录、自选股列表及窗口/监控参数设置；**不会删除**软件内加密保存的同花顺 API Key 与独立维护的全局 `credentials.env`（若使用应用内「全量清理并退出」，则会连同软件内加密 API Key 及开机自启/快捷方式一并清理）。
+
+### Docs & Specs
+- 新增技术债与 v0.3 特性规范：[`docs/specs/tech-debt-module-split-and-replay-fixtures.md`](docs/specs/tech-debt-module-split-and-replay-fixtures.md)、[`docs/specs/multi-day-baseline.md`](docs/specs/multi-day-baseline.md)、[`docs/specs/volume-price-quadrant.md`](docs/specs/volume-price-quadrant.md)、[`docs/specs/threshold-alerts.md`](docs/specs/threshold-alerts.md)、[`docs/specs/settings-subpages.md`](docs/specs/settings-subpages.md)，并统一登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`AGENTS.md`](AGENTS.md) 补充独立特性分支开发、本地及时提交与发版同步约束。
+
 ## [0.2.2] - 2026-12-10
 
 ### Fixed
