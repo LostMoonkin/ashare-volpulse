@@ -490,4 +490,41 @@ describe('HUD minimal mode', () => {
     expect(minimalHtml).not.toContain('缩量上涨');
     expect(minimalHtml).not.toContain('缩量下跌');
   });
+
+  it('displays active multi-day baseline or fallback badge in HUD Hero while keeping default prev_day and minimal button budget unchanged', () => {
+    const defaultStd = renderHud({
+      shell: makeShellState('standard'),
+      market: makeMarketState(),
+    });
+    expect(defaultStd).not.toContain('较近');
+    expect(defaultStd).not.toContain('基线回退');
+
+    const avgMarket = makeMarketState();
+    avgMarket.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'avg_5d',
+      targetDays: 5,
+      sampleDays: 4,
+      fallbackToPrevDay: false,
+      sampleDates: ['2026-11-24', '2026-11-23', '2026-11-20', '2026-11-19'],
+    };
+    const avgStd = renderHud({ shell: makeShellState('standard'), market: avgMarket });
+    expect(avgStd).toContain('较近 4 日同期');
+
+    const avgMin = renderHud({ shell: makeShellState('minimal'), market: avgMarket });
+    expect(avgMin).toContain('较近 4 日同期');
+    expect((avgMin.match(/<button\b/g) ?? []).length).toBe(1);
+
+    const fbMarket = makeMarketState();
+    fbMarket.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'prev_day',
+      targetDays: 5,
+      sampleDays: 1,
+      fallbackToPrevDay: true,
+      sampleDates: ['2026-11-24'],
+    };
+    const fbStd = renderHud({ shell: makeShellState('standard'), market: fbMarket });
+    expect(fbStd).toContain('基线回退：上一交易日');
+  });
 });

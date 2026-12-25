@@ -1,3 +1,4 @@
+import { formatBaselineCopy, type BaselineCopyLabels } from '../../../core/baselineEngine';
 import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import { isExchangeFundSymbol } from '../../../shared/constants';
 import { resolveSymbolPrice } from '../../../shared/snapshotView';
@@ -7,12 +8,22 @@ import type {
   VolumePriceQuadrantType,
   VolumeStateType,
 } from '../../../shared/types';
+export { formatBaselineCopy, type BaselineCopyLabels };
 export {
   resolveSymbolChangePct,
   resolveSymbolPrevClose,
   resolveSymbolPrice,
   resolveSymbolTurnover,
 } from '../../../shared/snapshotView';
+
+const ALERT_BASELINE_TAG_RE = /（(较近 \d+ 日同期|基线回退：上一交易日)）/;
+
+/** 从告警消息中提取触发时记录的非默认基线口径标签（历史消息保持不可变） */
+export function extractAlertBaselineTag(message: string | null | undefined): string | null {
+  if (!message) return null;
+  const match = ALERT_BASELINE_TAG_RE.exec(message);
+  return match ? match[1] : null;
+}
 
 export function formatPrice(
   price: number | null | undefined,

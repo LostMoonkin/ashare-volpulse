@@ -48,6 +48,7 @@ function makeStockDataset(overrides?: Partial<EnergyChartDataset>): EnergyChartD
     slopeWindow: 5,
     todayAuctionTurnover: null,
     prevAuctionTurnover: null,
+    baselineMeta: null,
     alertMarkers: [],
     hasData: true,
     degraded: false,
@@ -240,5 +241,59 @@ describe('chartOption', () => {
 
     const flatHtml = option.tooltip.formatter([{ axisValueIndex: 7, dataIndex: 7 }]);
     expect(flatHtml).not.toContain('量价状态');
+  });
+
+  it('syncs legend and tooltip baseline copy for avg_5d and fallback while keeping default prev_day unchanged', () => {
+    // 1. 默认 prev_day 零改动
+    const defaultOpt = buildEnergyChartOption(makeStockDataset()) as {
+      legend: { data: string[] };
+      series: Array<{ name: string }>;
+      tooltip: { formatter: (params: unknown) => string };
+    };
+    expect(defaultOpt.legend.data).toContain('昨日累计');
+    expect(defaultOpt.legend.data).toContain('昨日1m增量');
+    const defaultHtml = defaultOpt.tooltip.formatter([{ axisValueIndex: 5, dataIndex: 5 }]);
+    expect(defaultHtml).toContain('昨日同期：');
+    expect(defaultHtml).toContain('/ 昨 ');
+
+    // 2. 近 4 日同期均值模式
+    const avgOpt = buildEnergyChartOption(
+      makeStockDataset({
+        baselineMeta: {
+          requestedMode: 'avg_5d',
+          effectiveMode: 'avg_5d',
+          targetDays: 5,
+          sampleDays: 4,
+          fallbackToPrevDay: false,
+          sampleDates: ['2026-11-24', '2026-11-23', '2026-11-20', '2026-11-19'],
+        },
+      })
+    ) as typeof defaultOpt;
+    expect(avgOpt.legend.data).toContain('近4日均值累计');
+    expect(avgOpt.legend.data).toContain('近4日均值1m增量');
+    expect(avgOpt.series.some((s) => s.name === '近4日均值累计')).toBe(true);
+    expect(avgOpt.series.some((s) => s.name === '近4日均值1m增量')).toBe(true);
+    const avgHtml = avgOpt.tooltip.formatter([{ axisValueIndex: 5, dataIndex: 5 }]);
+    expect(avgHtml).toContain('近 4 日同期均值：');
+    expect(avgHtml).toContain('/ 近4日均 ');
+
+    // 3. 样本不足回退上一交易日模式
+    const fbOpt = buildEnergyChartOption(
+      makeStockDataset({
+        baselineMeta: {
+          requestedMode: 'avg_5d',
+          effectiveMode: 'prev_day',
+          targetDays: 5,
+          sampleDays: 1,
+          fallbackToPrevDay: true,
+          sampleDates: ['2026-11-24'],
+        },
+      })
+    ) as typeof defaultOpt;
+    expect(fbOpt.legend.data).toContain('昨日累计（回退）');
+    expect(fbOpt.legend.data).toContain('昨日1m增量（回退）');
+    const fbHtml = fbOpt.tooltip.formatter([{ axisValueIndex: 5, dataIndex: 5 }]);
+    expect(fbHtml).toContain('昨日同期（基线回退）：');
+    expect(fbHtml).toContain('/ 昨(回退) ');
   });
 });

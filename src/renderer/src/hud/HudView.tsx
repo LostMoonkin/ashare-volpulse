@@ -13,6 +13,8 @@ import type {
 import { playAlertSound } from '../audio/alertSound';
 import { ZoomToast } from '../components/ZoomToast';
 import {
+  extractAlertBaselineTag,
+  formatBaselineCopy,
   formatClockTime,
   formatPhaseLabel,
   formatPrice,
@@ -92,6 +94,8 @@ export function HudContent({
   const replay = status?.replay?.active ? status.replay : null;
   const isDegraded = Boolean(status?.degraded || status?.stale || total?.degraded);
   const volBadge = formatVolumeState(total?.metrics?.volumeState);
+  const baselineCopy = formatBaselineCopy(total?.baselineMeta);
+  const activeAlertBaselineTag = extractAlertBaselineTag(activeAlert?.message);
   const isPostCloseReview =
     !replay &&
     status?.mode === 'REPLAY' &&
@@ -197,6 +201,18 @@ export function HudContent({
                     {status?.stale ? '陈旧' : '降级'}
                   </span>
                 )}
+                {baselineCopy.badgeLabel && (
+                  <span
+                    className={`badge badge-compact ${baselineCopy.isFallback ? 'badge-warn' : 'badge-flat'}`}
+                    title={
+                      baselineCopy.isMultiDay && total?.baselineMeta?.sampleDates.length
+                        ? `均值样本日：${total.baselineMeta.sampleDates.join(' / ')}`
+                        : '本地完整历史日不足 2 日，自动回退上一交易日基线'
+                    }
+                  >
+                    {baselineCopy.badgeLabel}
+                  </span>
+                )}
                 <span className={`badge badge-compact badge-${volBadge.tone}`}>
                   {volBadge.label}
                 </span>
@@ -274,7 +290,8 @@ export function HudContent({
             >
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-                {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'} (
+                {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'}
+                {activeAlertBaselineTag ? ` · ${activeAlertBaselineTag}` : ''} (
                 {formatSignedPct(activeAlert.slope, 2)}/分 · {activeAlert.windowMultiple.toFixed(2)}x)
               </span>
               {activeAlert.muted && <span className="badge badge-compact badge-warn">静音</span>}
@@ -417,9 +434,21 @@ export function HudContent({
         >
           <div className="hud-hero-top">
             <span className="hud-hero-label">沪深两市总成交额（沪+深，不含北证）</span>
-            <div style={{ display: 'flex', gap: '4px' }}>
+            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
               {isDegraded && (
                 <span className="badge badge-warn">{status?.stale ? '陈旧' : '降级'}</span>
+              )}
+              {baselineCopy.badgeLabel && (
+                <span
+                  className={`badge badge-compact ${baselineCopy.isFallback ? 'badge-warn' : 'badge-flat'}`}
+                  title={
+                    baselineCopy.isMultiDay && total?.baselineMeta?.sampleDates.length
+                      ? `均值样本日：${total.baselineMeta.sampleDates.join(' / ')}`
+                      : '本地完整历史日不足 2 日，自动回退上一交易日基线'
+                  }
+                >
+                  {baselineCopy.badgeLabel}
+                </span>
               )}
               <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
             </div>

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { ALLOWED_SLOPE_WINDOWS } from '../../../../shared/constants';
+import { ALLOWED_BASELINE_MODES, ALLOWED_SLOPE_WINDOWS } from '../../../../shared/constants';
 import type {
   AlertMatchModeType,
+  BaselineMode,
   MonitorConfig,
   SlopeWindowOption,
 } from '../../../../shared/types';
@@ -67,6 +68,7 @@ export function MonitorParamsSection({
     if (!draft || !numDraft) return;
     const payload: Partial<MonitorConfig> = {
       pollingIntervalSec: draft.pollingIntervalSec,
+      baselineMode: draft.baselineMode,
       slopeWindow: draft.slopeWindow,
       alertsEnabled: draft.alertsEnabled,
       matchMode: draft.matchMode,
@@ -121,6 +123,34 @@ export function MonitorParamsSection({
         <div className="settings-grid">
           <div className="setting-row">
             <div>
+              <div>对比基线</div>
+              <div className="setting-desc">
+                作用于累计同比、放缩量状态、滚动斜率与急缩放告警（全天预测继续沿用多日占比模板；不足 2 个完整日自动回退上一交易日）
+              </div>
+            </div>
+            <div className="segmented-group" role="radiogroup" aria-label="对比基线">
+              {ALLOWED_BASELINE_MODES.map((mode: BaselineMode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="radio"
+                  aria-checked={draft.baselineMode === mode}
+                  disabled={savingMonitor}
+                  className={`seg-btn ${draft.baselineMode === mode ? 'active' : ''}`}
+                  onClick={() => {
+                    if (draft.baselineMode === mode) return;
+                    setDraft({ ...draft, baselineMode: mode });
+                    void onApplyMonitorPatch({ baselineMode: mode });
+                  }}
+                >
+                  {mode === 'prev_day' ? '上一交易日' : '近 5 日同期均值'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div>
               <div>盘中快照刷新周期（{draft.pollingIntervalSec} 秒）</div>
               <div className="setting-desc">支持 3–15 秒；异常或限流时自动触发退避降频</div>
             </div>
@@ -143,7 +173,10 @@ export function MonitorParamsSection({
 
           <div className="setting-row">
             <div>
-              <div>放量 / 缩量判定阈值（同比昨日同期）</div>
+              <div>
+                放量 / 缩量判定阈值（
+                {draft.baselineMode === 'avg_5d' ? '同比近 5 日同期均值' : '同比昨日同期'}）
+              </div>
               <div className="setting-desc">默认 ≥ +5% 判放量、≤ -5% 判缩量，其余为平量</div>
             </div>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>

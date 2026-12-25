@@ -9,6 +9,7 @@ import {
 import type {
   AlertDirection,
   AlertEventRow,
+  BaselineMeta,
   IntradayBarRow,
   MarketDashboardState,
   SymbolEnergySnapshot,
@@ -64,6 +65,8 @@ export interface EnergyChartDataset {
   /** 09:25 开盘集合竞价锚点 */
   todayAuctionTurnover: number | null;
   prevAuctionTurnover: number | null;
+  /** 实际生效的对比基线元信息（默认 prev_day / 近 N 日均值 / 基线回退） */
+  baselineMeta: BaselineMeta | null;
   /** 当日该标的异动散点 */
   alertMarkers: ChartAlertMarker[];
   /** 是否存在任意可绘制的有效数据 */
@@ -230,6 +233,7 @@ export function buildEnergyChartDataset(params: {
       slopeWindow: params.slopeWindow ?? 5,
       todayAuctionTurnover: null,
       prevAuctionTurnover: null,
+      baselineMeta: null,
       alertMarkers: [],
       hasData: false,
       degraded: true,
@@ -243,11 +247,15 @@ export function buildEnergyChartDataset(params: {
   const prevExplicitBars = new Map<number, number>();
   const todayPoints: MinuteTurnoverPoint[] = [];
   const prevPoints: MinuteTurnoverPoint[] = [];
+  const comparisonPoints: MinuteTurnoverPoint[] = [];
 
   let name = symbol;
   let todayAuctionTurnover: number | null = null;
   let prevAuctionTurnover: number | null = null;
+  let rawPrevAuctionTurnover: number | null = null;
   let prevFullDayTurnover: number | null = null;
+  let baselineMeta: BaselineMeta | null = null;
+  let useMultiDayBaseline = false;
   let slopeWindow = params.slopeWindow ?? 5;
   let degraded = false;
   let degradedReason: string | null = null;
@@ -262,8 +270,15 @@ export function buildEnergyChartDataset(params: {
   if (symbol === MARKET_TOTAL_SYMBOL) {
     const total = market.marketTotal;
     name = '沪深两市总成交额';
+    baselineMeta = total.baselineMeta ?? null;
+    useMultiDayBaseline =
+      baselineMeta?.effectiveMode === 'avg_5d' &&
+      Boolean(total.baselineSeries && total.baselineSeries.length > 0);
     todayAuctionTurnover = total.auctionTurnover;
-    prevAuctionTurnover = total.prevAuctionTurnover;
+    rawPrevAuctionTurnover = total.prevAuctionTurnover;
+    prevAuctionTurnover = useMultiDayBaseline
+      ? (total.baselineAuctionTurnover ?? null)
+      : total.prevAuctionTurnover;
     prevFullDayTurnover = total.prevFullDayTurnover;
     slopeWindow = params.slopeWindow ?? total.metrics?.slopeWindow ?? 5;
     degraded = total.degraded;
@@ -288,8 +303,15 @@ export function buildEnergyChartDataset(params: {
 
     for (const p of total.prevSeries) {
       if (p.minuteIndex >= 0 && p.minuteIndex <= 239 && isFinitePositiveOrZero(p.cumTurnover)) {
-        prevCum[p.minuteIndex + 1] = p.cumTurnover;
         prevPoints.push({ minuteIndex: p.minuteIndex, cumTurnover: p.cumTurnover });
+      }
+    }
+
+    const activeBaselineBars = useMultiDayBaseline ? total.baselineSeries! : total.prevSeries;
+    for (const p of activeBaselineBars) {
+      if (p.minuteIndex >= 0 && p.minuteIndex <= 239 && isFinitePositiveOrZero(p.cumTurnover)) {
+        prevCum[p.minuteIndex + 1] = p.cumTurnover;
+        comparisonPoints.push({ minuteIndex: p.minuteIndex, cumTurnover: p.cumTurnover });
         if (isFinitePositiveOrZero(p.barTurnover)) {
           prevExplicitBars.set(p.minuteIndex, p.barTurnover);
         }
@@ -347,8 +369,15 @@ export function buildEnergyChartDataset(params: {
     } else {
       targetSnapshot = target;
       name = target.name;
+      baselineMeta = target.baselineMeta ?? null;
+      useMultiDayBaseline =
+        baselineMeta?.effectiveMode === 'avg_5d' &&
+        Boolean(target.baselineSeries && target.baselineSeries.length > 0);
       todayAuctionTurnover = target.auctionTurnover;
-      prevAuctionTurnover = target.prevAuctionTurnover;
+      rawPrevAuctionTurnover = target.prevAuctionTurnover;
+      prevAuctionTurnover = useMultiDayBaseline
+        ? (target.baselineAuctionTurnover ?? null)
+        : target.prevAuctionTurnover;
       prevFullDayTurnover = target.prevFullDayTurnover;
       slopeWindow = params.slopeWindow ?? target.metrics?.slopeWindow ?? 5;
       degraded = target.degraded;
@@ -374,8 +403,15 @@ export function buildEnergyChartDataset(params: {
 
       for (const b of target.prevSeries) {
         if (b.minuteIndex >= 0 && b.minuteIndex <= 239 && isFinitePositiveOrZero(b.cumTurnover)) {
-          prevCum[b.minuteIndex + 1] = b.cumTurnover;
           prevPoints.push({ minuteIndex: b.minuteIndex, cumTurnover: b.cumTurnover });
+        }
+      }
+
+      const activeBaselineBars = useMultiDayBaseline ? target.baselineSeries! : target.prevSeries;
+      for (const b of activeBaselineBars) {
+        if (b.minuteIndex >= 0 && b.minuteIndex <= 239 && isFinitePositiveOrZero(b.cumTurnover)) {
+          prevCum[b.minuteIndex + 1] = b.cumTurnover;
+          comparisonPoints.push({ minuteIndex: b.minuteIndex, cumTurnover: b.cumTurnover });
           if (isFinitePositiveOrZero(b.barTurnover)) {
             prevExplicitBars.set(b.minuteIndex, b.barTurnover);
           }
@@ -425,12 +461,14 @@ export function buildEnergyChartDataset(params: {
   const marginalDevSeries = emptyCum();
   const slopeSeries = emptyCum();
   const volumeStateSeries = emptyVolumeStates();
-  if (todayPoints.length > 0 && prevPoints.length > 0) {
+  if (todayPoints.length > 0 && comparisonPoints.length > 0) {
     const metricsList = evaluateEnergySeries({
       todaySeries: todayPoints,
       prevSeries: prevPoints,
+      baselineSeries: useMultiDayBaseline ? comparisonPoints : undefined,
+      baselineAuctionTurnover: useMultiDayBaseline ? prevAuctionTurnover : undefined,
       prevFullDayTurnover,
-      prevAuctionTurnover,
+      prevAuctionTurnover: rawPrevAuctionTurnover,
       config: {
         slopeWindow,
         ...(params.expandThresholdPct !== undefined
@@ -525,6 +563,7 @@ export function buildEnergyChartDataset(params: {
     slopeWindow,
     todayAuctionTurnover,
     prevAuctionTurnover,
+    baselineMeta,
     alertMarkers,
     hasData,
     degraded: degraded || !hasData,

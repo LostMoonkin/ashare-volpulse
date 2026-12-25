@@ -12,6 +12,7 @@ import type {
   WatchlistItemRow,
 } from '../../../shared/types';
 import {
+  formatBaselineCopy,
   formatClockTime,
   formatPhaseLabel,
   formatPrice,
@@ -395,6 +396,11 @@ export function DetailView() {
       : selectedSnapshot?.degradedReason ?? null;
 
   const volBadge = formatVolumeState(metrics?.volumeState);
+  const activeBaselineMeta =
+    selectedSymbol === MARKET_TOTAL_SYMBOL
+      ? market?.marketTotal.baselineMeta ?? null
+      : selectedSnapshot?.baselineMeta ?? null;
+  const baselineCopy = formatBaselineCopy(activeBaselineMeta);
   const symbolStatusBadge =
     selectedSymbol === MARKET_TOTAL_SYMBOL
       ? null
@@ -555,6 +561,18 @@ export function DetailView() {
                     )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {baselineCopy.badgeLabel && (
+                      <span
+                        className={`badge ${baselineCopy.isFallback ? 'badge-warn' : 'badge-flat'}`}
+                        title={
+                          baselineCopy.isMultiDay && activeBaselineMeta?.sampleDates.length
+                            ? `均值样本日：${activeBaselineMeta.sampleDates.join(' / ')}`
+                            : '本地完整历史日不足 2 日，自动回退上一交易日基线'
+                        }
+                      >
+                        {baselineCopy.badgeLabel}
+                      </span>
+                    )}
                     {symbolStatusBadge ? (
                       <span
                         className={`badge ${symbolStatusBadge.badgeClass}`}
@@ -592,7 +610,7 @@ export function DetailView() {
                     </div>
                   </div>
                   <div className="metric-item">
-                    <div className="metric-label">较昨日同期</div>
+                    <div className="metric-label">{baselineCopy.comparisonLabel}</div>
                     <div
                       className={`metric-value ${getSignedToneClass(metrics?.cumRatioPct)}`}
                     >
@@ -656,8 +674,13 @@ export function DetailView() {
                 />
                 <div className="chart-meta-bar">
                   <span>
-                    交易日：{market?.status.tradeDate ?? '—'} vs 基线日：
-                    {market?.status.prevTradeDate ?? '—'} · 快照源：
+                    交易日：{market?.status.tradeDate ?? '—'} vs{' '}
+                    {baselineCopy.isMultiDay
+                      ? `${baselineCopy.comparisonLabel}（${activeBaselineMeta?.sampleDates.join(' / ') ?? '—'}）`
+                      : baselineCopy.isFallback
+                        ? `${baselineCopy.comparisonLabel}（${market?.status.prevTradeDate ?? '—'}）`
+                        : `基线日：${market?.status.prevTradeDate ?? '—'}`}{' '}
+                    · 快照源：
                     {market?.status.activeSnapshotProvider ?? '—'} · 分时源：
                     {market?.status.activeIntradayProvider ?? '—'} · 更新：
                     {formatClockTime(market?.status.lastUpdatedAt)}

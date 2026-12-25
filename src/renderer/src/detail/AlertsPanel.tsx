@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { REPLAY_ALERT_PREFIX, SIMULATED_ALERT_PREFIX } from '../../../shared/constants';
 import type { AlertDirection, AlertEventRow } from '../../../shared/types';
-import { formatClockTime, formatSignedPct } from '../utils/format';
+import { extractAlertBaselineTag, formatClockTime, formatSignedPct } from '../utils/format';
 
 export type AlertHistoryScope = 'today' | 'all';
 
@@ -178,6 +178,7 @@ export function AlertsPanel({
           {filtered.map((item) => {
             const isReplay = item.message.startsWith(REPLAY_ALERT_PREFIX);
             const isSim = item.message.startsWith(SIMULATED_ALERT_PREFIX);
+            const baselineTag = extractAlertBaselineTag(item.message);
             const isSurge = item.direction === 'SURGE';
             return (
               <div
@@ -204,6 +205,13 @@ export function AlertsPanel({
                     </span>
                     {isReplay && <span className="badge badge-flat">回放</span>}
                     {isSim && <span className="badge badge-warn">模拟测试</span>}
+                    {baselineTag && (
+                      <span
+                        className={`badge badge-compact ${baselineTag.startsWith('基线回退') ? 'badge-warn' : 'badge-flat'}`}
+                      >
+                        {baselineTag}
+                      </span>
+                    )}
                     <strong className="alert-row-title">
                       {item.name} ({item.symbol})
                     </strong>

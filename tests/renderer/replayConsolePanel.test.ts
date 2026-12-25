@@ -516,4 +516,57 @@ describe('ReplayConsolePanel helpers and UI', () => {
     expect(htmlMarketTotal).not.toContain('缩量下跌');
     expect(htmlMarketTotal).toContain('badge badge-up">放量</span>');
   });
+
+  it('renders baseline selector in replay tuning drawer and updates comparison copy for avg_5d and fallback', () => {
+    const avgState = makeReplayState({
+      params: {
+        ...makeReplayState().params,
+        baselineMode: 'avg_5d',
+      },
+      isCustomParams: true,
+      marketState: {
+        ...makeDashboardState(),
+        marketTotal: {
+          ...makeDashboardState().marketTotal,
+          baselineMeta: {
+            requestedMode: 'avg_5d',
+            effectiveMode: 'avg_5d',
+            targetDays: 5,
+            sampleDays: 4,
+            fallbackToPrevDay: false,
+            sampleDates: ['2026-11-24', '2026-11-23', '2026-11-20', '2026-11-19'],
+          },
+        },
+      },
+    });
+    const avgHtml = renderConsole({ replayState: avgState, paramsOpen: true });
+    expect(avgHtml).toContain('对比基线');
+    expect(avgHtml).toContain('上一交易日');
+    expect(avgHtml).toContain('近 5 日同期均值');
+    expect(avgHtml).toContain('较近 4 日同期');
+    expect(avgHtml).not.toContain('较基线日同期');
+
+    const fbState = makeReplayState({
+      params: {
+        ...makeReplayState().params,
+        baselineMode: 'avg_5d',
+      },
+      marketState: {
+        ...makeDashboardState(),
+        marketTotal: {
+          ...makeDashboardState().marketTotal,
+          baselineMeta: {
+            requestedMode: 'avg_5d',
+            effectiveMode: 'prev_day',
+            targetDays: 5,
+            sampleDays: 1,
+            fallbackToPrevDay: true,
+            sampleDates: ['2026-11-24'],
+          },
+        },
+      },
+    });
+    const fbHtml = renderConsole({ replayState: fbState });
+    expect(fbHtml).toContain('基线回退：上一交易日');
+  });
 });
