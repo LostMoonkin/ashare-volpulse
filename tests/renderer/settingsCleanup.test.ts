@@ -47,6 +47,7 @@ function makeShellState(isDev = false): DesktopShellState {
 
 const sampleMonitorConfig: MonitorConfig = {
   pollingIntervalSec: 3,
+  baselineMode: 'prev_day',
   expandThresholdPct: 5,
   shrinkThresholdPct: -5,
   slopeWindow: 5,

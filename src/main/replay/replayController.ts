@@ -40,6 +40,7 @@ const DEFAULT_TIMER_API: ReplayTimerApi = {
 
 export function extractReplayParams(config: MonitorConfig): ReplayMonitorParams {
   return {
+    baselineMode: config.baselineMode,
     expandThresholdPct: config.expandThresholdPct,
     shrinkThresholdPct: config.shrinkThresholdPct,
     slopeWindow: config.slopeWindow,

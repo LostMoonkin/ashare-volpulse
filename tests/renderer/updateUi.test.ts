@@ -174,6 +174,7 @@ describe('UpdateBanner, UpdateChangelogModal and SettingsPanel update section', 
     };
     const monitorConfig: MonitorConfig = {
       pollingIntervalSec: 3,
+      baselineMode: 'prev_day',
       expandThresholdPct: 5,
       shrinkThresholdPct: -5,
       slopeWindow: 5,

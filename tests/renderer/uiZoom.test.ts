@@ -46,6 +46,7 @@ function makeShellState(uiZoomFactor: number): DesktopShellState {
 function makeMonitorConfig(): MonitorConfig {
   return {
     pollingIntervalSec: 3,
+    baselineMode: 'prev_day',
     expandThresholdPct: 5,
     shrinkThresholdPct: -5,
     slopeWindow: 5,

@@ -1,6 +1,8 @@
 import {
+  ALLOWED_BASELINE_MODES,
   ALLOWED_SLOPE_WINDOWS,
   CORE_INDEX_SYMBOLS,
+  DEFAULT_BASELINE_MODE,
   DEFAULT_POLLING_INTERVAL_SEC,
   MAX_POLLING_INTERVAL_SEC,
   MIN_POLLING_INTERVAL_SEC,
@@ -8,11 +10,17 @@ import {
   normalizeEnabledCoreIndices,
   normalizeEnabledOptionalIndices,
 } from '../../shared/constants';
-import type { AlertMatchModeType, MonitorConfig, SlopeWindowOption } from '../../shared/types';
+import type {
+  AlertMatchModeType,
+  BaselineMode,
+  MonitorConfig,
+  SlopeWindowOption,
+} from '../../shared/types';
 import type { AppDatabase } from './database';
 
 export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   pollingIntervalSec: DEFAULT_POLLING_INTERVAL_SEC,
+  baselineMode: DEFAULT_BASELINE_MODE,
   expandThresholdPct: 5,
   shrinkThresholdPct: -5,
   slopeWindow: 5,
@@ -51,6 +59,13 @@ function normalizeMatchMode(value: unknown, fallback: AlertMatchModeType): Alert
   return value === 'AND' || value === 'OR' ? value : fallback;
 }
 
+function normalizeBaselineMode(value: unknown, fallback: BaselineMode): BaselineMode {
+  if (typeof value === 'string' && (ALLOWED_BASELINE_MODES as readonly string[]).includes(value)) {
+    return value as BaselineMode;
+  }
+  return fallback;
+}
+
 /** 校验并规范化监控与告警全局配置 */
 export function sanitizeMonitorConfig(
   raw: Partial<MonitorConfig> | null | undefined,
@@ -67,6 +82,7 @@ export function sanitizeMonitorConfig(
         0
       )
     ),
+    baselineMode: normalizeBaselineMode(src.baselineMode, base.baselineMode),
     expandThresholdPct: clampNumber(src.expandThresholdPct, 0.5, 100, base.expandThresholdPct, 1),
     shrinkThresholdPct: clampNegative(src.shrinkThresholdPct, -100, -0.5, base.shrinkThresholdPct, 1),
     slopeWindow: normalizeSlopeWindow(src.slopeWindow, base.slopeWindow),

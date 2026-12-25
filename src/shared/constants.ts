@@ -2,7 +2,7 @@
  * 领域与系统常量（严格对齐 docs/PLAN.md 与 docs/DATA_SOURCES.md）
  */
 
-import type { ReplayMonitorParams } from './types';
+import type { BaselineMode, ReplayMonitorParams } from './types';
 
 export const MARKET_TOTAL_SYMBOL = 'MARKET_TOTAL';
 
@@ -313,6 +313,10 @@ export const DEFAULT_AUTO_CHECK_UPDATE = true;
 /** 可选滚动斜率窗口（分钟） */
 export const ALLOWED_SLOPE_WINDOWS = [3, 5, 10] as const;
 
+/** 可选能量对比基线模式 */
+export const ALLOWED_BASELINE_MODES: readonly BaselineMode[] = ['prev_day', 'avg_5d'] as const;
+export const DEFAULT_BASELINE_MODE: BaselineMode = 'prev_day';
+
 /** 桌面外壳默认参数 */
 export const DEFAULT_HUD_OPACITY = 0.9;
 export const MIN_HUD_OPACITY = 0.3;
@@ -386,6 +390,7 @@ export function areReplayParamsEqual(
   b: ReplayMonitorParams
 ): boolean {
   return (
+    a.baselineMode === b.baselineMode &&
     a.expandThresholdPct === b.expandThresholdPct &&
     a.shrinkThresholdPct === b.shrinkThresholdPct &&
     a.slopeWindow === b.slopeWindow &&

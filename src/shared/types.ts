@@ -35,6 +35,26 @@ export type VolumePriceQuadrantType =
   | 'SHRINKING_UP'
   | 'SHRINKING_DOWN';
 
+/** 能量对比基线模式：上一交易日（默认）或近 5 日同期均值 */
+export type BaselineMode = 'prev_day' | 'avg_5d';
+
+/** 独立对比基线分钟点（仅承载成交额均值序列，绝不覆盖 prevSeries 中的昨日真实价格） */
+export interface BaselineBarPoint {
+  minuteIndex: number;
+  cumTurnover: number;
+  barTurnover: number | null;
+}
+
+/** 标的/两市当前实际生效对比基线元信息 */
+export interface BaselineMeta {
+  requestedMode: BaselineMode;
+  effectiveMode: BaselineMode;
+  targetDays: number;
+  sampleDays: number;
+  fallbackToPrevDay: boolean;
+  sampleDates: string[];
+}
+
 /** 标准化单标的实时快照（金额统一为人民币元，成交量统一为股） */
 export interface QuoteSnapshot {
   symbol: string;
@@ -120,6 +140,12 @@ export interface SymbolEnergySnapshot {
   prevFullDayTurnover: number | null;
   todaySeries: IntradayBarRow[];
   prevSeries: IntradayBarRow[];
+  /** 当前生效均值基线分钟序列（仅当 effectiveMode='avg_5d' 时有值，严禁覆盖 prevSeries 价格语义） */
+  baselineSeries?: BaselineBarPoint[] | null;
+  /** 当前生效均值基线的 09:25 竞价锚点（任一样本日缺竞价时为 null） */
+  baselineAuctionTurnover?: number | null;
+  /** 当前对比基线元信息（缺省等价于默认 prev_day） */
+  baselineMeta?: BaselineMeta | null;
   degraded: boolean;
   degradedReason: string | null;
 }
@@ -146,6 +172,12 @@ export interface MarketTotalState {
   metrics: SymbolEnergyMetricsView | null;
   todaySeries: MarketTotalBarPoint[];
   prevSeries: MarketTotalBarPoint[];
+  /** 当前生效均值基线分钟序列（仅当 effectiveMode='avg_5d' 时有值） */
+  baselineSeries?: BaselineBarPoint[] | null;
+  /** 当前生效均值基线的 09:25 竞价锚点（任一样本日缺竞价时为 null） */
+  baselineAuctionTurnover?: number | null;
+  /** 当前对比基线元信息（缺省等价于默认 prev_day） */
+  baselineMeta?: BaselineMeta | null;
   /** 上证指数点位参考（用于当上证指数卡片被隐藏时，沪深两市分时图右轴仍可叠加「上证点位」） */
   shReference?: {
     todaySeries: IntradayBarRow[];
@@ -187,6 +219,8 @@ export interface CollectorStatus {
   stale: boolean;
   degraded: boolean;
   degradedReasons: string[];
+  /** 当前配置的全局对比基线模式（缺省等价于 prev_day） */
+  baselineMode?: BaselineMode;
   /** 仅在 --replay 全天回放模式下存在 */
   replay?: ReplayStatusInfo | null;
 }
@@ -372,6 +406,8 @@ export type AlertMatchModeType = 'AND' | 'OR';
 export interface MonitorConfig {
   /** 盘中快照轮询周期（3–15 秒） */
   pollingIntervalSec: number;
+  /** 能量对比基线模式（默认 prev_day：上一交易日；可选 avg_5d：近 5 日同期均值） */
+  baselineMode: BaselineMode;
   /** 放量判定阈值（百分比，如 5 表示 +5%） */
   expandThresholdPct: number;
   /** 缩量判定阈值（百分比，如 -5 表示 -5%） */
@@ -466,6 +502,7 @@ export interface ReplayAvailableDateInfo {
 /** 独立回放控制台可调临时参数（默认继承当前实盘 MonitorConfig） */
 export type ReplayMonitorParams = Pick<
   MonitorConfig,
+  | 'baselineMode'
   | 'expandThresholdPct'
   | 'shrinkThresholdPct'
   | 'slopeWindow'

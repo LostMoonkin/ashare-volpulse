@@ -48,6 +48,7 @@ describe('MonitorSettingsStore', () => {
 
     expect(updated).toEqual({
       pollingIntervalSec: 15,
+      baselineMode: 'prev_day',
       expandThresholdPct: 8.5,
       shrinkThresholdPct: -7.5,
       slopeWindow: 10,
@@ -103,6 +104,32 @@ describe('MonitorSettingsStore', () => {
     const cleared = store.update({ enabledOptionalIndices: [] });
     expect(cleared.enabledOptionalIndices).toEqual([]);
     expect(new MonitorSettingsStore(db).load().enabledOptionalIndices).toEqual([]);
+  });
+
+  it('defaults baselineMode to prev_day for legacy configs, persists avg_5d across reloads, and rejects invalid values', () => {
+    const db = createMemoryDb();
+    db.setSetting('monitor.config', {
+      pollingIntervalSec: 5,
+      expandThresholdPct: 6,
+    });
+
+    const store = new MonitorSettingsStore(db);
+    expect(store.load().baselineMode).toBe('prev_day');
+
+    const switched = store.update({ baselineMode: 'avg_5d' });
+    expect(switched.baselineMode).toBe('avg_5d');
+    expect(new MonitorSettingsStore(db).load().baselineMode).toBe('avg_5d');
+
+    // 修改其他字段时保留 baselineMode
+    const patched = store.update({ pollingIntervalSec: 4 });
+    expect(patched.baselineMode).toBe('avg_5d');
+
+    // 非法基线模式值安全回退到已有合法值
+    const sanitized = sanitizeMonitorConfig(
+      { baselineMode: 'avg_10d' as unknown as MonitorConfig['baselineMode'] },
+      patched
+    );
+    expect(sanitized.baselineMode).toBe('avg_5d');
   });
 
   it('allows disabling individual or all core indices and preserves legacy configs without enabledCoreIndices', () => {

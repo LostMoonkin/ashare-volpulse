@@ -157,6 +157,7 @@ function makeReplayState(overrides?: Partial<ReplaySessionState>): ReplaySession
     finished: true,
     triggerReason: 'load',
     params: {
+      baselineMode: 'prev_day',
       expandThresholdPct: 5,
       shrinkThresholdPct: -5,
       slopeWindow: 5,

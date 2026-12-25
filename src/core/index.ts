@@ -3,3 +3,4 @@ export * from './marketAggregator';
 export * from './energyEngine';
 export * from './alertEngine';
 export * from './volumePriceQuadrant';
+export * from './baselineEngine';
