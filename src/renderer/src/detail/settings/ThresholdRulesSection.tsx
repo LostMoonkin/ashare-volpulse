@@ -46,7 +46,8 @@ export function toThresholdRulesDraft(cfg: MonitorConfig): ThresholdRulesDraft {
     const sym = meta.symbol as ManagedDisplayIndexSymbol;
     const rule = indexMap[sym];
     indices[sym] = {
-      enabled: rule?.enabled !== false,
+      // 未配置阈值规则的指数默认未勾选；已配置规则时按已保存 enabled 状态回显
+      enabled: Boolean(rule && rule.enabled !== false),
       priceAbove: rule?.priceAbove !== undefined ? String(rule.priceAbove) : '',
       priceBelow: rule?.priceBelow !== undefined ? String(rule.priceBelow) : '',
       changePctAbove: rule?.changePctAbove !== undefined ? String(rule.changePctAbove) : '',
@@ -100,6 +101,40 @@ export type ThresholdRulesValidationResult =
       ok: false;
       error: string;
     };
+
+function hasAnyDraftInput(row: IndexRuleDraftRow): boolean {
+  return Boolean(
+    row.priceAbove.trim() ||
+      row.priceBelow.trim() ||
+      row.changePctAbove.trim() ||
+      row.changePctBelow.trim()
+  );
+}
+
+/**
+ * 更新单只指数草稿行：
+ * - 显式切换复选框时严格尊重用户选择；
+ * - 从「全空且未勾选」首次填入任意阈值时自动勾选启用，避免漏勾；
+ * - 将全部 4 个输入框清空时自动恢复未勾选状态。
+ */
+export function applyIndexRowPatch(
+  prevRow: IndexRuleDraftRow,
+  patch: Partial<IndexRuleDraftRow>
+): IndexRuleDraftRow {
+  const nextRow: IndexRuleDraftRow = { ...prevRow, ...patch };
+  if (patch.enabled !== undefined) {
+    return nextRow;
+  }
+  const hadAnyBefore = hasAnyDraftInput(prevRow);
+  const hasAnyAfter = hasAnyDraftInput(nextRow);
+  if (!hadAnyBefore && hasAnyAfter && !prevRow.enabled) {
+    return { ...nextRow, enabled: true };
+  }
+  if (hadAnyBefore && !hasAnyAfter && prevRow.enabled) {
+    return { ...nextRow, enabled: false };
+  }
+  return nextRow;
+}
 
 /** 严格校验设置页阈值提醒草稿并生成持久化载荷；任意非法输入一律拒绝并定位具体字段 */
 export function validateAndBuildThresholdRulesPatch(
@@ -230,10 +265,7 @@ export function ThresholdRulesSection({
         ...prev,
         indices: {
           ...prev.indices,
-          [symbol]: {
-            ...prev.indices[symbol],
-            ...patch,
-          },
+          [symbol]: applyIndexRowPatch(prev.indices[symbol], patch),
         },
       };
     });
@@ -325,7 +357,7 @@ export function ThresholdRulesSection({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', width: '100%' }}>
               <input
                 type="text"
-                className="text-input"
+                className="text-input threshold-milestones-input"
                 aria-label="两市累计成交额里程碑"
                 placeholder="例如：10000, 12000, 15000"
                 value={draft.milestonesText}
@@ -407,7 +439,7 @@ export function ThresholdRulesSection({
                 return (
                   <div
                     key={sym}
-                    className={`threshold-index-row ${isDisplayed ? '' : 'inactive'}`}
+                    className={`threshold-index-row ${row.enabled ? 'enabled' : ''} ${isDisplayed ? '' : 'inactive'}`}
                   >
                     <div className="threshold-index-name">
                       <label className="inline-check" title={`启用或停用 ${meta.name} 阈值提醒`}>

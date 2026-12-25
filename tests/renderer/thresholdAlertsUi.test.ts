@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ThresholdRulesSection,
+  applyIndexRowPatch,
   reconcileThresholdRulesDraft,
   toThresholdRulesDraft,
   validateAndBuildThresholdRulesPatch,
@@ -179,9 +180,38 @@ describe('Threshold alerts UI (HUD, Settings, Watchlist)', () => {
       })
     );
     expect(html).toContain('两市累计成交额里程碑');
+    expect(html).toContain('threshold-milestones-input');
     expect(html).toContain('10:00 后解禁');
     expect(html).toContain('未开启展示·暂不判定');
     expect(html).toContain('未开启展示的指数暂不参与判定');
+
+    // 未配置阈值规则时全部指数默认未勾选；仅已保存且启用的指数默认勾选
+    const emptyDraft = toThresholdRulesDraft(BASE_MONITOR_CONFIG);
+    expect(Object.values(emptyDraft.indices).every((r) => r.enabled === false)).toBe(true);
+    const emptyHtml = renderToStaticMarkup(
+      createElement(ThresholdRulesSection, {
+        monitorConfig: BASE_MONITOR_CONFIG,
+        savingMonitor: false,
+        onSaveThresholdRules: vi.fn(async () => BASE_MONITOR_CONFIG),
+      })
+    );
+    expect(emptyHtml).not.toContain('checked=""');
+
+    // 已配置 000001.SH 为启用时仅该行勾选，其余指数保持未勾选
+    const draft = toThresholdRulesDraft(cfg);
+    expect(draft.indices['000001.SH'].enabled).toBe(true);
+    expect(draft.indices['399001.SZ'].enabled).toBe(false);
+
+    // 首次从全空填写阈值自动勾选，手动取消勾选后再修改数字保留未勾选，全清空自动恢复未勾选
+    const emptyRow = emptyDraft.indices['399001.SZ'];
+    const autoEnabled = applyIndexRowPatch(emptyRow, { priceAbove: '11000' });
+    expect(autoEnabled.enabled).toBe(true);
+    const manualDisabled = applyIndexRowPatch(autoEnabled, { enabled: false });
+    expect(manualDisabled.enabled).toBe(false);
+    const editedWhileDisabled = applyIndexRowPatch(manualDisabled, { priceAbove: '11200' });
+    expect(editedWhileDisabled.enabled).toBe(false);
+    const clearedRow = applyIndexRowPatch(autoEnabled, { priceAbove: '' });
+    expect(clearedRow.enabled).toBe(false);
 
     // 外部 savingMonitor=true 时保存按钮自动禁用，防止与相邻设置卡片并发提交
     const disabledHtml = renderToStaticMarkup(
@@ -194,7 +224,6 @@ describe('Threshold alerts UI (HUD, Settings, Watchlist)', () => {
     expect(disabledHtml).toMatch(/disabled=""[^>]*>保存阈值规则/);
 
     // 合法输入规范化
-    const draft = toThresholdRulesDraft(cfg);
     draft.milestonesText = '15000, 10000 12000';
     draft.predictedBelowYi = '8500';
     draft.indices['000001.SH'].priceBelow = '3250.5';

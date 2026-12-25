@@ -1132,6 +1132,10 @@ body,
   gap: 10px;
 }
 
+.modal-form-grid .text-input {
+  width: 100%;
+}
+
 .form-field {
   display: flex;
   flex-direction: column;
@@ -1189,54 +1193,6 @@ body,
 
 .alert-row.threshold-down {
   border-left: 3px solid var(--color-down);
-}
-
-.setting-row-stack {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-}
-
-.num-input-wide {
-  width: 78px;
-}
-
-.threshold-index-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: 100%;
-}
-
-.threshold-index-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 7px 9px;
-  border-radius: 8px;
-  background: rgba(13, 17, 23, 0.72);
-  border: 1px solid rgba(139, 148, 158, 0.18);
-}
-
-.threshold-index-row.inactive {
-  opacity: 0.72;
-}
-
-.threshold-index-name {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 170px;
-  font-size: 12px;
-}
-
-.threshold-index-inputs {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .alert-row.unread {
@@ -1429,6 +1385,66 @@ body,
 .text-input:focus,
 .num-input:focus {
   border-color: #58a6ff;
+}
+
+/* 阈值提醒设置区专用排版（须置于 .setting-row / .text-input / .num-input 之后保证级联优先级） */
+.setting-row.setting-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.text-input.threshold-milestones-input {
+  width: 100%;
+}
+
+.num-input.num-input-wide {
+  width: 78px;
+}
+
+.threshold-index-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.threshold-index-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(13, 17, 23, 0.72);
+  border: 1px solid rgba(139, 148, 158, 0.18);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.threshold-index-row.enabled {
+  border-color: rgba(88, 166, 255, 0.36);
+  background: rgba(20, 29, 42, 0.78);
+}
+
+.threshold-index-row.inactive {
+  opacity: 0.72;
+}
+
+.threshold-index-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 170px;
+  font-size: 12px;
+}
+
+.threshold-index-inputs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .segmented-group {
