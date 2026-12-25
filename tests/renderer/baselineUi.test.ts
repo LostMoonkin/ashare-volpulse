@@ -128,20 +128,56 @@ describe('Multi-day baseline UI controls and preserved alert tags', () => {
     const editedDraft: MonitorConfig = { ...prevCfg, pollingIntervalSec: 8, slopeWindow: 10 };
     const editedNumDraft = { ...toNumericDraftStrings(prevCfg), expandThresholdPct: '9.5' };
 
-    // 仅 baselineMode 变更时：更新 baselineMode，完整保留用户未保存的其余草稿
-    const kept = reconcileMonitorParamsDraft(prevCfg, nextOnlyBaseline, editedDraft, editedNumDraft);
-    expect(kept.draft.baselineMode).toBe('avg_5d');
-    expect(kept.draft.pollingIntervalSec).toBe(8);
-    expect(kept.draft.slopeWindow).toBe(10);
-    expect(kept.numDraft.expandThresholdPct).toBe('9.5');
+    // 1. 仅 baselineMode 变更（第 1 次 IPC 投递）：更新 baselineMode，完整保留用户未保存的其余草稿
+    const kept1 = reconcileMonitorParamsDraft(prevCfg, nextOnlyBaseline, editedDraft, editedNumDraft);
+    expect(kept1.draft.baselineMode).toBe('avg_5d');
+    expect(kept1.draft.pollingIntervalSec).toBe(8);
+    expect(kept1.draft.slopeWindow).toBe(10);
+    expect(kept1.numDraft.expandThresholdPct).toBe('9.5');
 
-    // 其他参数也变更（如点击「保存并立即生效」或回放应用到实盘）时：全量同步
+    // 2. 模拟 Electron IPC 同一请求先后送达 MONITOR_CONFIG_UPDATED 广播与 invoke 返回（两份内容相同的新对象引用）：草稿依然完整保留
+    const clonedDelivery2 = { ...nextOnlyBaseline };
+    const kept2 = reconcileMonitorParamsDraft(
+      nextOnlyBaseline,
+      clonedDelivery2,
+      kept1.draft,
+      kept1.numDraft
+    );
+    expect(kept2.draft.baselineMode).toBe('avg_5d');
+    expect(kept2.draft.pollingIntervalSec).toBe(8);
+    expect(kept2.draft.slopeWindow).toBe(10);
+    expect(kept2.numDraft.expandThresholdPct).toBe('9.5');
+
+    // 3. 仅外部指数展示开关变化时，同样不抹除同页未保存的监控参数草稿
+    const toggledIndexCfg = { ...clonedDelivery2, enabledOptionalIndices: ['000300.SH' as const] };
+    const kept3 = reconcileMonitorParamsDraft(
+      clonedDelivery2,
+      toggledIndexCfg,
+      kept2.draft,
+      kept2.numDraft
+    );
+    expect(kept3.draft.enabledOptionalIndices).toEqual(['000300.SH']);
+    expect(kept3.draft.pollingIntervalSec).toBe(8);
+    expect(kept3.numDraft.expandThresholdPct).toBe('9.5');
+
+    // 4. 显式点击「保存并立即生效」（forceSync=true），即便后端 clamp 后数值与旧值一致也强制归一化回显
+    const clampedSaved = reconcileMonitorParamsDraft(
+      toggledIndexCfg,
+      { ...toggledIndexCfg },
+      kept3.draft,
+      { ...kept3.numDraft, expandThresholdPct: '999' },
+      true
+    );
+    expect(clampedSaved.draft.pollingIntervalSec).toBe(3);
+    expect(clampedSaved.numDraft.expandThresholdPct).toBe('5');
+
+    // 5. 其他参数变更（如回放应用为实盘配置）时：全量同步
     const nextSaved = makeMonitorConfig({ baselineMode: 'avg_5d', expandThresholdPct: 9.5 });
     const synced = reconcileMonitorParamsDraft(
-      nextOnlyBaseline,
+      toggledIndexCfg,
       nextSaved,
-      kept.draft,
-      kept.numDraft
+      kept3.draft,
+      kept3.numDraft
     );
     expect(synced.draft.pollingIntervalSec).toBe(3);
     expect(synced.numDraft.expandThresholdPct).toBe('9.5');

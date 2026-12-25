@@ -29,9 +29,8 @@ export function toNumericDraftStrings(cfg: MonitorConfig): NumericDraftStrings {
   };
 }
 
-function onlyBaselineModeChanged(prev: MonitorConfig, next: MonitorConfig): boolean {
+function areNonBaselineMonitorParamsEqual(prev: MonitorConfig, next: MonitorConfig): boolean {
   return (
-    prev.baselineMode !== next.baselineMode &&
     prev.pollingIntervalSec === next.pollingIntervalSec &&
     prev.expandThresholdPct === next.expandThresholdPct &&
     prev.shrinkThresholdPct === next.shrinkThresholdPct &&
@@ -48,20 +47,30 @@ function onlyBaselineModeChanged(prev: MonitorConfig, next: MonitorConfig): bool
 
 /**
  * 协调远端 monitorConfig 更新与本地表单草稿：
- * - 当仅「对比基线」发生即时切换时，保留用户在同卡片内尚未保存的其余参数草稿，不静默抹除；
- * - 首次加载或其余参数发生变更时，全量同步最新配置。
+ * - 当非基线监控参数均未变化（含基线即时切换、invoke 与 MONITOR_CONFIG_UPDATED 双推送重复克隆、或仅改指数展示）
+ *   且非显式保存表单触发（forceSync=false）时，保留同卡片未保存草稿并仅同步最新 baselineMode/指数列表；
+ * - 首次加载、显式保存表单（forceSync=true）或远端其余参数变更时，全量同步最新配置。
  */
 export function reconcileMonitorParamsDraft(
   prevConfig: MonitorConfig | null,
   nextConfig: MonitorConfig,
   currentDraft: MonitorConfig | null,
-  currentNumDraft: NumericDraftStrings | null
+  currentNumDraft: NumericDraftStrings | null,
+  forceSync = false
 ): { draft: MonitorConfig; numDraft: NumericDraftStrings } {
-  if (prevConfig && currentDraft && currentNumDraft && onlyBaselineModeChanged(prevConfig, nextConfig)) {
+  if (
+    !forceSync &&
+    prevConfig &&
+    currentDraft &&
+    currentNumDraft &&
+    areNonBaselineMonitorParamsEqual(prevConfig, nextConfig)
+  ) {
     return {
       draft: {
         ...currentDraft,
         baselineMode: nextConfig.baselineMode,
+        enabledCoreIndices: nextConfig.enabledCoreIndices,
+        enabledOptionalIndices: nextConfig.enabledOptionalIndices,
       },
       numDraft: currentNumDraft,
     };
@@ -123,18 +132,28 @@ export function MonitorParamsSection({
   const prevConfigRef = useRef<MonitorConfig | null>(monitorConfig);
   const draftRef = useRef<MonitorConfig | null>(draft);
   const numDraftRef = useRef<NumericDraftStrings | null>(numDraft);
+  const forceSyncNextConfigRef = useRef(false);
   draftRef.current = draft;
   numDraftRef.current = numDraft;
 
   useEffect(() => {
+    if (monitorError) {
+      forceSyncNextConfigRef.current = false;
+    }
+  }, [monitorError]);
+
+  useEffect(() => {
     if (monitorConfig) {
       const prev = prevConfigRef.current;
+      const forceSync = forceSyncNextConfigRef.current;
+      forceSyncNextConfigRef.current = false;
       prevConfigRef.current = monitorConfig;
       const reconciled = reconcileMonitorParamsDraft(
         prev,
         monitorConfig,
         draftRef.current,
-        numDraftRef.current
+        numDraftRef.current,
+        forceSync
       );
       setDraft(reconciled.draft);
       setNumDraft(reconciled.numDraft);
@@ -149,6 +168,7 @@ export function MonitorParamsSection({
 
   const handleSelectBaselineMode = async (mode: BaselineMode) => {
     if (!monitorConfig || savingMonitor || mode === committedBaselineMode) return;
+    forceSyncNextConfigRef.current = false;
     setPendingBaselineMode(mode);
     try {
       await onApplyMonitorPatch({ baselineMode: mode });
@@ -159,6 +179,7 @@ export function MonitorParamsSection({
 
   const handleSaveMonitorDraft = () => {
     if (!draft || !numDraft) return;
+    forceSyncNextConfigRef.current = true;
     const payload: Partial<MonitorConfig> = {
       pollingIntervalSec: draft.pollingIntervalSec,
       baselineMode: committedBaselineMode,
