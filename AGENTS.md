@@ -40,7 +40,8 @@ Windows 桌面端 A 股盘中实时能量看板（**紧凑悬浮窗 HUD + 可展
   4. **以 Bot 身份发布**：将确认后的正文写入 UTF-8 临时文件，执行 `npm run bot:issues -- reply <number> --body-file <tmp.md>` 发布（可先 `--dry-run` 预检），完成后删除临时文件并向用户回传评论链接。
 - **配置约定**：真实配置保存在项目根目录 `.github-issue-bot.local.json`（已加入 `.gitignore`，严禁入库），字段模板见 [`.github-issue-bot.example.json`](.github-issue-bot.example.json)；详细命令与排错见 [`docs/GITHUB_ISSUE_BOT.md`](docs/GITHUB_ISSUE_BOT.md)。
 
-## Git 提交与发版约束
+## Git 分支、提交与发版约束
 
-- **本地提交、禁止自推**：所有 `feature` 与 `bugfix` 实施完成并通过类型检查与自测后，可直接暂存变更并在本地 `git commit`，完成本地落库；**严禁自行执行 `git push` 推送到远端**（包含分支与 Tag），远端推送须等待用户明确指令。
+- **独立分支开发**：所有新的 `feature` 与 `bugfix` 实施前，先从基线分支（默认 `main`）新建并切换到独立分支（命名约定 `feat/<slug>`、`fix/<slug>`），不在 `main` 上直接实施业务改动。
+- **及时本地提交（工作留痕）与禁止自推**：实施过程中按可验证的逻辑节点及时暂存并在本地 `git commit` 留痕（每次 `feature`/`bugfix` 提交节点须通过类型检查与对应测试，提交信息遵循 Conventional Commits）；**严禁自行执行 `git push` 推送到远端**（包含分支与 Tag），远端推送须等待用户明确指令。
 - **Tag 同步 CHANGELOG**：每次新增 Git Tag 前，必须先更新根目录 [`CHANGELOG.md`](CHANGELOG.md)（沿用 Keep a Changelog 格式，按版本与日期补充对应变更条目），将 `CHANGELOG.md` 变更纳入提交后再创建对应 Tag。
