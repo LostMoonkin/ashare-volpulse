@@ -14,6 +14,14 @@ import type { VolumeState } from './energyEngine';
 /** 平盘涨跌幅绝对值边界（百分比数值，0.1 表示 ±0.1%） */
 export const VOLUME_PRICE_FLAT_THRESHOLD_PCT = 0.1;
 
+/**
+ * IEEE 754 浮点边界容差（百分点）：
+ * 消除真实价格如 (30.03 - 30) / 30 * 100 = 0.1000000000000038、
+ * (0.999 - 1.0) / 1.0 * 100 = -0.10000000000000009 的舍入误差；
+ * 远小于 A 股最小价格跳动产生的涨跌幅增量（>= 1e-4%），不影响真实超阈值判定。
+ */
+const FLAT_BOUNDARY_EPSILON = 1e-9;
+
 /** 连续交易收盘分钟索引（15:00 归入最后一根 239） */
 export const CLOSE_MINUTE_INDEX = 239;
 
@@ -105,10 +113,11 @@ export function classifyPriceDirection(changePct: number | null | undefined): Pr
   if (typeof changePct !== 'number' || !Number.isFinite(changePct)) {
     return 'UNAVAILABLE';
   }
-  if (changePct > VOLUME_PRICE_FLAT_THRESHOLD_PCT) {
+  const upperBound = VOLUME_PRICE_FLAT_THRESHOLD_PCT + FLAT_BOUNDARY_EPSILON;
+  if (changePct > upperBound) {
     return 'UP';
   }
-  if (changePct < -VOLUME_PRICE_FLAT_THRESHOLD_PCT) {
+  if (changePct < -upperBound) {
     return 'DOWN';
   }
   return 'FLAT';

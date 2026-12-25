@@ -445,6 +445,7 @@ body,
   text-align: right;
   color: var(--text-primary);
   white-space: nowrap;
+  overflow: hidden;
   min-width: 0;
 }
 
@@ -452,6 +453,7 @@ body,
   text-align: right;
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
   min-width: 0;
 }
 
@@ -460,6 +462,7 @@ body,
   color: var(--text-secondary);
   font-size: 10px;
   white-space: nowrap;
+  overflow: hidden;
   min-width: 0;
 }
 

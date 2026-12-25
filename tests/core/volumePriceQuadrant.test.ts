@@ -53,6 +53,33 @@ describe('volumePriceQuadrant pure domain engine', () => {
     expect(
       evaluateVolumePriceQuadrant({ volumeState: 'SHRINKING', changePct: -0.1001 })
     ).toBe('SHRINKING_DOWN');
+
+    // 真实 A 股/ETF 精确 ±0.1% 价格对在 IEEE 754 浮点计算下仍须严格判为平盘（不得误判涨跌）
+    const exactFlatPairs: Array<[number, number]> = [
+      [30.03, 30.0],
+      [29.97, 30.0],
+      [60.06, 60.0],
+      [59.94, 60.0],
+      [1.001, 1.0],
+      [0.999, 1.0],
+    ];
+    for (const [price, prevClose] of exactFlatPairs) {
+      expect(classifyPriceDirection(computeChangePct(price, prevClose))).toBe('FLAT');
+      expect(
+        evaluateVolumePriceQuadrant({ volumeState: 'EXPANDING', price, prevClose })
+      ).toBeNull();
+      expect(
+        evaluateVolumePriceQuadrant({ volumeState: 'SHRINKING', price, prevClose })
+      ).toBeNull();
+    }
+
+    // 紧邻 0.1% 之外的真实最小跳动（如 30.04 / 30.00 = +0.1333%、1.002 / 1.000 = +0.2%）须正常触发象限
+    expect(
+      evaluateVolumePriceQuadrant({ volumeState: 'EXPANDING', price: 30.04, prevClose: 30.0 })
+    ).toBe('EXPANDING_UP');
+    expect(
+      evaluateVolumePriceQuadrant({ volumeState: 'SHRINKING', price: 0.998, prevClose: 1.0 })
+    ).toBe('SHRINKING_DOWN');
   });
 
   it('returns null for FLAT or UNAVAILABLE volume states', () => {

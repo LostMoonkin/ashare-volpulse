@@ -135,6 +135,60 @@ function fillPriceFromBars(
 }
 
 /**
+ * 为单只指数/自选股构建逐连续交易分钟的量价四象限序列：
+ * - 槽位 0（09:25 集合竞价）与 MARKET_TOTAL 恒为 null
+ * - 标的降级或全局行情陈旧时全序列抑制为 null（纯 calendarDegraded 不阻断）
+ * - 实盘未闭合当前分钟与 HUD/详情头部口径一致，其余历史分钟按该分钟收盘价相对昨收计算
+ */
+function buildQuadrantSeries(params: {
+  symbol: string;
+  target: SymbolEnergySnapshot | null;
+  globalStale: boolean;
+  liveMetricsMinute: number | null;
+  volumeStateSeries: ReadonlyArray<VolumeStateType>;
+  priceSeries: ReadonlyArray<number | null>;
+}): Array<VolumePriceQuadrantType | null> {
+  const result = new Array<VolumePriceQuadrantType | null>(CHART_SLOT_COUNT).fill(null);
+  const { symbol, target, globalStale, liveMetricsMinute, volumeStateSeries, priceSeries } = params;
+  if (symbol === MARKET_TOTAL_SYMBOL || !target || globalStale || target.degraded) {
+    return result;
+  }
+
+  const resolvedPrevClose = resolvePrevClose({
+    quotePrevClose: target.quote?.prevClose,
+    prevSeries: target.prevSeries,
+  });
+  if (resolvedPrevClose === null) {
+    return result;
+  }
+
+  for (let slot = 1; slot < CHART_SLOT_COUNT; slot++) {
+    const isLiveSlot =
+      liveMetricsMinute !== null && slot === liveMetricsMinute + 1 && target.quote !== null;
+    result[slot] = evaluateVolumePriceQuadrant(
+      isLiveSlot && target.quote
+        ? {
+            volumeState: volumeStateSeries[slot],
+            changePct: target.quote.changePct,
+            price: target.quote.price,
+            prevClose: target.quote.prevClose,
+            prevSeries: target.prevSeries,
+            degraded: target.degraded,
+            stale: globalStale,
+          }
+        : {
+            volumeState: volumeStateSeries[slot],
+            price: priceSeries[slot],
+            prevClose: resolvedPrevClose,
+            degraded: target.degraded,
+            stale: globalStale,
+          }
+    );
+  }
+  return result;
+}
+
+/**
  * 为详情浮层 ECharts 双图联动构造完整折叠时间轴数据集：
  * - 严格折叠 11:30–13:00 午休，09:25 集合竞价独立位于槽位 0，不混入斜率窗口
  * - 复用 src/core/energyEngine.ts 的 evaluateEnergySeries 保证斜率与后端告警引擎同源一致
@@ -371,7 +425,6 @@ export function buildEnergyChartDataset(params: {
   const marginalDevSeries = emptyCum();
   const slopeSeries = emptyCum();
   const volumeStateSeries = emptyVolumeStates();
-  const quadrantSeries = emptyQuadrants();
   if (todayPoints.length > 0 && prevPoints.length > 0) {
     const metricsList = evaluateEnergySeries({
       todaySeries: todayPoints,
@@ -413,46 +466,14 @@ export function buildEnergyChartDataset(params: {
     }
   }
 
-  // 逐连续交易分钟量价四象限（仅单只指数/自选股；09:25 槽位 0 与 MARKET_TOTAL 恒为 null；calendarDegraded 不阻断）
-  const globalStale = Boolean(market.status.stale);
-  if (
-    symbol !== MARKET_TOTAL_SYMBOL &&
-    targetSnapshot &&
-    !globalStale &&
-    !targetSnapshot.degraded
-  ) {
-    const resolvedPrevClose = resolvePrevClose({
-      quotePrevClose: targetSnapshot.quote?.prevClose,
-      prevSeries: targetSnapshot.prevSeries,
-    });
-    if (resolvedPrevClose !== null) {
-      for (let slot = 1; slot < CHART_SLOT_COUNT; slot++) {
-        const isLiveSlot =
-          liveMetricsMinute !== null &&
-          slot === liveMetricsMinute + 1 &&
-          targetSnapshot.quote !== null;
-        quadrantSeries[slot] = evaluateVolumePriceQuadrant(
-          isLiveSlot && targetSnapshot.quote
-            ? {
-                volumeState: volumeStateSeries[slot],
-                changePct: targetSnapshot.quote.changePct,
-                price: targetSnapshot.quote.price,
-                prevClose: targetSnapshot.quote.prevClose,
-                prevSeries: targetSnapshot.prevSeries,
-                degraded: targetSnapshot.degraded,
-                stale: globalStale,
-              }
-            : {
-                volumeState: volumeStateSeries[slot],
-                price: priceSeries[slot],
-                prevClose: resolvedPrevClose,
-                degraded: targetSnapshot.degraded,
-                stale: globalStale,
-              }
-        );
-      }
-    }
-  }
+  const quadrantSeries = buildQuadrantSeries({
+    symbol,
+    target: targetSnapshot,
+    globalStale: Boolean(market.status.stale),
+    liveMetricsMinute,
+    volumeStateSeries,
+    priceSeries,
+  });
 
   // 当日该标的异动散点（仅匹配当前展示交易日，落在边际量比趋势线上）
   const displayDate = market.status.tradeDate;

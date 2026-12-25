@@ -176,17 +176,17 @@ export function formatVolumePriceQuadrant(
       return {
         label: '缩量上涨',
         badgeClass: 'badge-vp-shrinking-up',
-        bgColor: 'rgba(248, 81, 73, 0.1)',
+        bgColor: 'rgba(248, 81, 73, 0.08)',
         textColor: '#ff948d',
-        borderColor: 'rgba(248, 81, 73, 0.6)',
+        borderColor: 'rgba(248, 81, 73, 0.58)',
       };
     case 'SHRINKING_DOWN':
       return {
         label: '缩量下跌',
         badgeClass: 'badge-vp-shrinking-down',
-        bgColor: 'rgba(46, 160, 67, 0.1)',
+        bgColor: 'rgba(46, 160, 67, 0.08)',
         textColor: '#6ee27e',
-        borderColor: 'rgba(46, 160, 67, 0.6)',
+        borderColor: 'rgba(46, 160, 67, 0.58)',
       };
   }
 }
