@@ -17,7 +17,9 @@ import {
 import type {
   AlertEventInput,
   CollectorMode,
+  ManagedIndexThresholdMap,
   MarketDashboardState,
+  MarketThresholdRules,
   TickerSearchResult,
   WatchlistItemRow,
 } from '../../shared/types';
@@ -52,6 +54,8 @@ export interface PollingSchedulerOptions {
   baselineMode?: BaselineMode;
   energyConfig?: Partial<EnergyEngineConfig>;
   alertConfig?: Partial<AlertRuleConfig>;
+  marketThresholds?: MarketThresholdRules;
+  indexThresholds?: ManagedIndexThresholdMap;
   enabledCoreIndices?: readonly CoreIndexSymbol[];
   enabledOptionalIndices?: readonly OptionalIndexSymbol[];
   /** 仅用于测试注入时钟，默认 Date.now */
@@ -172,6 +176,8 @@ export class PollingScheduler {
       baselineMode: options.baselineMode,
       energyConfig: options.energyConfig,
       alertConfig: options.alertConfig,
+      marketThresholds: options.marketThresholds,
+      indexThresholds: options.indexThresholds,
       isStopped,
       onAlertTriggered: options.onAlertTriggered,
     });
@@ -231,6 +237,16 @@ export class PollingScheduler {
 
   updateAlertConfig(next: Partial<AlertRuleConfig>): void {
     this.stateBuilder.updateAlertConfig(next);
+    this.configRevision += 1;
+  }
+
+  updateMarketThresholds(next: MarketThresholdRules | null | undefined): void {
+    this.stateBuilder.updateMarketThresholds(next);
+    this.configRevision += 1;
+  }
+
+  updateIndexThresholds(next: ManagedIndexThresholdMap | null | undefined): void {
+    this.stateBuilder.updateIndexThresholds(next);
     this.configRevision += 1;
   }
 

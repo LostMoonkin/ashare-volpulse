@@ -1,4 +1,5 @@
 import { evaluateEnergySeries, type MinuteTurnoverPoint } from '../core/energyEngine';
+import { isThresholdAlertEventType } from '../core/thresholdAlertEngine';
 import { minuteIndexToLabel } from '../core/tradingClock';
 import { evaluateVolumePriceQuadrant, resolvePrevClose } from '../core/volumePriceQuadrant';
 import {
@@ -513,13 +514,25 @@ export function buildEnergyChartDataset(params: {
     priceSeries,
   });
 
-  // 当日该标的异动散点（仅匹配当前展示交易日，落在边际量比趋势线上）
+  // 当日该标的异动散点（仅渲染急放/急缩 VOLUME_SLOPE 事件，绝不把阈值提醒画到边际量比曲线上）
   const displayDate = market.status.tradeDate;
   const alertMarkers: ChartAlertMarker[] = [];
   for (const ev of alerts) {
     if (ev.symbol !== symbol) continue;
     if (displayDate && ev.tradeDate !== displayDate) continue;
     if (ev.minuteIndex < 0 || ev.minuteIndex > 239) continue;
+    if (isThresholdAlertEventType(ev.eventType)) continue;
+    if (
+      (ev.direction !== 'SURGE' && ev.direction !== 'SHRINK') ||
+      typeof ev.slope !== 'number' ||
+      !Number.isFinite(ev.slope) ||
+      typeof ev.windowMultiple !== 'number' ||
+      !Number.isFinite(ev.windowMultiple) ||
+      typeof ev.cumRatio !== 'number' ||
+      !Number.isFinite(ev.cumRatio)
+    ) {
+      continue;
+    }
     const slotIndex = ev.minuteIndex + 1;
     const slopeVal = slopeSeries[slotIndex] ?? ev.slope;
     const marginalDevPct =

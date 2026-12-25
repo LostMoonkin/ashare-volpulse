@@ -538,4 +538,138 @@ describe('AppDatabase', () => {
     expect(rows[1].barTurnover).toBeNull();
     db.close();
   });
+
+  it('migrates legacy alert_events NOT NULL schema idempotently, preserves IDs/rows, writes nullable threshold events, and prunes after 30 trading days', () => {
+    const dbPath = createTempDbPath();
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        slope REAL NOT NULL,
+        window_multiple REAL NOT NULL,
+        cum_ratio REAL NOT NULL,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO alert_events (
+        id, symbol, name, trade_date, minute_index, direction,
+        slope, window_multiple, cum_ratio, message, created_at, is_read
+      ) VALUES
+        (7, 'MARKET_TOTAL', '沪深两市', '2026-11-24', 15, 'SURGE', 3.4, 1.8, 0.12, '旧急放记录', 1795485000000, 1),
+        (19, '300750.SZ', '宁德时代', '2026-11-24', 40, 'SHRINK', -3.6, 0.55, -0.09, '旧急缩记录', 1795486800000, 0);
+    `);
+    legacy.close();
+
+    // 首次升级迁移
+    const db1 = new AppDatabase(dbPath);
+    const migratedRows = db1.getAlertEvents('2026-11-24');
+    expect(migratedRows).toHaveLength(2);
+    expect(migratedRows.map((r) => r.id)).toEqual([19, 7]);
+    expect(migratedRows[0]).toMatchObject({
+      id: 19,
+      symbol: '300750.SZ',
+      eventType: 'VOLUME_SLOPE',
+      direction: 'SHRINK',
+      slope: -3.6,
+      windowMultiple: 0.55,
+      cumRatio: -0.09,
+      ruleKey: null,
+      thresholdMeta: null,
+      isRead: false,
+    });
+    expect(migratedRows[1]).toMatchObject({
+      id: 7,
+      symbol: 'MARKET_TOTAL',
+      eventType: 'VOLUME_SLOPE',
+      direction: 'SURGE',
+      isRead: true,
+    });
+
+    // 写入带 null 斜率/倍数/同比的阈值提醒事件，新 id 应大于旧最大 id (19)
+    const thresholdId = db1.insertAlertEvent({
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-11-24',
+      minuteIndex: 55,
+      eventType: 'MARKET_MILESTONE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+      thresholdMeta: {
+        ruleType: 'MARKET_MILESTONE',
+        thresholdValue: 1e12,
+        actualValue: 1.005e12,
+        unit: 'CNY',
+        tone: 'up',
+      },
+      message: '沪深两市累计成交额突破 10000 亿（当前 10050 亿）',
+      createdAt: 1795489000000,
+    });
+    expect(thresholdId).toBeGreaterThan(19);
+    expect(db1.getTriggeredRuleKeys('2026-11-24')).toEqual(['MARKET_TOTAL:MARKET_MILESTONE:10000']);
+    db1.close();
+
+    // 重复打开数据库（二次执行 initSchema）应完全幂等且不丢/改写既有记录
+    const db2 = new AppDatabase(dbPath);
+    const afterReopen = db2.getAlertEvents('2026-11-24');
+    expect(afterReopen).toHaveLength(3);
+    expect(afterReopen[0]).toMatchObject({
+      id: thresholdId,
+      eventType: 'MARKET_MILESTONE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+      thresholdMeta: {
+        ruleType: 'MARKET_MILESTONE',
+        thresholdValue: 1e12,
+        actualValue: 1.005e12,
+        unit: 'CNY',
+        tone: 'up',
+      },
+    });
+    expect(afterReopen[1].id).toBe(19);
+    expect(afterReopen[2].id).toBe(7);
+
+    // 验证 30 交易日滚动清理一并清理过期阈值事件
+    const days: TradingDayRow[] = Array.from({ length: 32 }, (_, idx) => ({
+      date: makeDate(idx),
+      isOpen: true,
+    }));
+    db2.upsertTradingDays(days);
+    db2.insertAlertEvent({
+      symbol: '588170.SH',
+      name: '科创半导体ETF',
+      tradeDate: days[0].date,
+      minuteIndex: 20,
+      eventType: 'PRICE_ABOVE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: '588170.SH:PRICE_ABOVE:3.856',
+      thresholdMeta: {
+        ruleType: 'PRICE_ABOVE',
+        thresholdValue: 3.856,
+        actualValue: 3.86,
+        unit: 'PRICE',
+        tone: 'up',
+      },
+      message: '科创半导体ETF价格上破 3.856',
+      createdAt: 1700000000000,
+    });
+    const pruneRes = db2.pruneOlderThanTradingDays(30, days[31].date);
+    expect(pruneRes.pruned).toBe(true);
+    expect(db2.getAlertEvents(days[0].date)).toHaveLength(0);
+    db2.close();
+  });
 });

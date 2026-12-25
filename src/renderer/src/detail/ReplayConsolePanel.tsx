@@ -75,7 +75,8 @@ export function resolveReplaySoundDirection(
   if (state.triggerReason !== 'play') return null;
   if (state.newlyTriggeredAlerts.length === 0) return null;
   const preferred = state.newlyTriggeredAlerts.find((ev) => ev.symbol === selectedSymbol);
-  return (preferred ?? state.newlyTriggeredAlerts[0]).direction;
+  const chosen = preferred ?? state.newlyTriggeredAlerts[0];
+  return chosen.direction ?? null;
 }
 
 /** 判定普通「分时能量」页签是否应展示盘后无实盘告警引导入口（午休不弹出） */
@@ -417,9 +418,11 @@ export function ReplayConsoleContent({
             <span>
               <strong>{flashAlert.name}</strong> ({formatClockTime(flashAlert.createdAt)} ·{' '}
               {flashAlert.direction === 'SURGE' ? '急放量' : '急缩量'}
-              {flashBaselineTag ? ` · ${flashBaselineTag}` : ''}){' '}
-              {flashAlert.windowMultiple.toFixed(2)}x · 斜率 {formatSignedPct(flashAlert.slope, 2)}
-              /分
+              {flashBaselineTag ? ` · ${flashBaselineTag}` : ''})
+              {typeof flashAlert.windowMultiple === 'number' &&
+              typeof flashAlert.slope === 'number'
+                ? ` ${flashAlert.windowMultiple.toFixed(2)}x · 斜率 ${formatSignedPct(flashAlert.slope, 2)}/分`
+                : ` ${flashAlert.message}`}
             </span>
           </div>
         )}
@@ -1010,8 +1013,10 @@ export function ReplayConsoleContent({
                         )}
                       </span>
                       <span className="alert-row-meta">
-                        {ev.tradeDate} {formatClockTime(ev.createdAt)} · 斜率{' '}
-                        {formatSignedPct(ev.slope, 2)}/分 · 倍数 {ev.windowMultiple.toFixed(2)}x
+                        {ev.tradeDate} {formatClockTime(ev.createdAt)}
+                        {typeof ev.slope === 'number' && typeof ev.windowMultiple === 'number'
+                          ? ` · 斜率 ${formatSignedPct(ev.slope, 2)}/分 · 倍数 ${ev.windowMultiple.toFixed(2)}x`
+                          : ''}
                       </span>
                     </div>
                     <div className="alert-row-message">{ev.message}</div>

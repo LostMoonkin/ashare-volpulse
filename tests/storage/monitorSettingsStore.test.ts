@@ -61,6 +61,12 @@ describe('MonitorSettingsStore', () => {
       cooldownMinutes: 8,
       enabledCoreIndices: ['000001.SH', '399001.SZ', '399006.SZ', '000680.SH'],
       enabledOptionalIndices: [],
+      marketThresholds: {
+        turnoverMilestonesYi: [],
+        predictedAboveYi: null,
+        predictedBelowYi: null,
+      },
+      indexThresholds: {},
     });
 
     // 模拟重启重新加载
@@ -168,5 +174,69 @@ describe('MonitorSettingsStore', () => {
     const allHidden = store.update({ enabledCoreIndices: [] });
     expect(allHidden.enabledCoreIndices).toEqual([]);
     expect(new MonitorSettingsStore(db).load().enabledCoreIndices).toEqual([]);
+  });
+
+  it('defaults threshold rules to empty for legacy configs and persists sanitized market/index threshold rules', () => {
+    const db = createMemoryDb();
+    db.setSetting('monitor.config', {
+      pollingIntervalSec: 3,
+      baselineMode: 'prev_day',
+    });
+
+    const store = new MonitorSettingsStore(db);
+    const legacy = store.load();
+    expect(legacy.marketThresholds).toEqual({
+      turnoverMilestonesYi: [],
+      predictedAboveYi: null,
+      predictedBelowYi: null,
+    });
+    expect(legacy.indexThresholds).toEqual({});
+
+    const updated = store.update({
+      marketThresholds: {
+        turnoverMilestonesYi: [15000, 10000, 10000, -500, 0, 1_500_000],
+        predictedAboveYi: 18000,
+        predictedBelowYi: -100,
+      },
+      indexThresholds: {
+        '000001.SH': {
+          enabled: true,
+          priceAbove: 3400.1234,
+          priceBelow: 0,
+          changePctAbove: 2.5,
+          changePctBelow: -1.8,
+        },
+        '000300.SH': {
+          enabled: false,
+          priceAbove: 4100,
+        },
+      },
+    });
+
+    expect(updated.marketThresholds).toEqual({
+      turnoverMilestonesYi: [10000, 15000],
+      predictedAboveYi: 18000,
+      predictedBelowYi: null,
+    });
+    expect(updated.indexThresholds).toEqual({
+      '000001.SH': {
+        enabled: true,
+        priceAbove: 3400.1234,
+        changePctAbove: 2.5,
+        changePctBelow: -1.8,
+      },
+      '000300.SH': {
+        enabled: false,
+        priceAbove: 4100,
+      },
+    });
+
+    // 重启重载及修改其他字段不丢失阈值规则
+    const reloaded = new MonitorSettingsStore(db).load();
+    expect(reloaded.marketThresholds).toEqual(updated.marketThresholds);
+    expect(reloaded.indexThresholds).toEqual(updated.indexThresholds);
+    const afterOtherPatch = store.update({ pollingIntervalSec: 6 });
+    expect(afterOtherPatch.marketThresholds).toEqual(updated.marketThresholds);
+    expect(afterOtherPatch.indexThresholds).toEqual(updated.indexThresholds);
   });
 });

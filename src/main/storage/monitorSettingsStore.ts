@@ -10,6 +10,11 @@ import {
   normalizeEnabledCoreIndices,
   normalizeEnabledOptionalIndices,
 } from '../../shared/constants';
+import {
+  DEFAULT_MARKET_THRESHOLD_RULES,
+  sanitizeIndexThresholdRules,
+  sanitizeMarketThresholdRules,
+} from '../../shared/thresholdRules';
 import type {
   AlertMatchModeType,
   BaselineMode,
@@ -33,6 +38,12 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   cooldownMinutes: 5,
   enabledCoreIndices: [...CORE_INDEX_SYMBOLS],
   enabledOptionalIndices: [],
+  marketThresholds: {
+    turnoverMilestonesYi: [],
+    predictedAboveYi: null,
+    predictedBelowYi: null,
+  },
+  indexThresholds: {},
 };
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number, digits = 2): number {
@@ -123,6 +134,11 @@ export function sanitizeMonitorConfig(
     enabledOptionalIndices: Array.isArray(src.enabledOptionalIndices)
       ? normalizeEnabledOptionalIndices(src.enabledOptionalIndices)
       : normalizeEnabledOptionalIndices(base.enabledOptionalIndices),
+    marketThresholds: sanitizeMarketThresholdRules(
+      src.marketThresholds,
+      base.marketThresholds ?? DEFAULT_MARKET_THRESHOLD_RULES
+    ),
+    indexThresholds: sanitizeIndexThresholdRules(src.indexThresholds, base.indexThresholds ?? {}),
   };
 }
 

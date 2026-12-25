@@ -3,6 +3,7 @@ import { AppDatabase } from '../../src/main/storage/database';
 import {
   WatchlistService,
   parseWatchlistAlertOverride,
+  parseWatchlistThresholdRules,
 } from '../../src/main/storage/watchlistService';
 
 const openDbs: AppDatabase[] = [];
@@ -146,5 +147,55 @@ describe('WatchlistService', () => {
     expect(
       parseWatchlistAlertOverride({ alertEnabled: true, customThresholdsJson: '[1,2,3]' })
     ).toEqual({ enabled: true });
+  });
+
+  it('persists 4-decimal price and changePct thresholds while keeping AlertEngine SymbolAlertOverride unpolluted', () => {
+    const db = createMemoryDb();
+    const service = new WatchlistService(db);
+    service.add({ symbol: '588170.SH', name: '科创半导体ETF' });
+
+    const rows = service.update({
+      symbol: '588170.SH',
+      customThresholds: {
+        slopeWindow: 3,
+        surgeSlopeThreshold: 2.5,
+        priceAbove: 3.856,
+        priceBelow: 0.6225,
+        changePctAbove: 4.5,
+        changePctBelow: -3.2,
+      },
+    });
+    const etf = rows.find((r) => r.symbol === '588170.SH')!;
+
+    // AlertEngine 急缩放覆写绝不包含 priceAbove/priceBelow/changePctAbove/changePctBelow
+    const slopeOverride = parseWatchlistAlertOverride(etf);
+    expect(slopeOverride).toEqual({
+      enabled: true,
+      slopeWindow: 3,
+      surgeSlopeThreshold: 2.5,
+    });
+    expect('priceAbove' in slopeOverride).toBe(false);
+    expect('changePctAbove' in slopeOverride).toBe(false);
+
+    // 阈值规则解析保留最多 4 位小数（兼容 ETF 3 位小数）
+    const thresholdRules = parseWatchlistThresholdRules(etf);
+    expect(thresholdRules).toEqual({
+      priceAbove: 3.856,
+      priceBelow: 0.6225,
+      changePctAbove: 4.5,
+      changePctBelow: -3.2,
+    });
+
+    // 非法价格（0 / 负数）与非法涨跌幅被清洗忽略，不写入无效规则
+    const cleanedRows = service.update({
+      symbol: '588170.SH',
+      customThresholds: {
+        priceAbove: 0,
+        priceBelow: -1.2,
+        changePctAbove: -5,
+        changePctBelow: 3,
+      },
+    });
+    expect(cleanedRows.find((r) => r.symbol === '588170.SH')?.customThresholdsJson).toBeNull();
   });
 });

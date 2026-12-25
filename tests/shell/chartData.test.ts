@@ -672,4 +672,76 @@ describe('buildEnergyChartDataset', () => {
     expect(missingPrevDataset.prevCum[6]).toBe(6e8);
     expect(missingPrevDataset.marginalDevSeries[6]).not.toBeNull();
   });
+
+  it('filters out threshold alert events from marginal-ratio alertMarkers and keeps only VOLUME_SLOPE alerts', () => {
+    const market = makeDashboard();
+    const mixedAlerts: AlertEventRow[] = [
+      {
+        id: 101,
+        symbol: MARKET_TOTAL_SYMBOL,
+        name: '沪深两市',
+        tradeDate: '2026-11-25',
+        minuteIndex: 122,
+        eventType: 'VOLUME_SLOPE',
+        direction: 'SURGE',
+        slope: 3.5,
+        windowMultiple: 1.7,
+        cumRatio: 0.14,
+        message: '沪深两市快速放量',
+        createdAt: 1764047000000,
+        isRead: false,
+      },
+      {
+        id: 102,
+        symbol: MARKET_TOTAL_SYMBOL,
+        name: '沪深两市',
+        tradeDate: '2026-11-25',
+        minuteIndex: 121,
+        eventType: 'MARKET_MILESTONE',
+        direction: null,
+        slope: null,
+        windowMultiple: null,
+        cumRatio: null,
+        ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+        thresholdMeta: {
+          ruleType: 'MARKET_MILESTONE',
+          thresholdValue: 1e12,
+          actualValue: 1.005e12,
+          unit: 'CNY',
+          tone: 'up',
+        },
+        message: '沪深两市累计成交额突破 10000 亿',
+        createdAt: 1764046940000,
+        isRead: false,
+      },
+      {
+        id: 103,
+        symbol: MARKET_TOTAL_SYMBOL,
+        name: '沪深两市',
+        tradeDate: '2026-11-25',
+        minuteIndex: 120,
+        eventType: 'MARKET_PREDICT_BELOW',
+        direction: null,
+        slope: null,
+        windowMultiple: null,
+        cumRatio: null,
+        ruleKey: 'MARKET_TOTAL:MARKET_PREDICT_BELOW:9000',
+        thresholdMeta: null,
+        message: '沪深两市全天预测成交额低于 9000 亿',
+        createdAt: 1764046880000,
+        isRead: false,
+      },
+    ];
+
+    const dataset = buildEnergyChartDataset({
+      market,
+      symbol: MARKET_TOTAL_SYMBOL,
+      alerts: mixedAlerts,
+      slopeWindow: 5,
+    });
+
+    expect(dataset.alertMarkers).toHaveLength(1);
+    expect(dataset.alertMarkers[0].minuteIndex).toBe(122);
+    expect(dataset.alertMarkers[0].direction).toBe('SURGE');
+  });
 });

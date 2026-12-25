@@ -14,6 +14,7 @@ import { DesktopShellSection } from './settings/DesktopShellSection';
 import { IndexDisplaySection } from './settings/IndexDisplaySection';
 import { MonitorParamsSection } from './settings/MonitorParamsSection';
 import { RetentionStatsSection } from './settings/RetentionStatsSection';
+import { ThresholdRulesSection } from './settings/ThresholdRulesSection';
 import { UninstallCleanupSection } from './settings/UninstallCleanupSection';
 
 export {
@@ -131,6 +132,14 @@ export function SettingsPanel({
     }
   };
 
+  const applyThresholdPatch = async (
+    patch: Pick<MonitorConfig, 'marketThresholds' | 'indexThresholds'>
+  ) => {
+    const updated = await window.api.updateMonitorConfig(patch);
+    setEffectiveConfig(updated);
+    onMonitorConfigUpdated(updated);
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
       <UpdateBanner
@@ -157,6 +166,11 @@ export function SettingsPanel({
         monitorSavedTip={monitorSavedTip}
         monitorError={monitorError}
         onApplyMonitorPatch={applyMonitorPatch}
+      />
+
+      <ThresholdRulesSection
+        monitorConfig={effectiveConfig}
+        onSaveThresholdRules={applyThresholdPatch}
       />
 
       <ApiKeySection

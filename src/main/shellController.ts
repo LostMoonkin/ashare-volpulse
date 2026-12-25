@@ -196,6 +196,8 @@ export function applyMonitorConfigToScheduler(
     cooldownMinutes: config.cooldownMinutes,
     slopeWindow: config.slopeWindow,
   });
+  rt.scheduler.updateMarketThresholds(config.marketThresholds);
+  rt.scheduler.updateIndexThresholds(config.indexThresholds);
 }
 
 export function sanitizeErrorText(rt: MainRuntimeContainer, text: string | null): string | null {

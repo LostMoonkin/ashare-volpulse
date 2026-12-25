@@ -239,10 +239,13 @@ export class AlertEngine {
       name: input.name,
       tradeDate: input.tradeDate,
       minuteIndex: metrics.minuteIndex,
+      eventType: 'VOLUME_SLOPE',
       direction,
       slope,
       windowMultiple,
       cumRatio,
+      ruleKey: null,
+      thresholdMeta: null,
       message: formatAlertMessage(input.name, direction, slope, windowMultiple, input.baselineLabel),
       createdAt: input.timestampMs,
     };

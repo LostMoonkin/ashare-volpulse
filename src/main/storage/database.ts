@@ -6,10 +6,12 @@ import type {
   AlertDirection,
   AlertEventInput,
   AlertEventRow,
+  AlertEventType,
   AuctionSnapshotRow,
   DatabaseRetentionStats,
   IntradayBarRow,
   PruneResult,
+  ThresholdAlertMeta,
   TradingDayRow,
   WatchlistItemRow,
 } from '../../shared/types';
@@ -91,10 +93,13 @@ export class AppDatabase {
         name TEXT NOT NULL,
         trade_date TEXT NOT NULL,
         minute_index INTEGER NOT NULL,
-        direction TEXT NOT NULL,
-        slope REAL NOT NULL,
-        window_multiple REAL NOT NULL,
-        cum_ratio REAL NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'VOLUME_SLOPE',
+        direction TEXT,
+        slope REAL,
+        window_multiple REAL,
+        cum_ratio REAL,
+        rule_key TEXT,
+        threshold_meta_json TEXT,
         message TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         is_read INTEGER NOT NULL DEFAULT 0
@@ -109,12 +114,77 @@ export class AppDatabase {
       );
     `);
 
-    // 兼容旧版数据库平滑迁移：为已有 alert_events 表补充 is_read 列（默认未读 0）
+    // 兼容旧版数据库平滑幂等迁移：
+    // 放宽 alert_events.direction / slope / window_multiple / cum_ratio 为可空，
+    // 补充 event_type（历史记录回填 VOLUME_SLOPE）、rule_key、threshold_meta_json 与 is_read，
+    // 事务内重建表并严格保留原 id 与全部历史记录。
     const alertColumns = this.db.prepare('PRAGMA table_info(alert_events)').all() as Array<{
       name: string;
+      notnull: number;
     }>;
-    if (!alertColumns.some((col) => col.name === 'is_read')) {
-      this.db.exec('ALTER TABLE alert_events ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;');
+    const alertColMap = new Map(alertColumns.map((col) => [col.name, col]));
+    const needsAlertMigration =
+      !alertColMap.has('is_read') ||
+      !alertColMap.has('event_type') ||
+      !alertColMap.has('rule_key') ||
+      !alertColMap.has('threshold_meta_json') ||
+      alertColMap.get('direction')?.notnull === 1 ||
+      alertColMap.get('slope')?.notnull === 1 ||
+      alertColMap.get('window_multiple')?.notnull === 1 ||
+      alertColMap.get('cum_ratio')?.notnull === 1;
+
+    if (needsAlertMigration) {
+      const selectEventType = alertColMap.has('event_type')
+        ? "COALESCE(event_type, 'VOLUME_SLOPE')"
+        : "'VOLUME_SLOPE'";
+      const selectRuleKey = alertColMap.has('rule_key') ? 'rule_key' : 'NULL';
+      const selectThresholdMeta = alertColMap.has('threshold_meta_json')
+        ? 'threshold_meta_json'
+        : 'NULL';
+      const selectIsRead = alertColMap.has('is_read') ? 'COALESCE(is_read, 0)' : '0';
+
+      this.runInTransaction(() => {
+        this.db.exec(`
+          CREATE TABLE alert_events_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            name TEXT NOT NULL,
+            trade_date TEXT NOT NULL,
+            minute_index INTEGER NOT NULL,
+            event_type TEXT NOT NULL DEFAULT 'VOLUME_SLOPE',
+            direction TEXT,
+            slope REAL,
+            window_multiple REAL,
+            cum_ratio REAL,
+            rule_key TEXT,
+            threshold_meta_json TEXT,
+            message TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            is_read INTEGER NOT NULL DEFAULT 0
+          );
+          INSERT INTO alert_events_migrated (
+            id, symbol, name, trade_date, minute_index, event_type,
+            direction, slope, window_multiple, cum_ratio,
+            rule_key, threshold_meta_json, message, created_at, is_read
+          )
+          SELECT
+            id, symbol, name, trade_date, minute_index, ${selectEventType},
+            direction, slope, window_multiple, cum_ratio,
+            ${selectRuleKey}, ${selectThresholdMeta}, message, created_at, ${selectIsRead}
+          FROM alert_events;
+          DROP TABLE alert_events;
+          ALTER TABLE alert_events_migrated RENAME TO alert_events;
+          CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date
+            ON alert_events (trade_date);
+          CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date_rule_key
+            ON alert_events (trade_date, rule_key);
+        `);
+      });
+    } else {
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date_rule_key
+          ON alert_events (trade_date, rule_key);
+      `);
     }
 
     // 兼容旧版数据库平滑迁移：允许 intraday_bars.bar_turnover 为 NULL（跨缺口未知增量不补零、不伪造）
@@ -498,23 +568,28 @@ export class AppDatabase {
   // ---------------------------------------------------------------------------
 
   insertAlertEvent(event: AlertEventInput): number {
+    const eventType: AlertEventType = event.eventType ?? 'VOLUME_SLOPE';
+    const thresholdMetaJson = event.thresholdMeta ? JSON.stringify(event.thresholdMeta) : null;
     const result = this.db
       .prepare(
         `INSERT INTO alert_events (
-           symbol, name, trade_date, minute_index, direction,
-           slope, window_multiple, cum_ratio, message, created_at
+           symbol, name, trade_date, minute_index, event_type, direction,
+           slope, window_multiple, cum_ratio, rule_key, threshold_meta_json, message, created_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         event.symbol,
         event.name,
         event.tradeDate,
         event.minuteIndex,
-        event.direction,
-        event.slope,
-        event.windowMultiple,
-        event.cumRatio,
+        eventType,
+        event.direction ?? null,
+        event.slope ?? null,
+        event.windowMultiple ?? null,
+        event.cumRatio ?? null,
+        event.ruleKey ?? null,
+        thresholdMetaJson,
         event.message,
         event.createdAt
       );
@@ -526,8 +601,9 @@ export class AppDatabase {
       tradeDate
         ? this.db
             .prepare(
-              `SELECT id, symbol, name, trade_date, minute_index, direction,
-                      slope, window_multiple, cum_ratio, message, created_at, is_read
+              `SELECT id, symbol, name, trade_date, minute_index, event_type, direction,
+                      slope, window_multiple, cum_ratio, rule_key, threshold_meta_json,
+                      message, created_at, is_read
                FROM alert_events
                WHERE trade_date = ?
                ORDER BY created_at DESC, id DESC
@@ -536,8 +612,9 @@ export class AppDatabase {
             .all(tradeDate, limit)
         : this.db
             .prepare(
-              `SELECT id, symbol, name, trade_date, minute_index, direction,
-                      slope, window_multiple, cum_ratio, message, created_at, is_read
+              `SELECT id, symbol, name, trade_date, minute_index, event_type, direction,
+                      slope, window_multiple, cum_ratio, rule_key, threshold_meta_json,
+                      message, created_at, is_read
                FROM alert_events
                ORDER BY created_at DESC, id DESC
                LIMIT ?`
@@ -549,29 +626,57 @@ export class AppDatabase {
       name: string;
       trade_date: string;
       minute_index: number;
-      direction: string;
-      slope: number;
-      window_multiple: number;
-      cum_ratio: number;
+      event_type: string | null;
+      direction: string | null;
+      slope: number | null;
+      window_multiple: number | null;
+      cum_ratio: number | null;
+      rule_key: string | null;
+      threshold_meta_json: string | null;
       message: string;
       created_at: number;
       is_read: number;
     }>;
 
-    return rows.map((r) => ({
-      id: r.id,
-      symbol: r.symbol,
-      name: r.name,
-      tradeDate: r.trade_date,
-      minuteIndex: r.minute_index,
-      direction: r.direction as AlertDirection,
-      slope: r.slope,
-      windowMultiple: r.window_multiple,
-      cumRatio: r.cum_ratio,
-      message: r.message,
-      createdAt: r.created_at,
-      isRead: r.is_read === 1,
-    }));
+    return rows.map((r) => {
+      let thresholdMeta: ThresholdAlertMeta | null = null;
+      if (r.threshold_meta_json) {
+        try {
+          thresholdMeta = JSON.parse(r.threshold_meta_json) as ThresholdAlertMeta;
+        } catch {
+          thresholdMeta = null;
+        }
+      }
+      return {
+        id: r.id,
+        symbol: r.symbol,
+        name: r.name,
+        tradeDate: r.trade_date,
+        minuteIndex: r.minute_index,
+        eventType: (r.event_type ?? 'VOLUME_SLOPE') as AlertEventType,
+        direction: (r.direction ?? null) as AlertDirection | null,
+        slope: r.slope,
+        windowMultiple: r.window_multiple,
+        cumRatio: r.cum_ratio,
+        ruleKey: r.rule_key,
+        thresholdMeta,
+        message: r.message,
+        createdAt: r.created_at,
+        isRead: r.is_read === 1,
+      };
+    });
+  }
+
+  /** 查询指定交易日已落盘触发的阈值规则 ruleKey 集合（用于主进程启动与切日水合防重复触发） */
+  getTriggeredRuleKeys(tradeDate: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT rule_key
+         FROM alert_events
+         WHERE trade_date = ? AND rule_key IS NOT NULL AND rule_key != ''`
+      )
+      .all(tradeDate) as Array<{ rule_key: string }>;
+    return rows.map((r) => r.rule_key);
   }
 
   /** 将指定 ID 的异动事件标记为已读 */

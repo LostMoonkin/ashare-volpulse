@@ -1,4 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
+import {
+  getThresholdCategoryLabel,
+  isThresholdAlertEventType,
+  resolveThresholdAlertTone,
+} from '../../../core/thresholdAlertEngine';
 import { HUD_MINIMAL_WATCHLIST_LIMIT, MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
 import type {
   AlertDirection,
@@ -38,6 +43,54 @@ export function selectMinimalWatchlist(
   limit = HUD_MINIMAL_WATCHLIST_LIMIT
 ): SymbolEnergySnapshot[] {
   return items.slice(0, Math.max(0, limit));
+}
+
+export interface HudAlertPresentation {
+  pulseClass: string;
+  bannerClass: string;
+  summaryText: string;
+}
+
+/** 按多态告警事件类型解析 HUD 呼吸高亮样式与标准/极简横幅文案（兼容阈值提醒可空斜率字段） */
+export function resolveHudAlertPresentation(
+  activeAlert: AlertDispatchPayload | null
+): HudAlertPresentation {
+  if (!activeAlert) {
+    return { pulseClass: '', bannerClass: '', summaryText: '' };
+  }
+
+  const prefix = activeAlert.isReplay
+    ? '[回放] '
+    : activeAlert.isSimulated
+      ? '[模拟测试] '
+      : '';
+
+  if (isThresholdAlertEventType(activeAlert.eventType)) {
+    const tone =
+      activeAlert.thresholdMeta?.tone ?? resolveThresholdAlertTone(activeAlert.eventType);
+    const categoryLabel = getThresholdCategoryLabel(activeAlert.eventType);
+    return {
+      pulseClass: tone === 'down' ? 'pulse-threshold-down' : 'pulse-threshold-up',
+      bannerClass: tone === 'down' ? 'threshold-down' : 'threshold-up',
+      summaryText: `${prefix}${categoryLabel} · ${activeAlert.message}`,
+    };
+  }
+
+  const isSurge = activeAlert.direction === 'SURGE';
+  const baselineTag = extractAlertBaselineTag(activeAlert.message);
+  const hasMetrics =
+    typeof activeAlert.slope === 'number' &&
+    Number.isFinite(activeAlert.slope) &&
+    typeof activeAlert.windowMultiple === 'number' &&
+    Number.isFinite(activeAlert.windowMultiple);
+  const metricsSuffix = hasMetrics
+    ? ` (${formatSignedPct(activeAlert.slope, 2)}/分 · ${activeAlert.windowMultiple!.toFixed(2)}x)`
+    : '';
+  return {
+    pulseClass: isSurge ? 'pulse-surge' : 'pulse-shrink',
+    bannerClass: isSurge ? 'surge' : 'shrink',
+    summaryText: `${prefix}${activeAlert.name} · ${isSurge ? '急放' : '急缩'}${baselineTag ? ` · ${baselineTag}` : ''}${metricsSuffix}`,
+  };
 }
 
 export interface HudContentProps {
@@ -95,7 +148,7 @@ export function HudContent({
   const isDegraded = Boolean(status?.degraded || status?.stale || total?.degraded);
   const volBadge = formatVolumeState(total?.metrics?.volumeState);
   const baselineCopy = formatBaselineCopy(total?.baselineMeta);
-  const activeAlertBaselineTag = extractAlertBaselineTag(activeAlert?.message);
+  const alertPresentation = resolveHudAlertPresentation(activeAlert);
   const isPostCloseReview =
     !replay &&
     status?.mode === 'REPLAY' &&
@@ -109,11 +162,7 @@ export function HudContent({
   );
   const opacityPct = Math.round((shell?.settings.hudOpacity ?? 0.9) * 100);
 
-  const pulseClass = activeAlert
-    ? activeAlert.direction === 'SURGE'
-      ? 'pulse-surge'
-      : 'pulse-shrink'
-    : '';
+  const pulseClass = alertPresentation.pulseClass;
 
   const statusDotClass = isDegraded
     ? 'warn'
@@ -284,15 +333,12 @@ export function HudContent({
           {/* 告警横幅：底部悬浮叠加展示，避免挤出第 3 条个股 */}
           {activeAlert && (
             <div
-              className={`hud-alert-banner hud-alert-banner-minimal no-drag ${activeAlert.direction === 'SURGE' ? 'surge' : 'shrink'}`}
+              className={`hud-alert-banner hud-alert-banner-minimal no-drag ${alertPresentation.bannerClass}`}
               onClick={() => onOpenDetail({ symbol: activeAlert.symbol, tab: 'alerts' })}
               title="点击查看异动事件流"
             >
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-                {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'}
-                {activeAlertBaselineTag ? ` · ${activeAlertBaselineTag}` : ''} (
-                {formatSignedPct(activeAlert.slope, 2)}/分 · {activeAlert.windowMultiple.toFixed(2)}x)
+                {alertPresentation.summaryText}
               </span>
               {activeAlert.muted && <span className="badge badge-compact badge-warn">静音</span>}
             </div>
@@ -589,15 +635,12 @@ export function HudContent({
         {/* 呼吸告警即时横幅 */}
         {activeAlert && (
           <div
-            className={`hud-alert-banner no-drag ${activeAlert.direction === 'SURGE' ? 'surge' : 'shrink'}`}
+            className={`hud-alert-banner no-drag ${alertPresentation.bannerClass}`}
             onClick={() => onOpenDetail({ symbol: activeAlert.symbol, tab: 'alerts' })}
             title="点击查看异动事件流"
           >
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-              {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'}
-              {activeAlertBaselineTag ? ` · ${activeAlertBaselineTag}` : ''} (
-              {formatSignedPct(activeAlert.slope, 2)}/分 · {activeAlert.windowMultiple.toFixed(2)}x)
+              {alertPresentation.summaryText}
             </span>
             {activeAlert.muted && <span className="badge badge-warn">静音</span>}
           </div>
@@ -730,7 +773,7 @@ export function HudView() {
       }, PULSE_DURATION_MS);
 
       // 仅由常驻 HUD 窗口统一发声，避免与详情浮层重复叠音；静音时不发声
-      void playAlertSound(payload.direction, payload.muted);
+      void playAlertSound(payload, payload.muted);
     });
 
     return () => {

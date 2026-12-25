@@ -44,6 +44,7 @@ import {
 } from '../../shared/seriesGuards';
 import type {
   AlertDispatchPayload,
+  AlertEventInput,
   AlertEventRow,
   IntradayBarRow,
   MarketDashboardState,
@@ -515,18 +516,7 @@ export class DayReplayEngine {
           : 'AFTERNOON_SESSION';
 
     const triggeredThisStep: AlertDispatchPayload[] = [];
-    const emitReplayAlert = (ev: {
-      symbol: string;
-      name: string;
-      tradeDate: string;
-      minuteIndex: number;
-      direction: 'SURGE' | 'SHRINK';
-      slope: number;
-      windowMultiple: number;
-      cumRatio: number;
-      message: string;
-      createdAt: number;
-    }) => {
+    const emitReplayAlert = (ev: AlertEventInput) => {
       const payload: AlertDispatchPayload = {
         ...ev,
         id: this.nextReplayAlertId--,
@@ -760,18 +750,7 @@ export class DayReplayEngine {
   private buildMarketTotalStep(
     minuteIndex: number | null,
     timestampMs: number,
-    emitReplayAlert: (ev: {
-      symbol: string;
-      name: string;
-      tradeDate: string;
-      minuteIndex: number;
-      direction: 'SURGE' | 'SHRINK';
-      slope: number;
-      windowMultiple: number;
-      cumRatio: number;
-      message: string;
-      createdAt: number;
-    }) => void
+    emitReplayAlert: (ev: AlertEventInput) => void
   ): MarketTotalState {
     const [shSym, szSym] = MARKET_TOTAL_COMPONENTS;
     const shTodayAll = this.todayBarsBySymbol.get(shSym) ?? [];
@@ -974,18 +953,7 @@ export class DayReplayEngine {
     minuteIndex: number | null;
     timestampMs: number;
     symbolOverride?: SymbolAlertOverride;
-    emitReplayAlert: (ev: {
-      symbol: string;
-      name: string;
-      tradeDate: string;
-      minuteIndex: number;
-      direction: 'SURGE' | 'SHRINK';
-      slope: number;
-      windowMultiple: number;
-      cumRatio: number;
-      message: string;
-      createdAt: number;
-    }) => void;
+    emitReplayAlert: (ev: AlertEventInput) => void;
   }): SymbolEnergySnapshot {
     const { symbol, name, minuteIndex, timestampMs } = params;
     const todayAll = this.todayBarsBySymbol.get(symbol) ?? [];

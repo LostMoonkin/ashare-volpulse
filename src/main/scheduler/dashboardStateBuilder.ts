@@ -2,6 +2,7 @@ import {
   AlertEngine,
   DEFAULT_BASELINE_MODE,
   DEFAULT_ENERGY_CONFIG,
+  ThresholdAlertEngine,
   aggregateMarketTotalAuction,
   aggregateMarketTotalSeries,
   aggregateMarketTotalSnapshot,
@@ -20,12 +21,15 @@ import {
   type MultiDayBaselineResult,
   type SymbolAlertOverride,
   type SymbolTurnoverSnapshot,
+  type ThresholdMarketObservation,
+  type ThresholdSymbolObservation,
 } from '../../core';
 import {
   MARKET_TOTAL_COMPONENTS,
   MARKET_TOTAL_SYMBOL,
   resolveDisplayedIndices,
   type CoreIndexSymbol,
+  type ManagedDisplayIndexSymbol,
   type OptionalIndexSymbol,
 } from '../../shared/constants';
 import {
@@ -34,19 +38,29 @@ import {
   resolveActiveCybScopeGroup,
   toAggregatorBars,
 } from '../../shared/seriesGuards';
+import {
+  DEFAULT_MARKET_THRESHOLD_RULES,
+  sanitizeIndexThresholdRules,
+  sanitizeMarketThresholdRules,
+} from '../../shared/thresholdRules';
 import type {
   AlertEventInput,
   CalendarSource,
   CollectorMode,
   CollectorStatus,
+  ManagedIndexThresholdMap,
   MarketDashboardState,
+  MarketThresholdRules,
   MarketTotalState,
   ProviderId,
   SymbolEnergySnapshot,
   WatchlistItemRow,
 } from '../../shared/types';
 import type { AppDatabase } from '../storage/database';
-import { parseWatchlistAlertOverride } from '../storage/watchlistService';
+import {
+  parseWatchlistAlertOverride,
+  parseWatchlistThresholdRules,
+} from '../storage/watchlistService';
 import {
   MAX_RECENT_ALERTS,
   MORNING_BARS,
@@ -72,6 +86,8 @@ export interface DashboardStateBuilderOptions {
   baselineMode?: BaselineMode;
   energyConfig?: Partial<EnergyEngineConfig>;
   alertConfig?: Partial<AlertRuleConfig>;
+  marketThresholds?: MarketThresholdRules;
+  indexThresholds?: ManagedIndexThresholdMap;
   isStopped: () => boolean;
   onAlertTriggered?: (event: AlertEventInput) => void;
 }
@@ -115,8 +131,12 @@ export class DashboardStateBuilder {
   private readonly onAlertTriggered?: (event: AlertEventInput) => void;
 
   private readonly alertEngine: AlertEngine;
+  private readonly thresholdAlertEngine = new ThresholdAlertEngine();
+  private hydratedTradeDate: string | null = null;
   private baselineMode: BaselineMode;
   private energyConfig: EnergyEngineConfig;
+  private marketThresholds: MarketThresholdRules;
+  private indexThresholds: ManagedIndexThresholdMap;
   private readonly recentAlerts: AlertEventInput[] = [];
 
   constructor(options: DashboardStateBuilderOptions) {
@@ -138,10 +158,23 @@ export class DashboardStateBuilder {
         : {}),
       ...(options.alertConfig ?? {}),
     });
+    this.marketThresholds = sanitizeMarketThresholdRules(
+      options.marketThresholds,
+      DEFAULT_MARKET_THRESHOLD_RULES
+    );
+    this.indexThresholds = sanitizeIndexThresholdRules(options.indexThresholds, {});
   }
 
   updateBaselineMode(mode: BaselineMode): void {
     this.baselineMode = mode;
+  }
+
+  updateMarketThresholds(next: MarketThresholdRules | null | undefined): void {
+    this.marketThresholds = sanitizeMarketThresholdRules(next, DEFAULT_MARKET_THRESHOLD_RULES);
+  }
+
+  updateIndexThresholds(next: ManagedIndexThresholdMap | null | undefined): void {
+    this.indexThresholds = sanitizeIndexThresholdRules(next, {});
   }
 
   updateEnergyConfig(next: Partial<EnergyEngineConfig>): void {
@@ -166,7 +199,18 @@ export class DashboardStateBuilder {
 
   resetAlertContextForDate(displayDate: string | null): void {
     this.alertEngine.resetCooldowns();
+    this.hydrateThresholdEngineForDate(displayDate);
     this.loadRecentAlertsFromDb(displayDate);
+  }
+
+  private hydrateThresholdEngineForDate(displayDate: string | null): void {
+    this.hydratedTradeDate = displayDate;
+    if (!displayDate || this.isStopped()) {
+      this.thresholdAlertEngine.resetForTradeDate(displayDate, []);
+      return;
+    }
+    const hydratedKeys = this.db.getTriggeredRuleKeys(displayDate);
+    this.thresholdAlertEngine.resetForTradeDate(displayDate, hydratedKeys);
   }
 
   buildStoppedFallbackState(
@@ -241,12 +285,8 @@ export class DashboardStateBuilder {
     const currentElapsedSec = getElapsedSecondsInMinute(ctx.nowMs) ?? 60;
 
     // 1. 计算沪深两市总成交额（严格使用 000001.SH + 399106.SZ）
-    const marketTotal = this.buildMarketTotalState(
-      ctx,
-      currentMinuteIndex,
-      currentElapsedSec,
-      stale
-    );
+    const { state: marketTotal, thresholdObservation: marketThresholdObservation } =
+      this.buildMarketTotalState(ctx, currentMinuteIndex, currentElapsedSec, stale);
     if (marketTotal.degraded) {
       degradedReasons.push(`MARKET_TOTAL_${marketTotal.degradedReason ?? 'DEGRADED'}`);
     }
@@ -257,8 +297,10 @@ export class DashboardStateBuilder {
       ctx.enabledCoreIndices
     );
     const displayedIndexSet = new Set(displayedIndices.map((meta) => meta.symbol));
-    const indices = displayedIndices.map((meta) =>
-      this.buildSymbolState({
+    const thresholdSymbolObservations: ThresholdSymbolObservation[] = [];
+
+    const indices = displayedIndices.map((meta) => {
+      const symbolState = this.buildSymbolState({
         ctx,
         symbol: meta.symbol,
         name: meta.name,
@@ -269,24 +311,92 @@ export class DashboardStateBuilder {
         currentMinuteIndex,
         currentElapsedSec,
         globalStale: stale,
-      })
-    );
+      });
+      const indexRule = this.indexThresholds[meta.symbol as ManagedDisplayIndexSymbol];
+      if (indexRule) {
+        const snap = symbolState.quote;
+        const snapshotValid =
+          ctx.mode === 'LIVE' &&
+          snap !== null &&
+          (!ctx.displayTradeDate || snap.tradeDate === ctx.displayTradeDate);
+        thresholdSymbolObservations.push({
+          symbol: symbolState.symbol,
+          name: symbolState.name,
+          alertEnabled: indexRule.enabled !== false,
+          snapshotValid,
+          price: snap?.price ?? null,
+          prevClose: snap?.prevClose ?? null,
+          changePct: snap?.changePct ?? null,
+          minuteIndex:
+            snap !== null
+              ? (resolveSnapshotMinute(snap.timestampMs)?.minuteIndex ?? currentMinuteIndex)
+              : currentMinuteIndex,
+          rules: indexRule,
+        });
+      }
+      return symbolState;
+    });
 
     // 3. 计算用户自选股（若历史库存在已开启为展示指数的同代码，去重避免重复渲染与告警）
     const watchlist = ctx.watchlistItems
       .filter((item) => !displayedIndexSet.has(item.symbol.trim().toUpperCase()))
-      .map((item) =>
-        this.buildSymbolState({
+      .map((item) => {
+        const normalizedSym = item.symbol.trim().toUpperCase();
+        const symbolState = this.buildSymbolState({
           ctx,
-          symbol: item.symbol.trim().toUpperCase(),
+          symbol: normalizedSym,
           name: item.name,
           isIndex: false,
           symbolOverride: parseWatchlistAlertOverride(item),
           currentMinuteIndex,
           currentElapsedSec,
           globalStale: stale,
-        })
-      );
+        });
+        const stockRules = parseWatchlistThresholdRules(item);
+        if (stockRules) {
+          const snap = symbolState.quote;
+          const snapshotValid =
+            ctx.mode === 'LIVE' &&
+            snap !== null &&
+            (!ctx.displayTradeDate || snap.tradeDate === ctx.displayTradeDate);
+          thresholdSymbolObservations.push({
+            symbol: symbolState.symbol,
+            name: symbolState.name,
+            alertEnabled: item.alertEnabled,
+            snapshotValid,
+            price: snap?.price ?? null,
+            prevClose: snap?.prevClose ?? null,
+            changePct: snap?.changePct ?? null,
+            minuteIndex:
+              snap !== null
+                ? (resolveSnapshotMinute(snap.timestampMs)?.minuteIndex ?? currentMinuteIndex)
+                : currentMinuteIndex,
+            rules: stockRules,
+          });
+        }
+        return symbolState;
+      });
+
+    // 4. 评估阈值提醒（两市成交额里程碑/预测 + 已展示受管指数与自选股价格/涨跌幅）
+    // 严格独立于顶层 status.degraded（避免无 API Key 的 calendarDegraded 拦截提醒）
+    if (ctx.displayTradeDate && this.hydratedTradeDate !== ctx.displayTradeDate) {
+      this.hydrateThresholdEngineForDate(ctx.displayTradeDate);
+    }
+    const thresholdResult = this.thresholdAlertEngine.evaluate({
+      mode: ctx.mode,
+      phase: ctx.phase,
+      tradeDate: ctx.displayTradeDate,
+      timestampMs: ctx.nowMs,
+      globalAlertsEnabled: this.alertEngine.getGlobalConfig().enabled,
+      globalStale: stale,
+      currentMinuteIndex,
+      marketRules: this.marketThresholds,
+      marketObservation: marketThresholdObservation,
+      symbols: thresholdSymbolObservations,
+    });
+    for (const event of thresholdResult.triggeredEvents) {
+      this.recordAndDispatchAlert(event);
+    }
 
     const status: CollectorStatus = {
       mode: ctx.mode,
@@ -329,10 +439,13 @@ export class DashboardStateBuilder {
         name: row.name,
         tradeDate: row.tradeDate,
         minuteIndex: row.minuteIndex,
+        eventType: row.eventType,
         direction: row.direction,
         slope: row.slope,
         windowMultiple: row.windowMultiple,
         cumRatio: row.cumRatio,
+        ruleKey: row.ruleKey,
+        thresholdMeta: row.thresholdMeta,
         message: row.message,
         createdAt: row.createdAt,
       });
@@ -387,7 +500,7 @@ export class DashboardStateBuilder {
     currentMinuteIndex: number | null,
     currentElapsedSec: number,
     globalStale: boolean
-  ): MarketTotalState {
+  ): { state: MarketTotalState; thresholdObservation: ThresholdMarketObservation } {
     const [shSym, szSym] = MARKET_TOTAL_COMPONENTS;
     const shTodayBars = this.store.todayBars.get(shSym) ?? [];
     const szTodayBars = this.store.todayBars.get(szSym) ?? [];
@@ -434,6 +547,7 @@ export class DashboardStateBuilder {
     let degraded = false;
     let degradedReason: string | null = null;
     let alertDegraded = globalStale;
+    let marketSnapshotValid = false;
     let evalMinuteIndex: number | null = null;
     let evalElapsedSec = 60;
 
@@ -474,6 +588,11 @@ export class DashboardStateBuilder {
         degraded = true;
         degradedReason = aggSnap.reason;
         alertDegraded = true;
+      } else if (
+        cumTurnover !== null &&
+        (!ctx.displayTradeDate || aggSnap.tradeDate === ctx.displayTradeDate)
+      ) {
+        marketSnapshotValid = true;
       }
 
       if (
@@ -569,7 +688,7 @@ export class DashboardStateBuilder {
       });
     }
 
-    return {
+    const state: MarketTotalState = {
       symbol: MARKET_TOTAL_SYMBOL,
       name: '沪深两市',
       tradeDate: ctx.displayTradeDate,
@@ -607,6 +726,16 @@ export class DashboardStateBuilder {
       },
       degraded,
       degradedReason,
+    };
+
+    return {
+      state,
+      thresholdObservation: {
+        snapshotValid: marketSnapshotValid,
+        cumTurnover,
+        predictedFullDayTurnover: metrics?.predictedFullDayTurnover ?? null,
+        minuteIndex: evalMinuteIndex,
+      },
     };
   }
 
@@ -789,11 +918,14 @@ export class DashboardStateBuilder {
   }): void {
     const res = this.alertEngine.evaluate(params);
     if (!res.triggered || !res.event) return;
+    this.recordAndDispatchAlert(res.event);
+  }
 
-    this.recentAlerts.unshift(res.event);
+  private recordAndDispatchAlert(event: AlertEventInput): void {
+    this.recentAlerts.unshift(event);
     if (this.recentAlerts.length > MAX_RECENT_ALERTS) {
       this.recentAlerts.length = MAX_RECENT_ALERTS;
     }
-    this.onAlertTriggered?.(res.event);
+    this.onAlertTriggered?.(event);
   }
 }

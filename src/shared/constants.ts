@@ -92,6 +92,29 @@ export const OPTIONAL_INDEX_SYMBOLS = [
 
 export type OptionalIndexSymbol = (typeof OPTIONAL_INDEX_SYMBOLS)[number];
 
+/** 可在设置页独立展示与配置阈值提醒的受管指数元数据（核心 4 只 + 可选 4 只） */
+export const MANAGED_DISPLAY_INDICES: readonly CoreIndexMeta[] = [
+  ...CORE_INDICES,
+  ...OPTIONAL_INDICES,
+] as const;
+
+export const MANAGED_DISPLAY_INDEX_SYMBOLS = [
+  ...CORE_INDEX_SYMBOLS,
+  ...OPTIONAL_INDEX_SYMBOLS,
+] as const;
+
+export type ManagedDisplayIndexSymbol = (typeof MANAGED_DISPLAY_INDEX_SYMBOLS)[number];
+
+/** 阈值提醒配置与校验边界常量 */
+export const YI_IN_CNY = 1e8;
+export const MAX_MARKET_MILESTONES = 20;
+export const MAX_THRESHOLD_AMOUNT_YI = 1_000_000;
+export const MAX_THRESHOLD_PRICE = 1_000_000;
+export const MAX_THRESHOLD_PRICE_DECIMALS = 4;
+export const MAX_THRESHOLD_CHANGE_PCT = 100;
+/** 两市全天预测成交额阈值规则解禁分钟索引（minuteIndex = 30 对应 10:00） */
+export const PREDICTED_THRESHOLD_UNLOCK_MINUTE_INDEX = 30;
+
 /** 盘中行情采集默认必拉取的 5 只基础指数（含深证综指用于两市总成交额聚合） */
 export const MONITORED_INDEX_SYMBOLS = [
   '000001.SH',

@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { DEFAULT_ALERT_CONFIG } from '../../../core/alertEngine';
 import { MONITORED_INDEX_SYMBOLS, OPTIONAL_INDEX_SYMBOLS } from '../../../shared/constants';
+import {
+  parseOptionalChangePctAboveInput,
+  parseOptionalChangePctBelowInput,
+  parseOptionalPriceInput,
+} from '../../../shared/thresholdRules';
 import type {
   AlertMatchModeType,
   MarketDashboardState,
@@ -56,7 +61,7 @@ function formatSourceLabel(source: string): string {
   }
 }
 
-interface ThresholdDraft {
+export interface ThresholdDraft {
   symbol: string;
   name: string;
   slopeWindow: '' | '3' | '5' | '10';
@@ -66,6 +71,78 @@ interface ThresholdDraft {
   shrinkMultipleThreshold: string;
   matchMode: '' | AlertMatchModeType;
   cooldownMinutes: string;
+  priceAbove: string;
+  priceBelow: string;
+  changePctAbove: string;
+  changePctBelow: string;
+}
+
+export type WatchlistDraftValidationResult =
+  | { ok: true; payload: WatchlistThresholdOverride | null }
+  | { ok: false; error: string };
+
+/** 校验单股自定义阈值弹窗输入并构造持久化覆写载荷（非法价格/涨跌幅/非数字一律拒绝） */
+export function validateAndBuildWatchlistThresholdPayload(
+  draft: ThresholdDraft
+): WatchlistDraftValidationResult {
+  const override: WatchlistThresholdOverride = {};
+
+  if (draft.slopeWindow) {
+    override.slopeWindow = Number(draft.slopeWindow) as SlopeWindowOption;
+  }
+
+  const parseSlopeNum = (raw: string): number | undefined | 'INVALID' => {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : 'INVALID';
+  };
+
+  const surgeSlope = parseSlopeNum(draft.surgeSlopeThreshold);
+  if (surgeSlope === 'INVALID') return { ok: false, error: '急放斜率阈值须为有效数字' };
+  if (surgeSlope !== undefined) override.surgeSlopeThreshold = surgeSlope;
+
+  const surgeMult = parseSlopeNum(draft.surgeMultipleThreshold);
+  if (surgeMult === 'INVALID') return { ok: false, error: '急放区间倍数须为有效数字' };
+  if (surgeMult !== undefined) override.surgeMultipleThreshold = surgeMult;
+
+  const shrinkSlope = parseSlopeNum(draft.shrinkSlopeThreshold);
+  if (shrinkSlope === 'INVALID') return { ok: false, error: '急缩斜率阈值须为有效数字' };
+  if (shrinkSlope !== undefined) override.shrinkSlopeThreshold = shrinkSlope;
+
+  const shrinkMult = parseSlopeNum(draft.shrinkMultipleThreshold);
+  if (shrinkMult === 'INVALID') return { ok: false, error: '急缩区间倍数须为有效数字' };
+  if (shrinkMult !== undefined) override.shrinkMultipleThreshold = shrinkMult;
+
+  if (draft.matchMode) {
+    override.matchMode = draft.matchMode;
+  }
+
+  const cooldown = parseSlopeNum(draft.cooldownMinutes);
+  if (cooldown === 'INVALID') return { ok: false, error: '冷却时长须为有效数字' };
+  if (cooldown !== undefined) override.cooldownMinutes = cooldown;
+
+  // 价格与涨跌幅阈值提醒（价格保留最多 4 位小数兼容 ETF/LOF，严格拒绝 0 / 负数 / 非数字 / 越界）
+  const pAbove = parseOptionalPriceInput(draft.priceAbove, '价格上破');
+  if (!pAbove.ok) return { ok: false, error: pAbove.error! };
+  if (pAbove.value !== undefined) override.priceAbove = pAbove.value;
+
+  const pBelow = parseOptionalPriceInput(draft.priceBelow, '价格下破');
+  if (!pBelow.ok) return { ok: false, error: pBelow.error! };
+  if (pBelow.value !== undefined) override.priceBelow = pBelow.value;
+
+  const pctAbove = parseOptionalChangePctAboveInput(draft.changePctAbove, '涨幅达到');
+  if (!pctAbove.ok) return { ok: false, error: pctAbove.error! };
+  if (pctAbove.value !== undefined) override.changePctAbove = pctAbove.value;
+
+  const pctBelow = parseOptionalChangePctBelowInput(draft.changePctBelow, '跌幅达到');
+  if (!pctBelow.ok) return { ok: false, error: pctBelow.error! };
+  if (pctBelow.value !== undefined) override.changePctBelow = pctBelow.value;
+
+  return {
+    ok: true,
+    payload: Object.keys(override).length > 0 ? override : null,
+  };
 }
 
 export function WatchlistPanel({
@@ -83,6 +160,7 @@ export function WatchlistPanel({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [draggingSymbol, setDraggingSymbol] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState<ThresholdDraft | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchReqIdRef = useRef<number>(0);
 
@@ -224,6 +302,7 @@ export function WatchlistPanel({
 
   const openThresholdModal = (row: WatchlistItemRow) => {
     const ov = parseOverride(row.customThresholdsJson);
+    setModalError(null);
     setEditingDraft({
       symbol: row.symbol,
       name: row.name,
@@ -238,50 +317,38 @@ export function WatchlistPanel({
         ov.shrinkMultipleThreshold !== undefined ? String(ov.shrinkMultipleThreshold) : '',
       matchMode: ov.matchMode ?? '',
       cooldownMinutes: ov.cooldownMinutes !== undefined ? String(ov.cooldownMinutes) : '',
+      priceAbove: ov.priceAbove !== undefined ? String(ov.priceAbove) : '',
+      priceBelow: ov.priceBelow !== undefined ? String(ov.priceBelow) : '',
+      changePctAbove: ov.changePctAbove !== undefined ? String(ov.changePctAbove) : '',
+      changePctBelow: ov.changePctBelow !== undefined ? String(ov.changePctBelow) : '',
     });
   };
 
   const saveThresholdModal = async () => {
     if (!editingDraft) return;
-    const override: WatchlistThresholdOverride = {};
-    if (editingDraft.slopeWindow) {
-      override.slopeWindow = Number(editingDraft.slopeWindow) as SlopeWindowOption;
-    }
-    if (editingDraft.surgeSlopeThreshold.trim()) {
-      override.surgeSlopeThreshold = Number(editingDraft.surgeSlopeThreshold);
-    }
-    if (editingDraft.surgeMultipleThreshold.trim()) {
-      override.surgeMultipleThreshold = Number(editingDraft.surgeMultipleThreshold);
-    }
-    if (editingDraft.shrinkSlopeThreshold.trim()) {
-      override.shrinkSlopeThreshold = Number(editingDraft.shrinkSlopeThreshold);
-    }
-    if (editingDraft.shrinkMultipleThreshold.trim()) {
-      override.shrinkMultipleThreshold = Number(editingDraft.shrinkMultipleThreshold);
-    }
-    if (editingDraft.matchMode) {
-      override.matchMode = editingDraft.matchMode;
-    }
-    if (editingDraft.cooldownMinutes.trim()) {
-      override.cooldownMinutes = Number(editingDraft.cooldownMinutes);
+    const validated = validateAndBuildWatchlistThresholdPayload(editingDraft);
+    if (!validated.ok) {
+      setModalError(validated.error);
+      return;
     }
 
-    const payload = Object.keys(override).length > 0 ? override : null;
+    setModalError(null);
     setErrorMsg(null);
     try {
       const next = await window.api.updateWatchlistItem({
         symbol: editingDraft.symbol,
-        customThresholds: payload,
+        customThresholds: validated.payload,
       });
       onWatchlistChanged(next);
       setEditingDraft(null);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setModalError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const resetThresholdsToGlobal = async () => {
     if (!editingDraft) return;
+    setModalError(null);
     setErrorMsg(null);
     try {
       const next = await window.api.updateWatchlistItem({
@@ -291,7 +358,7 @@ export function WatchlistPanel({
       onWatchlistChanged(next);
       setEditingDraft(null);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setModalError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -426,7 +493,7 @@ export function WatchlistPanel({
                     <span className={`badge badge-compact badge-${badge.tone}`}>{badge.label}</span>
                   </div>
                   <div className="wl-col-actions">
-                    <label className="inline-check" title="单股急放/急缩告警开关">
+                    <label className="inline-check" title="单股急放/急缩与价格/涨跌幅提醒开关">
                       <input
                         type="checkbox"
                         checked={row.alertEnabled}
@@ -480,12 +547,86 @@ export function WatchlistPanel({
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 className="panel-title">
               <span>
-                单股告警阈值覆写 · {editingDraft.name} ({editingDraft.symbol})
+                单股提醒阈值配置 · {editingDraft.name} ({editingDraft.symbol})
               </span>
               <button type="button" className="icon-btn" onClick={() => setEditingDraft(null)}>
                 ×
               </button>
             </h3>
+            {modalError && (
+              <div className="modal-error-banner" role="alert" style={{ marginBottom: '10px' }}>
+                ⚠ {modalError}
+              </div>
+            )}
+
+            <div className="modal-section-title">价格与涨跌幅提醒（留空不启用，当日每条规则最多触发一次）</div>
+            <div className="modal-form-grid" style={{ marginBottom: '12px' }}>
+              <label className="form-field">
+                <span>价格上破（最多 4 位小数）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="价格上破"
+                  className="text-input"
+                  placeholder="留空不启用（ETF 支持 3 位如 3.856）"
+                  value={editingDraft.priceAbove}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, priceAbove: e.target.value });
+                  }}
+                />
+              </label>
+
+              <label className="form-field">
+                <span>价格下破（最多 4 位小数）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="价格下破"
+                  className="text-input"
+                  placeholder="留空不启用（如 1480 或 0.622）"
+                  value={editingDraft.priceBelow}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, priceBelow: e.target.value });
+                  }}
+                />
+              </label>
+
+              <label className="form-field">
+                <span>涨幅达到 (+X%)</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="涨幅达到"
+                  className="text-input"
+                  placeholder="正数，如 3.5（留空不启用）"
+                  value={editingDraft.changePctAbove}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, changePctAbove: e.target.value });
+                  }}
+                />
+              </label>
+
+              <label className="form-field">
+                <span>跌幅达到 (-Y%)</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="跌幅达到"
+                  className="text-input"
+                  placeholder="负数，如 -3.5（留空不启用）"
+                  value={editingDraft.changePctBelow}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, changePctBelow: e.target.value });
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="modal-section-title">急放 / 急缩量能参数覆写</div>
             <div className="setting-desc" style={{ marginBottom: '10px' }}>
               留空表示沿用全局默认设置（当前全局：窗口 {globalConfig?.slopeWindow ?? 5} 分钟，急放{' '}
               +{globalConfig?.surgeSlopeThreshold ?? 3.0}%/分 & {globalConfig?.surgeMultipleThreshold ?? 1.5}x，急缩{' '}

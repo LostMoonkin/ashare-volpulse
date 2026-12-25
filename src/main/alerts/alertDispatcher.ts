@@ -1,5 +1,10 @@
 import { Notification } from 'electron';
 import { extractAlertBaselineTag } from '../../core/baselineEngine';
+import {
+  getThresholdCategoryLabel,
+  getThresholdRuleActionLabel,
+  isThresholdAlertEventType,
+} from '../../core/thresholdAlertEngine';
 import { getShanghaiParts, timestampToMinuteIndex } from '../../core/tradingClock';
 import {
   MARKET_TOTAL_SYMBOL,
@@ -49,21 +54,59 @@ export function buildAlertNotification(
   event: AlertEventInput,
   isSimulated: boolean
 ): Omit<NativeNotificationRequest, 'silent'> {
+  const simSuffix = isSimulated ? '（测试演练，非实盘信号）' : '';
+
+  if (isThresholdAlertEventType(event.eventType)) {
+    const ruleType = event.eventType;
+    const categoryLabel = getThresholdCategoryLabel(ruleType);
+    const actionLabel = getThresholdRuleActionLabel(ruleType);
+    const icon =
+      ruleType === 'MARKET_MILESTONE'
+        ? '🎯 '
+        : ruleType === 'MARKET_PREDICT_ABOVE' || ruleType === 'MARKET_PREDICT_BELOW'
+          ? '🔮 '
+          : ruleType === 'PRICE_ABOVE' || ruleType === 'CHANGE_PCT_ABOVE'
+            ? '📈 '
+            : '📉 ';
+    const prefix = isSimulated ? '【模拟测试】' : icon;
+    const titleLabel =
+      ruleType === 'MARKET_MILESTONE' ? `${categoryLabel}提醒` : `${categoryLabel} · ${actionLabel}`;
+    const title = `${prefix}${titleLabel} · ${event.name}`;
+    return {
+      title,
+      body: `${event.message}${simSuffix}`,
+      symbol: event.symbol,
+    };
+  }
+
   const dirLabel = event.direction === 'SURGE' ? '快速放量' : '快速缩量';
   const prefix = isSimulated ? '【模拟测试】' : event.direction === 'SURGE' ? '⚡ ' : '📉 ';
   const baselineTag = extractAlertBaselineTag(event.message);
   const baselineSuffix = baselineTag ? `（${baselineTag}）` : '';
   const title = `${prefix}${dirLabel} · ${event.name}${baselineSuffix}`;
 
-  const slopeText = `${formatSignedPct(event.slope, 2)}/分`;
-  const multipleText = `${event.windowMultiple.toFixed(2)}x`;
-  const ratioText = formatSignedPct(event.cumRatio * 100, 1);
-  const simSuffix = isSimulated ? '（测试演练，非实盘信号）' : '';
+  if (
+    typeof event.slope === 'number' &&
+    Number.isFinite(event.slope) &&
+    typeof event.windowMultiple === 'number' &&
+    Number.isFinite(event.windowMultiple) &&
+    typeof event.cumRatio === 'number' &&
+    Number.isFinite(event.cumRatio)
+  ) {
+    const slopeText = `${formatSignedPct(event.slope, 2)}/分`;
+    const multipleText = `${event.windowMultiple.toFixed(2)}x`;
+    const ratioText = formatSignedPct(event.cumRatio * 100, 1);
+    const body = `斜率 ${slopeText} · 区间倍数 ${multipleText} · 同比 ${ratioText}${simSuffix}`;
+    return {
+      title,
+      body,
+      symbol: event.symbol,
+    };
+  }
 
-  const body = `斜率 ${slopeText} · 区间倍数 ${multipleText} · 同比 ${ratioText}${simSuffix}`;
   return {
     title,
-    body,
+    body: `${event.message}${simSuffix}`,
     symbol: event.symbol,
   };
 }
@@ -185,10 +228,13 @@ export class AlertDispatcher {
       name,
       tradeDate: shanghai.dateStr,
       minuteIndex,
+      eventType: 'VOLUME_SLOPE',
       direction,
       slope,
       windowMultiple,
       cumRatio,
+      ruleKey: null,
+      thresholdMeta: null,
       message: `${SIMULATED_ALERT_PREFIX} ${name} 触发${dirLabel}演练（斜率 ${formatSignedPct(slope, 2)}/分，区间 ${windowMultiple.toFixed(2)}x）`,
       createdAt: nowMs,
     };

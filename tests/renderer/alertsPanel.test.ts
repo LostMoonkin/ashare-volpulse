@@ -1,7 +1,11 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { AlertsPanel, type AlertsPanelProps } from '../../src/renderer/src/detail/AlertsPanel';
+import {
+  AlertsPanel,
+  matchesAlertTypeFilter,
+  type AlertsPanelProps,
+} from '../../src/renderer/src/detail/AlertsPanel';
 import type { AlertEventRow } from '../../src/shared/types';
 
 function makeAlert(overrides: Partial<AlertEventRow> & { id: number }): AlertEventRow {
@@ -73,5 +77,105 @@ describe('AlertsPanel read/unread UI', () => {
     expect(html).toMatch(/disabled=""[^>]*>全部已读</);
     expect(html).not.toContain('unread-dot');
     expect(html).not.toContain('>标为已读<');
+  });
+
+  it('renders polymorphic threshold alerts with null slope/multiple safely and displays category badges and filters', () => {
+    const mixedAlerts: AlertEventRow[] = [
+      makeAlert({ id: 1, eventType: 'VOLUME_SLOPE', direction: 'SURGE' }),
+      makeAlert({
+        id: 2,
+        symbol: 'MARKET_TOTAL',
+        name: '沪深两市',
+        eventType: 'MARKET_MILESTONE',
+        direction: null,
+        slope: null,
+        windowMultiple: null,
+        cumRatio: null,
+        ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+        thresholdMeta: {
+          ruleType: 'MARKET_MILESTONE',
+          thresholdValue: 1e12,
+          actualValue: 1.005e12,
+          unit: 'CNY',
+          tone: 'up',
+        },
+        message: '沪深两市累计成交额突破 10000 亿（当前 10050 亿）',
+      }),
+      makeAlert({
+        id: 3,
+        symbol: 'MARKET_TOTAL',
+        name: '沪深两市',
+        eventType: 'MARKET_PREDICT_BELOW',
+        direction: null,
+        slope: null,
+        windowMultiple: null,
+        cumRatio: null,
+        ruleKey: 'MARKET_TOTAL:MARKET_PREDICT_BELOW:8500',
+        thresholdMeta: {
+          ruleType: 'MARKET_PREDICT_BELOW',
+          thresholdValue: 8500e8,
+          actualValue: 8200e8,
+          unit: 'CNY',
+          tone: 'down',
+        },
+        message: '沪深两市全天预测成交额低于 8500 亿（当前预测 8200 亿）',
+      }),
+      makeAlert({
+        id: 4,
+        symbol: '588170.SH',
+        name: '科创半导体ETF',
+        eventType: 'PRICE_ABOVE',
+        direction: null,
+        slope: null,
+        windowMultiple: null,
+        cumRatio: null,
+        ruleKey: '588170.SH:PRICE_ABOVE:3.856',
+        thresholdMeta: {
+          ruleType: 'PRICE_ABOVE',
+          thresholdValue: 3.856,
+          actualValue: 3.86,
+          unit: 'PRICE',
+          tone: 'up',
+        },
+        message: '科创半导体ETF价格上破 3.856（当前 3.860）',
+      }),
+      makeAlert({
+        id: 5,
+        symbol: '000001.SH',
+        name: '上证指数',
+        eventType: 'CHANGE_PCT_BELOW',
+        direction: null,
+        slope: null,
+        windowMultiple: null,
+        cumRatio: null,
+        ruleKey: '000001.SH:CHANGE_PCT_BELOW:-1.5',
+        thresholdMeta: {
+          ruleType: 'CHANGE_PCT_BELOW',
+          thresholdValue: -1.5,
+          actualValue: -1.62,
+          unit: 'PCT',
+          tone: 'down',
+        },
+        message: '上证指数跌幅达到 -1.50%（当前 -1.62%）',
+      }),
+    ];
+
+    const html = renderPanel({ alerts: mixedAlerts });
+    expect(html).toContain('>里程碑</span>');
+    expect(html).toContain('>预测</span>');
+    expect(html).toContain('>价格</span>');
+    expect(html).toContain('>涨跌幅</span>');
+    expect(html).toContain('alert-row clickable threshold-up unread');
+    expect(html).toContain('alert-row clickable threshold-down unread');
+    expect(html).toContain('3.856');
+    expect(html).toContain('10000 亿');
+
+    // 筛选逻辑精确覆盖各类事件
+    expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'ALL'))).toHaveLength(5);
+    expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'SURGE')).map((a) => a.id)).toEqual([1]);
+    expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'MILESTONE')).map((a) => a.id)).toEqual([2]);
+    expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'PREDICT')).map((a) => a.id)).toEqual([3]);
+    expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'PRICE')).map((a) => a.id)).toEqual([4]);
+    expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'CHANGE_PCT')).map((a) => a.id)).toEqual([5]);
   });
 });

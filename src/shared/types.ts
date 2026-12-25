@@ -1,6 +1,7 @@
 import type {
   CoreIndexSymbol,
   IndexScopeBadge,
+  ManagedDisplayIndexSymbol,
   OptionalIndexSymbol,
   ReplaySpeedMultiplier,
 } from './constants';
@@ -10,6 +11,65 @@ import type {
  */
 
 export type AlertDirection = 'SURGE' | 'SHRINK';
+
+/** 阈值提醒规则细分类型 */
+export type ThresholdAlertRuleType =
+  | 'MARKET_MILESTONE'
+  | 'MARKET_PREDICT_ABOVE'
+  | 'MARKET_PREDICT_BELOW'
+  | 'PRICE_ABOVE'
+  | 'PRICE_BELOW'
+  | 'CHANGE_PCT_ABOVE'
+  | 'CHANGE_PCT_BELOW';
+
+/** 多态告警事件类型：急放/急缩（VOLUME_SLOPE）与各类阈值提醒 */
+export type AlertEventType = 'VOLUME_SLOPE' | ThresholdAlertRuleType;
+
+/** 阈值提醒视觉方向（up=暖红/琥珀高亮，down=绿色高亮） */
+export type ThresholdAlertTone = 'up' | 'down';
+
+/** 阈值提醒结构化元信息（序列化存入 alert_events.threshold_meta_json） */
+export interface ThresholdAlertMeta {
+  ruleType: ThresholdAlertRuleType;
+  /** 设定阈值（金额统一人民币元、价格为元/点、涨跌幅为百分比数值如 3.5 / -3.5） */
+  thresholdValue: number;
+  /** 触发时刻的实际观测值（单位同 thresholdValue） */
+  actualValue: number;
+  unit: 'CNY' | 'PRICE' | 'PCT';
+  tone: ThresholdAlertTone;
+}
+
+/** 两市总成交额阈值提醒规则（界面亿元输入、内部换算人民币元比较） */
+export interface MarketThresholdRules {
+  /** 累计成交额里程碑档位（亿元，自动去重升序，最多 20 档，单档 (0, 1_000_000]） */
+  turnoverMilestonesYi: number[];
+  /** 全天预测成交额高于 X 亿（留空/null 表示不启用） */
+  predictedAboveYi: number | null;
+  /** 全天预测成交额低于 Y 亿（留空/null 表示不启用） */
+  predictedBelowYi: number | null;
+}
+
+/** 单标的（受管指数 / 自选股）价格与涨跌幅阈值提醒规则 */
+export interface SymbolThresholdRules {
+  /** 价格上破（元/点，保留最多 4 位小数） */
+  priceAbove?: number;
+  /** 价格下破（元/点，保留最多 4 位小数） */
+  priceBelow?: number;
+  /** 涨幅达到 +X%（正数，(0, 100]） */
+  changePctAbove?: number;
+  /** 跌幅达到 -Y%（负数，[-100, 0)） */
+  changePctBelow?: number;
+}
+
+/** 受管指数独立阈值提醒规则（存储在 MonitorConfig.indexThresholds） */
+export interface ManagedIndexThresholdRule extends SymbolThresholdRules {
+  /** 单指数阈值提醒开关（缺省为 true；留空所有阈值时等价停用） */
+  enabled?: boolean;
+}
+
+export type ManagedIndexThresholdMap = Partial<
+  Record<ManagedDisplayIndexSymbol, ManagedIndexThresholdRule>
+>;
 
 export type ProviderId = 'tencent' | 'sina' | 'eastmoney' | 'hithink';
 
@@ -281,16 +341,26 @@ export interface WatchlistItemRow {
   customThresholdsJson: string | null;
 }
 
-/** alert_events 表记录（写入时不含 id，读取时包含自增 id） */
+/** alert_events 表记录（写入时不含 id，读取时包含自增 id；支持多态急缩放与阈值提醒事件） */
 export interface AlertEventInput {
   symbol: string;
   name: string;
   tradeDate: string;
   minuteIndex: number;
-  direction: AlertDirection;
-  slope: number;
-  windowMultiple: number;
-  cumRatio: number;
+  /** 事件类型（缺省视为 VOLUME_SLOPE，以兼容历史构造方） */
+  eventType?: AlertEventType;
+  /** 仅急放/急缩事件具备方向；阈值提醒事件为 null */
+  direction: AlertDirection | null;
+  /** 仅急放/急缩事件具备斜率；阈值提醒事件为 null */
+  slope: number | null;
+  /** 仅急放/急缩事件具备区间倍数；阈值提醒事件为 null */
+  windowMultiple: number | null;
+  /** 仅急放/急缩事件具备累计同比；阈值提醒事件为 null */
+  cumRatio: number | null;
+  /** 阈值提醒的确定性规则键（用于当日一次与盘中重启水合）；急缩放事件为 null */
+  ruleKey?: string | null;
+  /** 阈值提醒结构化元信息；急缩放事件为 null */
+  thresholdMeta?: ThresholdAlertMeta | null;
   message: string;
   createdAt: number;
 }
@@ -432,10 +502,14 @@ export interface MonitorConfig {
   enabledCoreIndices: CoreIndexSymbol[];
   /** 设置中开启展示的可选扩展指数（上证50 / 沪深300 / 中证1000 / 科创50），默认为空（全部关闭） */
   enabledOptionalIndices: OptionalIndexSymbol[];
+  /** 两市总成交额里程碑与全天预测阈值提醒规则（不纳入复盘回放参数） */
+  marketThresholds?: MarketThresholdRules;
+  /** 受管核心/可选扩展指数的价格与涨跌幅阈值提醒规则（不纳入复盘回放参数） */
+  indexThresholds?: ManagedIndexThresholdMap;
 }
 
 /** 单只自选股自定义告警阈值覆写（序列化存入 watchlist.custom_thresholds_json） */
-export interface WatchlistThresholdOverride {
+export interface WatchlistThresholdOverride extends SymbolThresholdRules {
   slopeWindow?: SlopeWindowOption;
   surgeSlopeThreshold?: number;
   surgeMultipleThreshold?: number;

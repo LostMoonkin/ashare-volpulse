@@ -266,7 +266,11 @@ export function computeReplayDayBaseline(
     );
 
     const alerts: ReplayAlertBaseline[] = summary.triggeredAlerts
-      .filter((a) => a.symbol === MARKET_TOTAL_SYMBOL || ALLOWED_FIXTURE_SYMBOLS.has(a.symbol))
+      .filter(
+        (a): a is typeof a & { direction: 'SURGE' | 'SHRINK' } =>
+          (a.direction === 'SURGE' || a.direction === 'SHRINK') &&
+          (a.symbol === MARKET_TOTAL_SYMBOL || ALLOWED_FIXTURE_SYMBOLS.has(a.symbol))
+      )
       .map((a) => ({
         symbol: a.symbol,
         direction: a.direction,

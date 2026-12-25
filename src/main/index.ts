@@ -281,6 +281,8 @@ async function initServices(): Promise<void> {
       enabledOptionalIndices: initialMonitorConfig.enabledOptionalIndices,
       energyConfig,
       alertConfig,
+      marketThresholds: initialMonitorConfig.marketThresholds,
+      indexThresholds: initialMonitorConfig.indexThresholds,
       onStateUpdate: (state) => broadcastMarketState(runtime, state),
       onAlertTriggered: (event) => handleAlertTriggered(runtime, event),
       onRecordedDataUpdated: (dates) => {

@@ -271,4 +271,79 @@ describe('AlertDispatcher', () => {
     });
     expect(notifications[2].title).toBe('📉 快速缩量 · 沪深两市（基线回退：上一交易日）');
   });
+
+  it('dispatches polymorphic threshold alerts with null slope/multiple safely and preserves persisted metadata', () => {
+    const db = createMemoryDb();
+    const notifications: NativeNotificationRequest[] = [];
+    const broadcasts: AlertDispatchPayload[] = [];
+
+    const dispatcher = new AlertDispatcher({
+      database: db,
+      isMuted: () => false,
+      broadcastAlert: (p) => broadcasts.push(p),
+      sendNativeNotification: (req) => notifications.push(req),
+      allowSimulation: false,
+    });
+
+    const milestonePayload = dispatcher.dispatch({
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-12-25',
+      minuteIndex: 60,
+      eventType: 'MARKET_MILESTONE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+      thresholdMeta: {
+        ruleType: 'MARKET_MILESTONE',
+        thresholdValue: 1e12,
+        actualValue: 1.005e12,
+        unit: 'CNY',
+        tone: 'up',
+      },
+      message: '沪深两市累计成交额突破 10000 亿（当前 10050 亿）',
+      createdAt: 1798165800000,
+    });
+
+    const priceBelowPayload = dispatcher.dispatch({
+      symbol: '588170.SH',
+      name: '科创半导体ETF',
+      tradeDate: '2026-12-25',
+      minuteIndex: 62,
+      eventType: 'PRICE_BELOW',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: '588170.SH:PRICE_BELOW:3.856',
+      thresholdMeta: {
+        ruleType: 'PRICE_BELOW',
+        thresholdValue: 3.856,
+        actualValue: 3.85,
+        unit: 'PRICE',
+        tone: 'down',
+      },
+      message: '科创半导体ETF价格下破 3.856（当前 3.850）',
+      createdAt: 1798165920000,
+    });
+
+    expect(milestonePayload.eventType).toBe('MARKET_MILESTONE');
+    expect(milestonePayload.slope).toBeNull();
+    expect(notifications[0].title).toBe('🎯 里程碑提醒 · 沪深两市');
+    expect(notifications[0].body).toContain('10000 亿');
+
+    expect(priceBelowPayload.eventType).toBe('PRICE_BELOW');
+    expect(notifications[1].title).toBe('📉 价格 · 价格下破 · 科创半导体ETF');
+    expect(notifications[1].body).toContain('3.856');
+
+    expect(broadcasts).toHaveLength(2);
+    expect(db.getTriggeredRuleKeys('2026-12-25')).toEqual(
+      expect.arrayContaining([
+        'MARKET_TOTAL:MARKET_MILESTONE:10000',
+        '588170.SH:PRICE_BELOW:3.856',
+      ])
+    );
+  });
 });
