@@ -524,6 +524,11 @@ describe('ReplayConsolePanel helpers and UI', () => {
         baselineMode: 'avg_5d',
       },
       isCustomParams: true,
+      alerts: [
+        makeReplayAlert({
+          message: `${REPLAY_ALERT_PREFIX} 沪深两市快速放量（较近 4 日同期）：斜率 +4.52%/分，区间量比 1.92x`,
+        }),
+      ],
       marketState: {
         ...makeDashboardState(),
         marketTotal: {
@@ -544,6 +549,9 @@ describe('ReplayConsolePanel helpers and UI', () => {
     expect(avgHtml).toContain('上一交易日');
     expect(avgHtml).toContain('近 5 日同期均值');
     expect(avgHtml).toContain('较近 4 日同期');
+    expect(avgHtml).toContain('badge-compact badge-flat">较近 4 日同期</span>');
+    expect(avgHtml).toContain('2026-11-25 (较近 4 日同期)');
+    expect(avgHtml).not.toContain('(无昨日基线 · 降级)');
     expect(avgHtml).not.toContain('较基线日同期');
 
     const fbState = makeReplayState({

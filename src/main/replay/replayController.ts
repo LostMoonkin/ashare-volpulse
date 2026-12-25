@@ -485,6 +485,7 @@ export class InteractiveReplayController {
     this.cumulativeAlertsByStep = cumulativeAlertsByStep;
     this.alertCountBySymbolByStep = alertCountBySymbolByStep;
     this.totalDayAlertCount = totalCount;
+    this.pendingRefresh = false;
   }
 
   private startTimer(): void {

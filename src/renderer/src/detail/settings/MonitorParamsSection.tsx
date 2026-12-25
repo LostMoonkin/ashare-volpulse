@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ALLOWED_BASELINE_MODES, ALLOWED_SLOPE_WINDOWS } from '../../../../shared/constants';
 import type {
   AlertMatchModeType,
@@ -7,7 +7,7 @@ import type {
   SlopeWindowOption,
 } from '../../../../shared/types';
 
-interface NumericDraftStrings {
+export interface NumericDraftStrings {
   expandThresholdPct: string;
   shrinkThresholdPct: string;
   surgeSlopeThreshold: string;
@@ -17,7 +17,7 @@ interface NumericDraftStrings {
   cooldownMinutes: string;
 }
 
-function toNumericDraftStrings(cfg: MonitorConfig): NumericDraftStrings {
+export function toNumericDraftStrings(cfg: MonitorConfig): NumericDraftStrings {
   return {
     expandThresholdPct: String(cfg.expandThresholdPct),
     shrinkThresholdPct: String(cfg.shrinkThresholdPct),
@@ -27,6 +27,69 @@ function toNumericDraftStrings(cfg: MonitorConfig): NumericDraftStrings {
     shrinkMultipleThreshold: String(cfg.shrinkMultipleThreshold),
     cooldownMinutes: String(cfg.cooldownMinutes),
   };
+}
+
+function onlyBaselineModeChanged(prev: MonitorConfig, next: MonitorConfig): boolean {
+  return (
+    prev.baselineMode !== next.baselineMode &&
+    prev.pollingIntervalSec === next.pollingIntervalSec &&
+    prev.expandThresholdPct === next.expandThresholdPct &&
+    prev.shrinkThresholdPct === next.shrinkThresholdPct &&
+    prev.slopeWindow === next.slopeWindow &&
+    prev.alertsEnabled === next.alertsEnabled &&
+    prev.surgeSlopeThreshold === next.surgeSlopeThreshold &&
+    prev.surgeMultipleThreshold === next.surgeMultipleThreshold &&
+    prev.shrinkSlopeThreshold === next.shrinkSlopeThreshold &&
+    prev.shrinkMultipleThreshold === next.shrinkMultipleThreshold &&
+    prev.matchMode === next.matchMode &&
+    prev.cooldownMinutes === next.cooldownMinutes
+  );
+}
+
+/**
+ * 协调远端 monitorConfig 更新与本地表单草稿：
+ * - 当仅「对比基线」发生即时切换时，保留用户在同卡片内尚未保存的其余参数草稿，不静默抹除；
+ * - 首次加载或其余参数发生变更时，全量同步最新配置。
+ */
+export function reconcileMonitorParamsDraft(
+  prevConfig: MonitorConfig | null,
+  nextConfig: MonitorConfig,
+  currentDraft: MonitorConfig | null,
+  currentNumDraft: NumericDraftStrings | null
+): { draft: MonitorConfig; numDraft: NumericDraftStrings } {
+  if (prevConfig && currentDraft && currentNumDraft && onlyBaselineModeChanged(prevConfig, nextConfig)) {
+    return {
+      draft: {
+        ...currentDraft,
+        baselineMode: nextConfig.baselineMode,
+      },
+      numDraft: currentNumDraft,
+    };
+  }
+  return {
+    draft: nextConfig,
+    numDraft: toNumericDraftStrings(nextConfig),
+  };
+}
+
+function hasUnsavedNonBaselineDraft(
+  committed: MonitorConfig,
+  draft: MonitorConfig,
+  numDraft: NumericDraftStrings
+): boolean {
+  return (
+    draft.pollingIntervalSec !== committed.pollingIntervalSec ||
+    draft.slopeWindow !== committed.slopeWindow ||
+    draft.alertsEnabled !== committed.alertsEnabled ||
+    draft.matchMode !== committed.matchMode ||
+    numDraft.expandThresholdPct !== String(committed.expandThresholdPct) ||
+    numDraft.shrinkThresholdPct !== String(committed.shrinkThresholdPct) ||
+    numDraft.surgeSlopeThreshold !== String(committed.surgeSlopeThreshold) ||
+    numDraft.surgeMultipleThreshold !== String(committed.surgeMultipleThreshold) ||
+    numDraft.shrinkSlopeThreshold !== String(committed.shrinkSlopeThreshold) ||
+    numDraft.shrinkMultipleThreshold !== String(committed.shrinkMultipleThreshold) ||
+    numDraft.cooldownMinutes !== String(committed.cooldownMinutes)
+  );
 }
 
 function parseFiniteOrFallback(raw: string, fallback: number): number {
@@ -56,19 +119,49 @@ export function MonitorParamsSection({
   const [numDraft, setNumDraft] = useState<NumericDraftStrings | null>(
     monitorConfig ? toNumericDraftStrings(monitorConfig) : null
   );
+  const [pendingBaselineMode, setPendingBaselineMode] = useState<BaselineMode | null>(null);
+  const prevConfigRef = useRef<MonitorConfig | null>(monitorConfig);
+  const draftRef = useRef<MonitorConfig | null>(draft);
+  const numDraftRef = useRef<NumericDraftStrings | null>(numDraft);
+  draftRef.current = draft;
+  numDraftRef.current = numDraft;
 
   useEffect(() => {
     if (monitorConfig) {
-      setDraft(monitorConfig);
-      setNumDraft(toNumericDraftStrings(monitorConfig));
+      const prev = prevConfigRef.current;
+      prevConfigRef.current = monitorConfig;
+      const reconciled = reconcileMonitorParamsDraft(
+        prev,
+        monitorConfig,
+        draftRef.current,
+        numDraftRef.current
+      );
+      setDraft(reconciled.draft);
+      setNumDraft(reconciled.numDraft);
     }
   }, [monitorConfig]);
+
+  const committedBaselineMode: BaselineMode = monitorConfig?.baselineMode ?? 'prev_day';
+  const activeBaselineMode: BaselineMode = pendingBaselineMode ?? committedBaselineMode;
+  const hasUnsavedOtherDraft = Boolean(
+    monitorConfig && draft && numDraft && hasUnsavedNonBaselineDraft(monitorConfig, draft, numDraft)
+  );
+
+  const handleSelectBaselineMode = async (mode: BaselineMode) => {
+    if (!monitorConfig || savingMonitor || mode === committedBaselineMode) return;
+    setPendingBaselineMode(mode);
+    try {
+      await onApplyMonitorPatch({ baselineMode: mode });
+    } finally {
+      setPendingBaselineMode(null);
+    }
+  };
 
   const handleSaveMonitorDraft = () => {
     if (!draft || !numDraft) return;
     const payload: Partial<MonitorConfig> = {
       pollingIntervalSec: draft.pollingIntervalSec,
-      baselineMode: draft.baselineMode,
+      baselineMode: committedBaselineMode,
       slopeWindow: draft.slopeWindow,
       alertsEnabled: draft.alertsEnabled,
       matchMode: draft.matchMode,
@@ -106,7 +199,13 @@ export function MonitorParamsSection({
       <h2 className="panel-title">
         <span>监控频率、放缩量与斜率告警参数（即时生效并持久化）</span>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-          {monitorSavedTip && <span className="badge badge-down">{monitorSavedTip}</span>}
+          {hasUnsavedOtherDraft ? (
+            <span className="badge badge-warn">
+              {monitorSavedTip ? '对比基线已生效（其余草稿待保存）' : '有未保存参数草稿'}
+            </span>
+          ) : (
+            monitorSavedTip && <span className="badge badge-down">{monitorSavedTip}</span>
+          )}
           {monitorError && <span className="badge badge-warn">{monitorError}</span>}
           <button
             type="button"
@@ -134,14 +233,10 @@ export function MonitorParamsSection({
                   key={mode}
                   type="button"
                   role="radio"
-                  aria-checked={draft.baselineMode === mode}
+                  aria-checked={activeBaselineMode === mode}
                   disabled={savingMonitor}
-                  className={`seg-btn ${draft.baselineMode === mode ? 'active' : ''}`}
-                  onClick={() => {
-                    if (draft.baselineMode === mode) return;
-                    setDraft({ ...draft, baselineMode: mode });
-                    void onApplyMonitorPatch({ baselineMode: mode });
-                  }}
+                  className={`seg-btn ${activeBaselineMode === mode ? 'active' : ''}`}
+                  onClick={() => void handleSelectBaselineMode(mode)}
                 >
                   {mode === 'prev_day' ? '上一交易日' : '近 5 日同期均值'}
                 </button>
@@ -175,7 +270,7 @@ export function MonitorParamsSection({
             <div>
               <div>
                 放量 / 缩量判定阈值（
-                {draft.baselineMode === 'avg_5d' ? '同比近 5 日同期均值' : '同比昨日同期'}）
+                {activeBaselineMode === 'avg_5d' ? '同比近 5 日同期均值' : '同比昨日同期'}）
               </div>
               <div className="setting-desc">默认 ≥ +5% 判放量、≤ -5% 判缩量，其余为平量</div>
             </div>

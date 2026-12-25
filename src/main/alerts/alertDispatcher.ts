@@ -1,4 +1,5 @@
 import { Notification } from 'electron';
+import { extractAlertBaselineTag } from '../../core/baselineEngine';
 import { getShanghaiParts, timestampToMinuteIndex } from '../../core/tradingClock';
 import {
   MARKET_TOTAL_SYMBOL,
@@ -50,7 +51,9 @@ export function buildAlertNotification(
 ): Omit<NativeNotificationRequest, 'silent'> {
   const dirLabel = event.direction === 'SURGE' ? '快速放量' : '快速缩量';
   const prefix = isSimulated ? '【模拟测试】' : event.direction === 'SURGE' ? '⚡ ' : '📉 ';
-  const title = `${prefix}${dirLabel} · ${event.name}`;
+  const baselineTag = extractAlertBaselineTag(event.message);
+  const baselineSuffix = baselineTag ? `（${baselineTag}）` : '';
+  const title = `${prefix}${dirLabel} · ${event.name}${baselineSuffix}`;
 
   const slopeText = `${formatSignedPct(event.slope, 2)}/分`;
   const multipleText = `${event.windowMultiple.toFixed(2)}x`;

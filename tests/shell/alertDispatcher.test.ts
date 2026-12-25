@@ -224,4 +224,51 @@ describe('AlertDispatcher', () => {
 
     dispatcher.dispose();
   });
+
+  it('includes trigger-time baseline wording in native notification title only for non-default baseline modes', () => {
+    const db = createMemoryDb();
+    const notifications: NativeNotificationRequest[] = [];
+
+    const dispatcher = new AlertDispatcher({
+      database: db,
+      isMuted: () => false,
+      broadcastAlert: vi.fn(),
+      sendNativeNotification: (req) => notifications.push(req),
+      allowSimulation: false,
+    });
+
+    const base: AlertEventInput = {
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-11-25',
+      minuteIndex: 42,
+      direction: 'SURGE',
+      slope: 4.5,
+      windowMultiple: 1.85,
+      cumRatio: 0.16,
+      message: '沪深两市快速放量：斜率 +4.50%/分，区间量比 1.85x',
+      createdAt: 1764036720000,
+    };
+
+    // 1. 默认 prev_day：标题零改动
+    dispatcher.dispatch(base);
+    expect(notifications[0].title).toBe('⚡ 快速放量 · 沪深两市');
+
+    // 2. 近 5 日同期均值：标题附带触发时口径
+    dispatcher.dispatch({
+      ...base,
+      message: '沪深两市快速放量（较近 5 日同期）：斜率 +4.50%/分，区间量比 1.85x',
+    });
+    expect(notifications[1].title).toBe('⚡ 快速放量 · 沪深两市（较近 5 日同期）');
+
+    // 3. 样本不足回退：标题附带回退口径
+    dispatcher.dispatch({
+      ...base,
+      direction: 'SHRINK',
+      slope: -3.6,
+      windowMultiple: 0.55,
+      message: '沪深两市快速缩量（基线回退：上一交易日）：斜率 -3.60%/分，区间量比 0.55x',
+    });
+    expect(notifications[2].title).toBe('📉 快速缩量 · 沪深两市（基线回退：上一交易日）');
+  });
 });

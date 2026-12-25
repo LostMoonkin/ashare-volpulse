@@ -526,5 +526,52 @@ describe('HUD minimal mode', () => {
     };
     const fbStd = renderHud({ shell: makeShellState('standard'), market: fbMarket });
     expect(fbStd).toContain('基线回退：上一交易日');
+
+    // 标准模式与极简模式 HUD 呼吸告警横幅均应同步展示触发时非默认基线口径，且默认 prev_day 零改动
+    const defaultAlert: AlertDispatchPayload = {
+      id: 10,
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-11-25',
+      minuteIndex: 42,
+      direction: 'SURGE',
+      slope: 4.5,
+      windowMultiple: 1.85,
+      cumRatio: 0.16,
+      message: '沪深两市快速放量：斜率 +4.50%/分，区间量比 1.85x',
+      createdAt: Date.now(),
+      isRead: false,
+      isSimulated: false,
+      muted: false,
+    };
+    const defaultAlertStd = renderHud({
+      shell: makeShellState('standard'),
+      activeAlert: defaultAlert,
+    });
+    expect(defaultAlertStd).toContain('沪深两市 · 急放 (+4.50%/分 · 1.85x)');
+    expect(defaultAlertStd).not.toContain('较近');
+
+    const avgAlert: AlertDispatchPayload = {
+      ...defaultAlert,
+      message: '沪深两市快速放量（较近 5 日同期）：斜率 +4.50%/分，区间量比 1.85x',
+    };
+    const avgAlertStd = renderHud({
+      shell: makeShellState('standard'),
+      activeAlert: avgAlert,
+    });
+    expect(avgAlertStd).toContain('沪深两市 · 急放 · 较近 5 日同期 (+4.50%/分 · 1.85x)');
+
+    const fbAlert: AlertDispatchPayload = {
+      ...defaultAlert,
+      direction: 'SHRINK',
+      slope: -3.8,
+      windowMultiple: 0.52,
+      message: '沪深两市快速缩量（基线回退：上一交易日）：斜率 -3.80%/分，区间量比 0.52x',
+    };
+    const fbAlertStd = renderHud({
+      shell: makeShellState('standard'),
+      activeAlert: fbAlert,
+    });
+    expect(fbAlertStd).toContain('沪深两市 · 急缩 · 基线回退：上一交易日 (-3.80%/分 · 0.52x)');
   });
 });

@@ -337,14 +337,25 @@ export function ReplayConsoleContent({
                 {availableDates.length === 0 ? (
                   <option value="">暂无已录制交易日</option>
                 ) : (
-                  availableDates.map((d) => (
-                    <option key={d.tradeDate} value={d.tradeDate}>
-                      {d.tradeDate}
-                      {d.hasPrevBaseline && d.prevTradeDate
-                        ? ` (基线 ${d.prevTradeDate})`
-                        : ' (无昨日基线 · 降级)'}
-                    </option>
-                  ))
+                  availableDates.map((d) => {
+                    const isAvgMode = params?.baselineMode === 'avg_5d';
+                    const isLoadedDate = d.tradeDate === replayState?.tradeDate;
+                    const loadedMtMeta = isLoadedDate ? market?.marketTotal.baselineMeta : null;
+                    const dateSuffix =
+                      isAvgMode && loadedMtMeta?.effectiveMode === 'avg_5d'
+                        ? ` (${formatBaselineCopy(loadedMtMeta).comparisonLabel})`
+                        : d.hasPrevBaseline && d.prevTradeDate
+                          ? ` (基线 ${d.prevTradeDate})`
+                          : isAvgMode
+                            ? ' (无昨日基线)'
+                            : ' (无昨日基线 · 降级)';
+                    return (
+                      <option key={d.tradeDate} value={d.tradeDate}>
+                        {d.tradeDate}
+                        {dateSuffix}
+                      </option>
+                    );
+                  })
                 )}
               </select>
             </label>
@@ -972,6 +983,7 @@ export function ReplayConsoleContent({
             <div className="alert-list replay-alert-list">
               {filteredAlerts.map((ev) => {
                 const isSurge = ev.direction === 'SURGE';
+                const evBaselineTag = extractAlertBaselineTag(ev.message);
                 return (
                   <div
                     key={ev.id}
@@ -986,6 +998,16 @@ export function ReplayConsoleContent({
                         <span className={`badge ${isSurge ? 'badge-up' : 'badge-down'}`}>
                           {isSurge ? '急放量' : '急缩量'}
                         </span>
+                        {evBaselineTag && (
+                          <>
+                            {' '}
+                            <span
+                              className={`badge badge-compact ${evBaselineTag.startsWith('基线回退') ? 'badge-warn' : 'badge-flat'}`}
+                            >
+                              {evBaselineTag}
+                            </span>
+                          </>
+                        )}
                       </span>
                       <span className="alert-row-meta">
                         {ev.tradeDate} {formatClockTime(ev.createdAt)} · 斜率{' '}

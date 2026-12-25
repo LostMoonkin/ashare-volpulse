@@ -386,3 +386,12 @@ export function formatBaselineCopy(meta: BaselineMetaInfo | null | undefined): B
     tooltipBarShortLabel: '昨(回退)',
   };
 }
+
+const ALERT_BASELINE_TAG_RE = /（(较近 \d+ 日同期|基线回退：上一交易日)）/;
+
+/** 从告警消息中提取触发时记录的非默认基线口径标签（默认 prev_day 返回 null，历史消息保持不可变） */
+export function extractAlertBaselineTag(message: string | null | undefined): string | null {
+  if (!message) return null;
+  const match = ALERT_BASELINE_TAG_RE.exec(message);
+  return match ? match[1] : null;
+}

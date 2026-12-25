@@ -24,16 +24,28 @@ export function resolveActiveCybScopeGroup(params: {
     return { group: null, conflict: false };
   }
   const groups = new Set<CybScopeGroup>();
+  let hasUnknownSource = false;
   for (const bar of params.todayBars) {
     const g = getCybScopeGroup(bar.source);
-    if (g) groups.add(g);
+    if (g) {
+      groups.add(g);
+    } else if (bar.source) {
+      hasUnknownSource = true;
+    }
   }
   if (params.liveSnap) {
     const g = getCybScopeGroup(params.liveSnap.source);
-    if (g) groups.add(g);
+    if (g) {
+      groups.add(g);
+    } else if (params.liveSnap.source) {
+      hasUnknownSource = true;
+    }
   }
-  if (groups.size > 1) {
+  if (groups.size > 1 || (hasUnknownSource && groups.size > 0)) {
     return { group: null, conflict: true };
+  }
+  if (hasUnknownSource) {
+    return { group: null, conflict: false };
   }
   const [only] = [...groups];
   return { group: only ?? null, conflict: false };

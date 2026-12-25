@@ -595,7 +595,8 @@ export function HudContent({
           >
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-              {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'} (
+              {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'}
+              {activeAlertBaselineTag ? ` · ${activeAlertBaselineTag}` : ''} (
               {formatSignedPct(activeAlert.slope, 2)}/分 · {activeAlert.windowMultiple.toFixed(2)}x)
             </span>
             {activeAlert.muted && <span className="badge badge-warn">静音</span>}

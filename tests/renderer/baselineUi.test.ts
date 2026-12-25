@@ -2,8 +2,13 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { AlertsPanel } from '../../src/renderer/src/detail/AlertsPanel';
-import { MonitorParamsSection } from '../../src/renderer/src/detail/settings/MonitorParamsSection';
+import {
+  MonitorParamsSection,
+  reconcileMonitorParamsDraft,
+  toNumericDraftStrings,
+} from '../../src/renderer/src/detail/settings/MonitorParamsSection';
 import { extractAlertBaselineTag } from '../../src/renderer/src/utils/format';
+import { resolveActiveCybScopeGroup } from '../../src/shared/seriesGuards';
 import type { AlertEventRow, MonitorConfig } from '../../src/shared/types';
 
 function makeMonitorConfig(overrides?: Partial<MonitorConfig>): MonitorConfig {
@@ -115,5 +120,46 @@ describe('Multi-day baseline UI controls and preserved alert tags', () => {
     expect(html).toContain('badge-compact badge-flat">较近 5 日同期</span>');
     expect(html).toContain('上证指数快速放量（较近 5 日同期）');
     expect(html).toContain('深证成指快速缩量：斜率 -3.50%/分');
+  });
+
+  it('preserves unsaved non-baseline draft fields when only baselineMode updates, and rejects unknown CYB source mixes', () => {
+    const prevCfg = makeMonitorConfig({ baselineMode: 'prev_day', expandThresholdPct: 5 });
+    const nextOnlyBaseline = makeMonitorConfig({ baselineMode: 'avg_5d', expandThresholdPct: 5 });
+    const editedDraft: MonitorConfig = { ...prevCfg, pollingIntervalSec: 8, slopeWindow: 10 };
+    const editedNumDraft = { ...toNumericDraftStrings(prevCfg), expandThresholdPct: '9.5' };
+
+    // 仅 baselineMode 变更时：更新 baselineMode，完整保留用户未保存的其余草稿
+    const kept = reconcileMonitorParamsDraft(prevCfg, nextOnlyBaseline, editedDraft, editedNumDraft);
+    expect(kept.draft.baselineMode).toBe('avg_5d');
+    expect(kept.draft.pollingIntervalSec).toBe(8);
+    expect(kept.draft.slopeWindow).toBe(10);
+    expect(kept.numDraft.expandThresholdPct).toBe('9.5');
+
+    // 其他参数也变更（如点击「保存并立即生效」或回放应用到实盘）时：全量同步
+    const nextSaved = makeMonitorConfig({ baselineMode: 'avg_5d', expandThresholdPct: 9.5 });
+    const synced = reconcileMonitorParamsDraft(
+      nextOnlyBaseline,
+      nextSaved,
+      kept.draft,
+      kept.numDraft
+    );
+    expect(synced.draft.pollingIntervalSec).toBe(3);
+    expect(synced.numDraft.expandThresholdPct).toBe('9.5');
+
+    // 399006.SZ 遇到未知源或已知源与未知源混杂时，绝不静默返回有效口径组
+    expect(
+      resolveActiveCybScopeGroup({
+        symbol: '399006.SZ',
+        todayBars: [{ source: 'tencent' }, { source: 'unknown_vendor' }],
+        liveSnap: null,
+      })
+    ).toEqual({ group: null, conflict: true });
+    expect(
+      resolveActiveCybScopeGroup({
+        symbol: '399006.SZ',
+        todayBars: [{ source: 'unknown_vendor' }],
+        liveSnap: null,
+      })
+    ).toEqual({ group: null, conflict: false });
   });
 });
