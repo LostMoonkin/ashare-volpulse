@@ -1,5 +1,6 @@
 import { evaluateEnergySeries, type MinuteTurnoverPoint } from '../core/energyEngine';
 import { minuteIndexToLabel } from '../core/tradingClock';
+import { evaluateVolumePriceQuadrant, resolvePrevClose } from '../core/volumePriceQuadrant';
 import {
   MARKET_TOTAL_SYMBOL,
   REPLAY_ALERT_PREFIX,
@@ -11,6 +12,8 @@ import type {
   IntradayBarRow,
   MarketDashboardState,
   SymbolEnergySnapshot,
+  VolumePriceQuadrantType,
+  VolumeStateType,
 } from './types';
 
 export const CHART_SLOT_COUNT = 241; // 0 = 09:25 竞价锚点，1..240 = minuteIndex 0..239
@@ -53,6 +56,10 @@ export interface EnergyChartDataset {
   marginalDevSeries: Array<number | null>;
   /** 边际量比趋势斜率 S_W(t)（百分点/分钟），与后端告警引擎 100% 同源 */
   slopeSeries: Array<number | null>;
+  /** 逐槽位放缩量状态（槽位 0 固定为 UNAVAILABLE；连续分钟按配置阈值计算，实盘当前分钟以主进程插值覆写） */
+  volumeStateSeries: VolumeStateType[];
+  /** 逐槽位量价四象限（大盘两市、槽位 0 集合竞价、平量/平盘/降级/陈旧/缺信号均为 null） */
+  quadrantSeries: Array<VolumePriceQuadrantType | null>;
   slopeWindow: number;
   /** 09:25 开盘集合竞价锚点 */
   todayAuctionTurnover: number | null;
@@ -138,10 +145,16 @@ export function buildEnergyChartDataset(params: {
   symbol: string;
   alerts: readonly AlertEventRow[];
   slopeWindow?: number;
+  expandThresholdPct?: number;
+  shrinkThresholdPct?: number;
 }): EnergyChartDataset {
   const { market, symbol, alerts } = params;
   const xLabels = [...CACHED_X_LABELS];
   const emptyCum = () => new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+  const emptyVolumeStates = () =>
+    new Array<VolumeStateType>(CHART_SLOT_COUNT).fill('UNAVAILABLE');
+  const emptyQuadrants = () =>
+    new Array<VolumePriceQuadrantType | null>(CHART_SLOT_COUNT).fill(null);
 
   if (!market) {
     return {
@@ -158,6 +171,8 @@ export function buildEnergyChartDataset(params: {
       prevBar: emptyCum(),
       marginalDevSeries: emptyCum(),
       slopeSeries: emptyCum(),
+      volumeStateSeries: emptyVolumeStates(),
+      quadrantSeries: emptyQuadrants(),
       slopeWindow: params.slopeWindow ?? 5,
       todayAuctionTurnover: null,
       prevAuctionTurnover: null,
@@ -187,6 +202,8 @@ export function buildEnergyChartDataset(params: {
   let liveMetricsMinute: number | null = null;
   let liveMetricsSlope: number | null = null;
   let liveMetricsDevPct: number | null = null;
+  let liveMetricsVolumeState: VolumeStateType | null = null;
+  let targetSnapshot: SymbolEnergySnapshot | null = null;
 
   if (symbol === MARKET_TOTAL_SYMBOL) {
     const total = market.marketTotal;
@@ -236,6 +253,7 @@ export function buildEnergyChartDataset(params: {
       todayCum[m + 1] = total.metrics.todayCumTurnover;
       liveMetricsMinute = m;
       liveMetricsSlope = total.metrics.slope;
+      liveMetricsVolumeState = total.metrics.volumeState;
       liveMetricsDevPct =
         total.metrics.windowDeviationPct ??
         (total.metrics.windowMultiple !== null ? (total.metrics.windowMultiple - 1) * 100 : null);
@@ -273,6 +291,7 @@ export function buildEnergyChartDataset(params: {
       degraded = true;
       degradedReason = `未找到标的 ${symbol} 的行情数据`;
     } else {
+      targetSnapshot = target;
       name = target.name;
       todayAuctionTurnover = target.auctionTurnover;
       prevAuctionTurnover = target.prevAuctionTurnover;
@@ -319,6 +338,7 @@ export function buildEnergyChartDataset(params: {
         todayCum[m + 1] = target.metrics.todayCumTurnover;
         liveMetricsMinute = m;
         liveMetricsSlope = target.metrics.slope;
+        liveMetricsVolumeState = target.metrics.volumeState;
         liveMetricsDevPct =
           target.metrics.windowDeviationPct ??
           (target.metrics.windowMultiple !== null
@@ -347,18 +367,29 @@ export function buildEnergyChartDataset(params: {
   const todayBar = buildBarIncrements(todayCum, todayExplicitBars);
   const prevBar = buildBarIncrements(prevCum, prevExplicitBars);
 
-  // 复用纯核心引擎计算逐分钟滚动边际量比偏离 D_W(t) 与边际斜率 S_W(t)（与后端告警口径 100% 同源）
+  // 复用纯核心引擎计算逐分钟放缩量状态、滚动边际量比偏离 D_W(t) 与边际斜率 S_W(t)（与后端配置阈值 100% 同源）
   const marginalDevSeries = emptyCum();
   const slopeSeries = emptyCum();
+  const volumeStateSeries = emptyVolumeStates();
+  const quadrantSeries = emptyQuadrants();
   if (todayPoints.length > 0 && prevPoints.length > 0) {
     const metricsList = evaluateEnergySeries({
       todaySeries: todayPoints,
       prevSeries: prevPoints,
       prevFullDayTurnover,
       prevAuctionTurnover,
-      config: { slopeWindow },
+      config: {
+        slopeWindow,
+        ...(params.expandThresholdPct !== undefined
+          ? { expandThresholdPct: params.expandThresholdPct }
+          : {}),
+        ...(params.shrinkThresholdPct !== undefined
+          ? { shrinkThresholdPct: params.shrinkThresholdPct }
+          : {}),
+      },
     });
     for (const m of metricsList) {
+      volumeStateSeries[m.minuteIndex + 1] = m.volumeState;
       if (m.windowDeviationPct !== null && Number.isFinite(m.windowDeviationPct)) {
         marginalDevSeries[m.minuteIndex + 1] = Math.round(m.windowDeviationPct * 100) / 100;
       }
@@ -367,7 +398,7 @@ export function buildEnergyChartDataset(params: {
       }
     }
   }
-  // 实时未闭合分钟无条件以后端线性插值结果覆写（含 null），防止未插值的 60s 假急缩泄漏到图表
+  // 实时未闭合分钟无条件以后端线性插值结果覆写（含 null 与 volumeState），保证图表与 HUD/详情头部一致
   if (liveMetricsMinute !== null) {
     marginalDevSeries[liveMetricsMinute + 1] =
       liveMetricsDevPct !== null && Number.isFinite(liveMetricsDevPct)
@@ -377,6 +408,50 @@ export function buildEnergyChartDataset(params: {
       liveMetricsSlope !== null && Number.isFinite(liveMetricsSlope)
         ? Math.round(liveMetricsSlope * 1000) / 1000
         : null;
+    if (liveMetricsVolumeState !== null) {
+      volumeStateSeries[liveMetricsMinute + 1] = liveMetricsVolumeState;
+    }
+  }
+
+  // 逐连续交易分钟量价四象限（仅单只指数/自选股；09:25 槽位 0 与 MARKET_TOTAL 恒为 null；calendarDegraded 不阻断）
+  const globalStale = Boolean(market.status.stale);
+  if (
+    symbol !== MARKET_TOTAL_SYMBOL &&
+    targetSnapshot &&
+    !globalStale &&
+    !targetSnapshot.degraded
+  ) {
+    const resolvedPrevClose = resolvePrevClose({
+      quotePrevClose: targetSnapshot.quote?.prevClose,
+      prevSeries: targetSnapshot.prevSeries,
+    });
+    if (resolvedPrevClose !== null) {
+      for (let slot = 1; slot < CHART_SLOT_COUNT; slot++) {
+        const isLiveSlot =
+          liveMetricsMinute !== null &&
+          slot === liveMetricsMinute + 1 &&
+          targetSnapshot.quote !== null;
+        quadrantSeries[slot] = evaluateVolumePriceQuadrant(
+          isLiveSlot && targetSnapshot.quote
+            ? {
+                volumeState: volumeStateSeries[slot],
+                changePct: targetSnapshot.quote.changePct,
+                price: targetSnapshot.quote.price,
+                prevClose: targetSnapshot.quote.prevClose,
+                prevSeries: targetSnapshot.prevSeries,
+                degraded: targetSnapshot.degraded,
+                stale: globalStale,
+              }
+            : {
+                volumeState: volumeStateSeries[slot],
+                price: priceSeries[slot],
+                prevClose: resolvedPrevClose,
+                degraded: targetSnapshot.degraded,
+                stale: globalStale,
+              }
+        );
+      }
+    }
   }
 
   // 当日该标的异动散点（仅匹配当前展示交易日，落在边际量比趋势线上）
@@ -424,6 +499,8 @@ export function buildEnergyChartDataset(params: {
     prevBar,
     marginalDevSeries,
     slopeSeries,
+    volumeStateSeries,
+    quadrantSeries,
     slopeWindow,
     todayAuctionTurnover,
     prevAuctionTurnover,

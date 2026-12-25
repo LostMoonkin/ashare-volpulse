@@ -27,6 +27,7 @@ import {
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
+  resolveSymbolStatusBadge,
   resolveSymbolTurnover,
 } from '../utils/format';
 import { EnergyDualChart } from './EnergyDualChart';
@@ -285,6 +286,10 @@ export function ReplayConsoleContent({
       : selectedSnapshot?.degradedReason ?? null;
 
   const volBadge = formatVolumeState(metrics?.volumeState);
+  const symbolStatusBadge =
+    selectedSymbol === MARKET_TOTAL_SYMBOL
+      ? null
+      : resolveSymbolStatusBadge(selectedSnapshot, { stale: Boolean(market?.status.stale) });
   const pulseClass = flashAlert
     ? flashAlert.direction === 'SURGE'
       ? 'replay-pulse-surge'
@@ -770,12 +775,23 @@ export function ReplayConsoleContent({
               )}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              {targetDegraded && (
-                <span className="badge badge-warn" title={targetDegradedReason ?? ''}>
-                  降级
+              {symbolStatusBadge ? (
+                <span
+                  className={`badge ${symbolStatusBadge.badgeClass}`}
+                  title={symbolStatusBadge.title}
+                >
+                  {symbolStatusBadge.label}
                 </span>
+              ) : (
+                <>
+                  {targetDegraded && (
+                    <span className="badge badge-warn" title={targetDegradedReason ?? ''}>
+                      降级
+                    </span>
+                  )}
+                  <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
+                </>
               )}
-              <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
             </div>
           </div>
 
@@ -829,6 +845,8 @@ export function ReplayConsoleContent({
             symbol={selectedSymbol}
             alerts={alerts}
             slopeWindow={metrics?.slopeWindow ?? params?.slopeWindow ?? 5}
+            expandThresholdPct={params?.expandThresholdPct}
+            shrinkThresholdPct={params?.shrinkThresholdPct}
             uiZoomFactor={uiZoomFactor}
           />
           <div className="chart-meta-bar">

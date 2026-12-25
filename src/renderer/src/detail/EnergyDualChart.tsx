@@ -34,6 +34,8 @@ export interface EnergyDualChartProps {
   symbol: string;
   alerts: readonly AlertEventRow[];
   slopeWindow?: number;
+  expandThresholdPct?: number;
+  shrinkThresholdPct?: number;
   uiZoomFactor?: number;
 }
 
@@ -48,6 +50,8 @@ export function EnergyDualChart({
   symbol,
   alerts,
   slopeWindow,
+  expandThresholdPct,
+  shrinkThresholdPct,
   uiZoomFactor,
 }: EnergyDualChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -55,8 +59,16 @@ export function EnergyDualChart({
   const initDprRef = useRef<number>(getCurrentDevicePixelRatio());
 
   const dataset = useMemo(
-    () => buildEnergyChartDataset({ market, symbol, alerts, slopeWindow }),
-    [market, symbol, alerts, slopeWindow]
+    () =>
+      buildEnergyChartDataset({
+        market,
+        symbol,
+        alerts,
+        slopeWindow,
+        expandThresholdPct,
+        shrinkThresholdPct,
+      }),
+    [market, symbol, alerts, slopeWindow, expandThresholdPct, shrinkThresholdPct]
   );
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;

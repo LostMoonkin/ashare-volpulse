@@ -6,6 +6,7 @@ import {
   resolveTooltipSlotIndex,
 } from '@renderer/detail/chartOption';
 import { CHART_SLOT_COUNT, type EnergyChartDataset } from '../../src/shared/chartData';
+import type { VolumePriceQuadrantType, VolumeStateType } from '../../src/shared/types';
 
 function makeStockDataset(overrides?: Partial<EnergyChartDataset>): EnergyChartDataset {
   const empty = () => new Array<number | null>(CHART_SLOT_COUNT).fill(null);
@@ -42,6 +43,8 @@ function makeStockDataset(overrides?: Partial<EnergyChartDataset>): EnergyChartD
     prevBar,
     marginalDevSeries,
     slopeSeries,
+    volumeStateSeries: new Array<VolumeStateType>(CHART_SLOT_COUNT).fill('UNAVAILABLE'),
+    quadrantSeries: new Array<VolumePriceQuadrantType | null>(CHART_SLOT_COUNT).fill(null),
     slopeWindow: 5,
     todayAuctionTurnover: null,
     prevAuctionTurnover: null,
@@ -204,5 +207,38 @@ describe('chartOption', () => {
     expect(scatterOnlyHtml).toContain('13:02');
     expect(scatterOnlyHtml).not.toContain('09:25');
     expect(scatterOnlyHtml).toContain('快速放量');
+  });
+
+  it('renders volume-price quadrant pill in tooltip for continuous minutes and omits it on 09:25 or null slots', () => {
+    const quadrantSeries = new Array<VolumePriceQuadrantType | null>(CHART_SLOT_COUNT).fill(null);
+    // 防御性检验：即使槽位 0 被传入值，09:25 集合竞价 Tooltip 也不得显示量价状态
+    quadrantSeries[0] = 'EXPANDING_UP';
+    quadrantSeries[5] = 'EXPANDING_DOWN';
+    quadrantSeries[6] = 'SHRINKING_UP';
+
+    const ds = makeStockDataset({
+      quadrantSeries,
+    });
+    const option = buildEnergyChartOption(ds) as {
+      tooltip: { formatter: (params: unknown) => string };
+    };
+
+    const auctionHtml = option.tooltip.formatter([{ axisValueIndex: 0, dataIndex: 0 }]);
+    expect(auctionHtml).toContain('09:25（集合竞价锚点）');
+    expect(auctionHtml).not.toContain('量价状态');
+    expect(auctionHtml).not.toContain('放量上涨');
+
+    const expandDownHtml = option.tooltip.formatter([{ axisValueIndex: 5, dataIndex: 5 }]);
+    expect(expandDownHtml).toContain('量价状态');
+    expect(expandDownHtml).toContain('放量下跌');
+    expect(expandDownHtml).toContain('rgba(35, 134, 54, 0.88)');
+
+    const shrinkUpHtml = option.tooltip.formatter([{ axisValueIndex: 6, dataIndex: 6 }]);
+    expect(shrinkUpHtml).toContain('量价状态');
+    expect(shrinkUpHtml).toContain('缩量上涨');
+    expect(shrinkUpHtml).toContain('#ff948d');
+
+    const flatHtml = option.tooltip.formatter([{ axisValueIndex: 7, dataIndex: 7 }]);
+    expect(flatHtml).not.toContain('量价状态');
   });
 });

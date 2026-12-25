@@ -1,7 +1,15 @@
+import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import { isExchangeFundSymbol } from '../../../shared/constants';
-import type { MarketPhaseType, VolumeStateType } from '../../../shared/types';
+import { resolveSymbolPrice } from '../../../shared/snapshotView';
+import type {
+  MarketPhaseType,
+  SymbolEnergySnapshot,
+  VolumePriceQuadrantType,
+  VolumeStateType,
+} from '../../../shared/types';
 export {
   resolveSymbolChangePct,
+  resolveSymbolPrevClose,
   resolveSymbolPrice,
   resolveSymbolTurnover,
 } from '../../../shared/snapshotView';
@@ -125,6 +133,123 @@ export function formatVolumeState(state: VolumeStateType | undefined): {
     default:
       return { label: '待比对', tone: 'muted' };
   }
+}
+
+export interface VolumePriceQuadrantDisplay {
+  readonly label: '放量上涨' | '放量下跌' | '缩量上涨' | '缩量下跌';
+  readonly badgeClass:
+    | 'badge-vp-expanding-up'
+    | 'badge-vp-expanding-down'
+    | 'badge-vp-shrinking-up'
+    | 'badge-vp-shrinking-down';
+  readonly bgColor: string;
+  readonly textColor: string;
+  readonly borderColor: string;
+}
+
+/**
+ * 量价四象限展示语义映射：
+ * - 颜色严格红涨绿跌并跟随价格方向（上涨红系、下跌绿系）
+ * - 放量采用实底强调，缩量采用浅底描边区分
+ */
+export function formatVolumePriceQuadrant(
+  quadrant: VolumePriceQuadrantType
+): VolumePriceQuadrantDisplay {
+  switch (quadrant) {
+    case 'EXPANDING_UP':
+      return {
+        label: '放量上涨',
+        badgeClass: 'badge-vp-expanding-up',
+        bgColor: 'rgba(218, 54, 51, 0.88)',
+        textColor: '#ffffff',
+        borderColor: 'rgba(255, 123, 114, 0.72)',
+      };
+    case 'EXPANDING_DOWN':
+      return {
+        label: '放量下跌',
+        badgeClass: 'badge-vp-expanding-down',
+        bgColor: 'rgba(35, 134, 54, 0.88)',
+        textColor: '#ffffff',
+        borderColor: 'rgba(86, 211, 100, 0.72)',
+      };
+    case 'SHRINKING_UP':
+      return {
+        label: '缩量上涨',
+        badgeClass: 'badge-vp-shrinking-up',
+        bgColor: 'rgba(248, 81, 73, 0.1)',
+        textColor: '#ff948d',
+        borderColor: 'rgba(248, 81, 73, 0.6)',
+      };
+    case 'SHRINKING_DOWN':
+      return {
+        label: '缩量下跌',
+        badgeClass: 'badge-vp-shrinking-down',
+        bgColor: 'rgba(46, 160, 67, 0.1)',
+        textColor: '#6ee27e',
+        borderColor: 'rgba(46, 160, 67, 0.6)',
+      };
+  }
+}
+
+export interface SymbolStatusBadgeView {
+  readonly label: string;
+  readonly badgeClass: string;
+  readonly quadrant: VolumePriceQuadrantType | null;
+  readonly title?: string;
+}
+
+/**
+ * 统一解析单只指数/自选股的状态徽章（用于标准模式 HUD、详情标的头部、复盘控制台标的头部）：
+ * 1. 全局行情陈旧 → 显式展示「陈旧」告警徽章，抑制四象限；
+ * 2. 标的降级（不含纯日历推断降级 calendarDegraded）→ 显式展示「降级」告警徽章，抑制四象限；
+ * 3. 非降级且满足量价四象限 → 展示四字量价象限徽章；
+ * 4. 其余平量/平盘/缺信号场景 → 回退至既有两字量能徽章（放量/缩量/平量/待比对）。
+ */
+export function resolveSymbolStatusBadge(
+  item: SymbolEnergySnapshot | null | undefined,
+  options?: { stale?: boolean }
+): SymbolStatusBadgeView {
+  if (options?.stale) {
+    return {
+      label: '陈旧',
+      badgeClass: 'badge-warn',
+      quadrant: null,
+      title: '全局行情数据陈旧，暂不判定量价状态',
+    };
+  }
+  if (item?.degraded) {
+    return {
+      label: '降级',
+      badgeClass: 'badge-warn',
+      quadrant: null,
+      title: item.degradedReason ?? '该标的数据降级，暂不判定量价状态',
+    };
+  }
+  if (item) {
+    const quadrant = evaluateVolumePriceQuadrant({
+      volumeState: item.metrics?.volumeState,
+      changePct: item.quote?.changePct,
+      price: item.quote ? item.quote.price : resolveSymbolPrice(item),
+      prevClose: item.quote ? item.quote.prevClose : null,
+      prevSeries: item.prevSeries,
+      degraded: item.degraded,
+      stale: options?.stale,
+    });
+    if (quadrant) {
+      const meta = formatVolumePriceQuadrant(quadrant);
+      return {
+        label: meta.label,
+        badgeClass: meta.badgeClass,
+        quadrant,
+      };
+    }
+  }
+  const vol = formatVolumeState(item?.metrics?.volumeState);
+  return {
+    label: vol.label,
+    badgeClass: `badge-${vol.tone}`,
+    quadrant: null,
+  };
 }
 
 export function formatPhaseLabel(phase: MarketPhaseType | undefined): string {

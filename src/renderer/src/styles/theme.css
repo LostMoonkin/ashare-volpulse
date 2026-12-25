@@ -314,6 +314,7 @@ body,
 .badge {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 10px;
@@ -357,6 +358,31 @@ body,
   border: 1px solid rgba(139, 148, 158, 0.26);
 }
 
+/* 量价四象限徽章：红涨绿跌跟随价格方向；放量实底强调，缩量浅底描边 */
+.badge-vp-expanding-up {
+  background: rgba(218, 54, 51, 0.88);
+  color: #ffffff;
+  border: 1px solid rgba(255, 123, 114, 0.72);
+}
+
+.badge-vp-expanding-down {
+  background: rgba(35, 134, 54, 0.88);
+  color: #ffffff;
+  border: 1px solid rgba(86, 211, 100, 0.72);
+}
+
+.badge-vp-shrinking-up {
+  background: rgba(248, 81, 73, 0.08);
+  color: #ff948d;
+  border: 1px solid rgba(248, 81, 73, 0.58);
+}
+
+.badge-vp-shrinking-down {
+  background: rgba(46, 160, 67, 0.08);
+  color: #6ee27e;
+  border: 1px solid rgba(46, 160, 67, 0.58);
+}
+
 /* HUD 指数行与自选股行 */
 .hud-list-section {
   background: var(--bg-card);
@@ -376,7 +402,7 @@ body,
 
 .hud-quote-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) 54px 54px 64px 44px;
+  grid-template-columns: minmax(0, 1fr) 50px 52px 58px 56px;
   align-items: center;
   gap: 4px;
   padding: 4px 5px;
@@ -385,6 +411,10 @@ body,
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition: background 0.12s ease;
+}
+
+.hud-quote-row:not(.hud-quote-row-minimal) > .badge {
+  justify-self: end;
 }
 
 .hud-quote-row:hover {
@@ -408,22 +438,53 @@ body,
 .quote-code {
   font-size: 9px;
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .hud-quote-price {
   text-align: right;
   color: var(--text-primary);
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .hud-quote-pct {
   text-align: right;
   font-weight: 600;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .hud-quote-turn {
   text-align: right;
   color: var(--text-secondary);
   font-size: 10px;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* 标准模式 HUD 窄宽自适应（适配 340px 最小宽与 85%–150% 缩放，避免四字徽章裁切或列重叠；不影响极简模式） */
+@media (max-width: 375px) {
+  .hud-quote-row:not(.hud-quote-row-minimal) {
+    grid-template-columns: minmax(0, 1fr) 46px 48px 52px 52px;
+    gap: 3px;
+    padding: 4px 3px;
+    font-size: 10.5px;
+  }
+
+  .hud-quote-row:not(.hud-quote-row-minimal) .scope-tag,
+  .hud-quote-row:not(.hud-quote-row-minimal) .quote-code {
+    display: none;
+  }
+
+  .hud-quote-row:not(.hud-quote-row-minimal) .hud-quote-turn {
+    font-size: 9.5px;
+  }
+
+  .hud-quote-row:not(.hud-quote-row-minimal) > .badge-compact {
+    padding: 0 3px;
+    font-size: 9px;
+  }
 }
 
 .hud-watchlist-section {

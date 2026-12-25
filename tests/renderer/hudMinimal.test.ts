@@ -409,4 +409,85 @@ describe('HUD minimal mode', () => {
     expect(unverifiedMinHtml).toContain('系统托盘未就绪');
     expect((unverifiedMinHtml.match(/<button\b/g) ?? []).length).toBe(1);
   });
+
+  it('renders volume-price quadrant badges in standard HUD, keeps MARKET_TOTAL and minimal HUD unchanged, and handles calendarDegraded/degraded/stale accurately', () => {
+    const expandingDownStock = makeStock('300750.SZ', '宁德时代', 212.5, -1.25);
+    const shrinkingUpStock: SymbolEnergySnapshot = {
+      ...makeStock('600519.SH', '贵州茅台', 1580, 1.4),
+      metrics: {
+        ...makeStock('600519.SH', '贵州茅台', 1580, 1.4).metrics!,
+        volumeState: 'SHRINKING',
+      },
+    };
+    const flatPriceStock = makeStock('000001.SZ', '平安银行', 11.42, 0.1);
+    const degradedWithTurnoverStock: SymbolEnergySnapshot = {
+      ...makeStock('601318.SH', '中国平安', 48.2, 2.1),
+      degraded: true,
+      degradedReason: 'MISSING_MINUTES',
+    };
+
+    const market = makeMarketState({
+      indices: [makeIndex('000001.SH', '上证指数')],
+      watchlist: [
+        expandingDownStock,
+        shrinkingUpStock,
+        flatPriceStock,
+        degradedWithTurnoverStock,
+      ],
+    });
+    // 模拟未配置同花顺 API Key 导致的纯日历推断降级：不应阻断标准 HUD 四象限展示
+    market.status.calendarSource = 'inferred_degraded';
+    market.status.calendarDegraded = true;
+    market.status.degraded = true;
+    market.status.degradedReasons = ['CALENDAR_INFERRED_DEGRADED'];
+    market.marketTotal.degraded = false;
+
+    const stdHtml = renderHud({
+      shell: makeShellState('standard'),
+      market,
+    });
+
+    // 1. 放量下跌显示绿色实底「放量下跌」，缩量上涨显示红色描边「缩量上涨」，指数行显示「放量上涨」
+    expect(stdHtml).toContain('badge-vp-expanding-down">放量下跌</span>');
+    expect(stdHtml).toContain('badge-vp-shrinking-up">缩量上涨</span>');
+    expect(stdHtml).toContain('badge-vp-expanding-up">放量上涨</span>');
+    // 2. 平盘涨跌幅（+0.1%）回退两字「放量」；标的降级（即使有成交额）显式显示「降级」
+    expect(stdHtml).toContain('badge-compact badge-up">放量</span>');
+    expect(stdHtml).toContain('badge-compact badge-warn" title="MISSING_MINUTES">降级</span>');
+
+    // 3. 沪深两市总成交额 Hero 区域绝不出现四象限徽章，保留两字「放量」
+    const heroSlice = stdHtml.slice(
+      stdHtml.indexOf('hud-hero'),
+      stdHtml.indexOf('hud-list-section')
+    );
+    expect(heroSlice).toContain('>放量</span>');
+    expect(heroSlice).not.toContain('放量上涨');
+    expect(heroSlice).not.toContain('放量下跌');
+    expect(heroSlice).not.toContain('缩量上涨');
+    expect(heroSlice).not.toContain('缩量下跌');
+
+    // 4. 全局行情陈旧时，标准模式指数与自选股行全部显示「陈旧」，不显示四象限
+    const staleHtml = renderHud({
+      shell: makeShellState('standard'),
+      market: {
+        ...market,
+        status: { ...market.status, stale: true },
+      },
+    });
+    expect(staleHtml).toContain('badge-compact badge-warn" title="全局行情数据陈旧，暂不判定量价状态">陈旧</span>');
+    expect(staleHtml).not.toContain('放量上涨');
+    expect(staleHtml).not.toContain('放量下跌');
+    expect(staleHtml).not.toContain('缩量上涨');
+    expect(staleHtml).not.toContain('缩量下跌');
+
+    // 5. 极简模式 HUD 保持现状（不渲染四象限徽章）
+    const minimalHtml = renderHud({
+      shell: makeShellState('minimal'),
+      market,
+    });
+    expect(minimalHtml).not.toContain('放量上涨');
+    expect(minimalHtml).not.toContain('放量下跌');
+    expect(minimalHtml).not.toContain('缩量上涨');
+    expect(minimalHtml).not.toContain('缩量下跌');
+  });
 });

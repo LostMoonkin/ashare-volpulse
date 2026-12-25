@@ -24,6 +24,7 @@ import {
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
+  resolveSymbolStatusBadge,
   resolveSymbolTurnover,
 } from '../utils/format';
 
@@ -455,14 +456,16 @@ export function HudContent({
                 const price = resolveSymbolPrice(item);
                 const pct = resolveSymbolChangePct(item);
                 const turnover = resolveSymbolTurnover(item);
-                const badge = formatVolumeState(item.metrics?.volumeState);
+                const statusBadge = resolveSymbolStatusBadge(item, {
+                  stale: Boolean(status?.stale),
+                });
                 const toneClass = getSignedToneClass(pct);
                 return (
                   <div
                     key={item.symbol}
                     className="hud-quote-row"
                     onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
-                    title={`点击查看 ${item.name} 分时对比图`}
+                    title={`点击查看 ${item.name}${item.scope ? ` (${item.scope})` : ''} 分时对比图`}
                   >
                     <div className="hud-quote-name">
                       <span className="quote-title">{item.name}</span>
@@ -473,8 +476,11 @@ export function HudContent({
                     <span className="hud-quote-turn">
                       {turnover !== null ? formatTurnover(turnover) : '降级'}
                     </span>
-                    <span className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}>
-                      {item.degraded && turnover === null ? '降级' : badge.label}
+                    <span
+                      className={`badge badge-compact ${statusBadge.badgeClass}`}
+                      title={statusBadge.title}
+                    >
+                      {statusBadge.label}
                     </span>
                   </div>
                 );
@@ -517,7 +523,9 @@ export function HudContent({
                   const price = resolveSymbolPrice(item);
                   const pct = resolveSymbolChangePct(item);
                   const turnover = resolveSymbolTurnover(item);
-                  const badge = formatVolumeState(item.metrics?.volumeState);
+                  const statusBadge = resolveSymbolStatusBadge(item, {
+                    stale: Boolean(status?.stale),
+                  });
                   const toneClass = getSignedToneClass(pct);
                   return (
                     <div
@@ -536,9 +544,10 @@ export function HudContent({
                         {turnover !== null ? formatTurnover(turnover) : '降级'}
                       </span>
                       <span
-                        className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}
+                        className={`badge badge-compact ${statusBadge.badgeClass}`}
+                        title={statusBadge.title}
                       >
-                        {item.degraded && turnover === null ? '降级' : badge.label}
+                        {statusBadge.label}
                       </span>
                     </div>
                   );

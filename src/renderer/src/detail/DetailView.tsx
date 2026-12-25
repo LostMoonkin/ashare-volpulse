@@ -22,6 +22,7 @@ import {
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
+  resolveSymbolStatusBadge,
   resolveSymbolTurnover,
 } from '../utils/format';
 import { ZoomToast } from '../components/ZoomToast';
@@ -394,6 +395,10 @@ export function DetailView() {
       : selectedSnapshot?.degradedReason ?? null;
 
   const volBadge = formatVolumeState(metrics?.volumeState);
+  const symbolStatusBadge =
+    selectedSymbol === MARKET_TOTAL_SYMBOL
+      ? null
+      : resolveSymbolStatusBadge(selectedSnapshot, { stale: Boolean(market?.status.stale) });
   const todayAlertsCount = activeTradeDate
     ? alerts.filter((item) => item.tradeDate === activeTradeDate).length
     : 0;
@@ -550,12 +555,23 @@ export function DetailView() {
                     )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    {targetDegraded && (
-                      <span className="badge badge-warn" title={targetDegradedReason ?? ''}>
-                        降级
+                    {symbolStatusBadge ? (
+                      <span
+                        className={`badge ${symbolStatusBadge.badgeClass}`}
+                        title={symbolStatusBadge.title}
+                      >
+                        {symbolStatusBadge.label}
                       </span>
+                    ) : (
+                      <>
+                        {targetDegraded && (
+                          <span className="badge badge-warn" title={targetDegradedReason ?? ''}>
+                            降级
+                          </span>
+                        )}
+                        <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
+                      </>
                     )}
-                    <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -634,6 +650,8 @@ export function DetailView() {
                   symbol={selectedSymbol}
                   alerts={alerts}
                   slopeWindow={metrics?.slopeWindow ?? monitorConfig?.slopeWindow ?? 5}
+                  expandThresholdPct={monitorConfig?.expandThresholdPct}
+                  shrinkThresholdPct={monitorConfig?.shrinkThresholdPct}
                   uiZoomFactor={shell?.settings.uiZoomFactor}
                 />
                 <div className="chart-meta-bar">

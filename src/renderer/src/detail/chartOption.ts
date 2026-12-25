@@ -6,7 +6,12 @@ import {
   type EnergyChartDataset,
 } from '../../../shared/chartData';
 import { isExchangeFundSymbol } from '../../../shared/constants';
-import { formatSignedPct, formatTurnover, getSignedToneColor } from '../utils/format';
+import {
+  formatSignedPct,
+  formatTurnover,
+  formatVolumePriceQuadrant,
+  getSignedToneColor,
+} from '../utils/format';
 
 export interface AxisUnitScale {
   divisor: number;
@@ -235,6 +240,7 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         const pBar = dataset.prevBar[slotIndex];
         const marginalDevVal = dataset.marginalDevSeries[slotIndex];
         const slopeVal = dataset.slopeSeries[slotIndex];
+        const quadrantVal = slotIndex > 0 ? (dataset.quadrantSeries?.[slotIndex] ?? null) : null;
 
         const lines: string[] = [
           `<div style="font-weight:600;margin-bottom:4px;">${safeName} · ${timeLabel}</div>`,
@@ -251,6 +257,12 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         if (priceVal !== null) {
           const priceDigits = isExchangeFundSymbol(dataset.symbol) ? 3 : 2;
           lines.push(`<div>${safePriceName}：<b>${priceVal.toFixed(priceDigits)}</b></div>`);
+        }
+        if (quadrantVal !== null) {
+          const qMeta = formatVolumePriceQuadrant(quadrantVal);
+          lines.push(
+            `<div style="margin-top:2px;">量价状态：<span style="display:inline-block;padding:0 5px;border-radius:999px;font-size:10px;font-weight:600;line-height:1.5;background:${qMeta.bgColor};color:${qMeta.textColor};border:1px solid ${qMeta.borderColor};">${qMeta.label}</span></div>`
+          );
         }
         if (slotIndex > 0) {
           lines.push(

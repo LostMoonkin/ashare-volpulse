@@ -398,4 +398,174 @@ describe('buildEnergyChartDataset', () => {
     expect(dataset.todayBar[66]).toBeNull(); // m=65 跨缺口，拒绝渲染 39.5 亿巨柱
     expect(dataset.todayBar[67]).toBe(0.06e9); // m=66 与 m=65 相邻
   });
+
+  it('computes historical volumeState and volume-price quadrants using configured thresholds, keeps 09:25 null, and overrides live unclosed minute', () => {
+    const base = makeDashboard();
+    // 构造 240 根昨日分时（收盘价 prevClose = 100.0，第 0..5 分钟累计额 100..600）
+    const prevBars: IntradayBarRow[] = Array.from({ length: 240 }, (_, m) => ({
+      symbol: '300750.SZ',
+      tradeDate: '2026-11-24',
+      minuteIndex: m,
+      minuteStr: m === 239 ? '15:00' : `09:${String(30 + (m % 30)).padStart(2, '0')}`,
+      price: m === 239 ? 100.0 : 99.5,
+      cumVolume: (m + 1) * 1000,
+      cumTurnover: (m + 1) * 1e8,
+      barTurnover: 1e8,
+      source: 'tencent',
+    }));
+
+    // 今日分时：
+    // m=0: 同比 +7%（在 ±10% 自定义阈值下应为 FLAT），涨幅 +2%
+    // m=1: 同比 +12%（>= +10% -> EXPANDING），涨幅 +1.5%（> +0.1% -> EXPANDING_UP）
+    // m=2: 同比 -12%（<= -10% -> SHRINKING），涨幅 +1.5%（-> SHRINKING_UP）
+    // m=3: 同比 +15%（EXPANDING），涨跌幅恰好 +0.1%（平盘 -> quadrant null）
+    // m=4: 实盘未闭合分钟（原始累计额仅 4.5e8 < 昨日 5e8，但后端插值 metrics.volumeState='EXPANDING' 且 quote.changePct=-1.2）
+    const todayBars: IntradayBarRow[] = [
+      { ...prevBars[0], tradeDate: '2026-11-25', price: 102.0, cumTurnover: 1.07e8 },
+      { ...prevBars[1], tradeDate: '2026-11-25', price: 101.5, cumTurnover: 2.24e8 },
+      { ...prevBars[2], tradeDate: '2026-11-25', price: 101.5, cumTurnover: 2.64e8 },
+      { ...prevBars[3], tradeDate: '2026-11-25', price: 100.1, cumTurnover: 4.6e8 },
+    ];
+
+    const stockSnapshot = {
+      symbol: '300750.SZ',
+      name: '宁德时代',
+      isIndex: false,
+      quote: {
+        symbol: '300750.SZ',
+        name: '宁德时代',
+        price: 98.8,
+        prevClose: 100.0,
+        open: 102.0,
+        high: 102.0,
+        low: 98.8,
+        changeAmt: -1.2,
+        changePct: -1.2,
+        volumeShares: 5000,
+        turnover: 4.5e8,
+        tradeDate: '2026-11-25',
+        timestampMs: Date.now(),
+        source: 'tencent' as const,
+      },
+      metrics: {
+        minuteIndex: 4,
+        elapsedSeconds: 15,
+        todayCumTurnover: 4.5e8,
+        prevAlignedCumTurnover: 4.1e8,
+        cumDiff: 0.4e8,
+        cumRatio: 0.0975,
+        cumRatioPct: 11.0,
+        predictedFullDayTurnover: null,
+        volumeState: 'EXPANDING' as const,
+        slope: 0.5,
+        windowMultiple: 1.2,
+        windowDeviationPct: 20,
+        slopeWindow: 5,
+      },
+      auctionTurnover: 0.2e8,
+      prevAuctionTurnover: 0.2e8,
+      prevFullDayTurnover: 240e8,
+      todaySeries: todayBars,
+      prevSeries: prevBars,
+      degraded: false,
+      degradedReason: null,
+    };
+
+    const marketWithCalendarDegraded: MarketDashboardState = {
+      ...base,
+      status: {
+        ...base.status,
+        calendarSource: 'inferred_degraded',
+        calendarDegraded: true,
+        degraded: true,
+        degradedReasons: ['CALENDAR_INFERRED_DEGRADED'],
+        stale: false,
+      },
+      watchlist: [stockSnapshot],
+    };
+
+    const dataset = buildEnergyChartDataset({
+      market: marketWithCalendarDegraded,
+      symbol: '300750.SZ',
+      alerts: [],
+      slopeWindow: 5,
+      expandThresholdPct: 10,
+      shrinkThresholdPct: -10,
+    });
+
+    // 09:25 槽位永不返回象限
+    expect(dataset.volumeStateSeries[0]).toBe('UNAVAILABLE');
+    expect(dataset.quadrantSeries[0]).toBeNull();
+
+    // 自定义 ±10% 阈值生效；纯 calendarDegraded 不阻断四象限
+    expect(dataset.volumeStateSeries[1]).toBe('FLAT');
+    expect(dataset.quadrantSeries[1]).toBeNull();
+
+    expect(dataset.volumeStateSeries[2]).toBe('EXPANDING');
+    expect(dataset.quadrantSeries[2]).toBe('EXPANDING_UP');
+
+    expect(dataset.volumeStateSeries[3]).toBe('SHRINKING');
+    expect(dataset.quadrantSeries[3]).toBe('SHRINKING_UP');
+
+    // 平盘边界 +0.1% 不返回象限
+    expect(dataset.volumeStateSeries[4]).toBe('EXPANDING');
+    expect(dataset.quadrantSeries[4]).toBeNull();
+
+    // 实盘未闭合当前分钟（minuteIndex=4 -> slot=5）以主进程线性插值后的 metrics.volumeState 覆写
+    expect(dataset.volumeStateSeries[5]).toBe('EXPANDING');
+    expect(dataset.quadrantSeries[5]).toBe('EXPANDING_DOWN');
+
+    // 两市总成交额恒不返回四象限
+    const totalDataset = buildEnergyChartDataset({
+      market: marketWithCalendarDegraded,
+      symbol: MARKET_TOTAL_SYMBOL,
+      alerts: [],
+    });
+    expect(totalDataset.quadrantSeries.every((q) => q === null)).toBe(true);
+
+    // 全局 stale 或标的 degraded 抑制全部四象限
+    const staleDataset = buildEnergyChartDataset({
+      market: {
+        ...marketWithCalendarDegraded,
+        status: { ...marketWithCalendarDegraded.status, stale: true },
+      },
+      symbol: '300750.SZ',
+      alerts: [],
+      expandThresholdPct: 10,
+      shrinkThresholdPct: -10,
+    });
+    expect(staleDataset.quadrantSeries.every((q) => q === null)).toBe(true);
+
+    const degradedSymbolDataset = buildEnergyChartDataset({
+      market: {
+        ...marketWithCalendarDegraded,
+        watchlist: [{ ...stockSnapshot, degraded: true, degradedReason: 'MISSING_MINUTES' }],
+      },
+      symbol: '300750.SZ',
+      alerts: [],
+      expandThresholdPct: 10,
+      shrinkThresholdPct: -10,
+    });
+    expect(degradedSymbolDataset.quadrantSeries.every((q) => q === null)).toBe(true);
+
+    // 静态复盘无实时快照且昨日分时缺 minuteIndex === 239 时，不得产出四象限
+    const noClosePrevDataset = buildEnergyChartDataset({
+      market: {
+        ...marketWithCalendarDegraded,
+        watchlist: [
+          {
+            ...stockSnapshot,
+            quote: null,
+            metrics: null,
+            prevSeries: prevBars.slice(0, 239), // 仅 0..238，缺 239
+          },
+        ],
+      },
+      symbol: '300750.SZ',
+      alerts: [],
+      expandThresholdPct: 10,
+      shrinkThresholdPct: -10,
+    });
+    expect(noClosePrevDataset.quadrantSeries.every((q) => q === null)).toBe(true);
+  });
 });
