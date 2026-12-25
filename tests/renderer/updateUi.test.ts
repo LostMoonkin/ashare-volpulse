@@ -189,10 +189,28 @@ describe('UpdateBanner, UpdateChangelogModal and SettingsPanel update section', 
       enabledOptionalIndices: [],
     };
 
+    const defaultHtml = renderToStaticMarkup(
+      createElement(SettingsPanel, {
+        shell,
+        monitorConfig,
+        updateState: makeUpdateState(),
+        bossKeyInput: 'Alt+Shift+A',
+        bossKeyFeedback: shell.bossKeyStatus,
+        onBossKeyInputChange: vi.fn(),
+        onSaveBossKey: vi.fn(async () => {}),
+        onKeepCurrentBossKey: vi.fn(async () => {}),
+        onMonitorConfigUpdated: vi.fn(),
+      })
+    );
+    expect(defaultHtml).toContain('新版本 v0.1.9');
+    expect(defaultHtml).toContain('发现可用新版本');
+    expect(defaultHtml).not.toContain('应用更新（GitHub Release）');
+
     const html = renderToStaticMarkup(
       createElement(SettingsPanel, {
         shell,
         monitorConfig,
+        activeSubPage: 'system',
         updateState: makeUpdateState(),
         bossKeyInput: 'Alt+Shift+A',
         bossKeyFeedback: shell.bossKeyStatus,

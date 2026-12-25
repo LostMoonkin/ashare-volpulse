@@ -77,6 +77,7 @@ describe('UI zoom rendering & toast formatting', () => {
       createElement(SettingsPanel, {
         shell: makeShellState(1.25),
         monitorConfig: makeMonitorConfig(),
+        activeSubPage: 'desktop',
         bossKeyInput: 'Alt+Shift+A',
         bossKeyFeedback: { accelerator: 'Alt+Shift+A', registered: true, conflictMessage: null },
         onBossKeyInputChange: vi.fn(),
@@ -96,6 +97,7 @@ describe('UI zoom rendering & toast formatting', () => {
       createElement(SettingsPanel, {
         shell: makeShellState(1.0),
         monitorConfig: makeMonitorConfig(),
+        activeSubPage: 'desktop',
         bossKeyInput: 'Alt+Shift+A',
         bossKeyFeedback: { accelerator: 'Alt+Shift+A', registered: true, conflictMessage: null },
         onBossKeyInputChange: vi.fn(),

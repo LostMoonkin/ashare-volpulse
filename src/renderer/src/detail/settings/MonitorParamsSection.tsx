@@ -81,7 +81,7 @@ export function reconcileMonitorParamsDraft(
   };
 }
 
-function hasUnsavedNonBaselineDraft(
+export function hasUnsavedNonBaselineDraft(
   committed: MonitorConfig,
   draft: MonitorConfig,
   numDraft: NumericDraftStrings
@@ -114,6 +114,11 @@ export interface MonitorParamsSectionProps {
   monitorSavedTip: string | null;
   monitorError: string | null;
   onApplyMonitorPatch: (patch: Partial<MonitorConfig>) => Promise<void>;
+  draft?: MonitorConfig | null;
+  numDraft?: NumericDraftStrings | null;
+  onDraftChange?: (next: MonitorConfig) => void;
+  onNumDraftChange?: (next: NumericDraftStrings) => void;
+  onSaveMonitorParams?: (patch: Partial<MonitorConfig>) => Promise<void>;
 }
 
 /** 区块 2：行情轮询与放缩量/斜率告警参数（含数值草稿输入保护） */
@@ -123,26 +128,55 @@ export function MonitorParamsSection({
   monitorSavedTip,
   monitorError,
   onApplyMonitorPatch,
+  draft: controlledDraft,
+  numDraft: controlledNumDraft,
+  onDraftChange,
+  onNumDraftChange,
+  onSaveMonitorParams,
 }: MonitorParamsSectionProps) {
-  const [draft, setDraft] = useState<MonitorConfig | null>(monitorConfig);
-  const [numDraft, setNumDraft] = useState<NumericDraftStrings | null>(
+  const isControlled = controlledDraft !== undefined && controlledNumDraft !== undefined;
+  const [internalDraft, setInternalDraft] = useState<MonitorConfig | null>(monitorConfig);
+  const [internalNumDraft, setInternalNumDraft] = useState<NumericDraftStrings | null>(
     monitorConfig ? toNumericDraftStrings(monitorConfig) : null
   );
   const [pendingBaselineMode, setPendingBaselineMode] = useState<BaselineMode | null>(null);
   const prevConfigRef = useRef<MonitorConfig | null>(monitorConfig);
-  const draftRef = useRef<MonitorConfig | null>(draft);
-  const numDraftRef = useRef<NumericDraftStrings | null>(numDraft);
+  const draftRef = useRef<MonitorConfig | null>(isControlled ? controlledDraft : internalDraft);
+  const numDraftRef = useRef<NumericDraftStrings | null>(
+    isControlled ? controlledNumDraft : internalNumDraft
+  );
   const forceSyncNextConfigRef = useRef(false);
+
+  const draft = isControlled ? controlledDraft : internalDraft;
+  const numDraft = isControlled ? controlledNumDraft : internalNumDraft;
   draftRef.current = draft;
   numDraftRef.current = numDraft;
 
+  const updateDraft = (next: MonitorConfig) => {
+    if (isControlled) {
+      onDraftChange?.(next);
+    } else {
+      setInternalDraft(next);
+    }
+  };
+
+  const updateNumDraft = (next: NumericDraftStrings) => {
+    if (isControlled) {
+      onNumDraftChange?.(next);
+    } else {
+      setInternalNumDraft(next);
+    }
+  };
+
   useEffect(() => {
+    if (isControlled) return;
     if (monitorError) {
       forceSyncNextConfigRef.current = false;
     }
-  }, [monitorError]);
+  }, [isControlled, monitorError]);
 
   useEffect(() => {
+    if (isControlled) return;
     if (monitorConfig) {
       const prev = prevConfigRef.current;
       const forceSync = forceSyncNextConfigRef.current;
@@ -155,10 +189,10 @@ export function MonitorParamsSection({
         numDraftRef.current,
         forceSync
       );
-      setDraft(reconciled.draft);
-      setNumDraft(reconciled.numDraft);
+      setInternalDraft(reconciled.draft);
+      setInternalNumDraft(reconciled.numDraft);
     }
-  }, [monitorConfig]);
+  }, [isControlled, monitorConfig]);
 
   const committedBaselineMode: BaselineMode = monitorConfig?.baselineMode ?? 'prev_day';
   const activeBaselineMode: BaselineMode = pendingBaselineMode ?? committedBaselineMode;
@@ -168,7 +202,9 @@ export function MonitorParamsSection({
 
   const handleSelectBaselineMode = async (mode: BaselineMode) => {
     if (!monitorConfig || savingMonitor || mode === committedBaselineMode) return;
-    forceSyncNextConfigRef.current = false;
+    if (!isControlled) {
+      forceSyncNextConfigRef.current = false;
+    }
     setPendingBaselineMode(mode);
     try {
       await onApplyMonitorPatch({ baselineMode: mode });
@@ -179,7 +215,9 @@ export function MonitorParamsSection({
 
   const handleSaveMonitorDraft = () => {
     if (!draft || !numDraft) return;
-    forceSyncNextConfigRef.current = true;
+    if (!isControlled) {
+      forceSyncNextConfigRef.current = true;
+    }
     const payload: Partial<MonitorConfig> = {
       pollingIntervalSec: draft.pollingIntervalSec,
       baselineMode: committedBaselineMode,
@@ -212,7 +250,8 @@ export function MonitorParamsSection({
       ),
       cooldownMinutes: parseFiniteOrFallback(numDraft.cooldownMinutes, draft.cooldownMinutes),
     };
-    void onApplyMonitorPatch(payload);
+    const saveHandler = onSaveMonitorParams ?? onApplyMonitorPatch;
+    void saveHandler(payload);
   };
 
   return (
@@ -278,7 +317,7 @@ export function MonitorParamsSection({
                 step={1}
                 value={draft.pollingIntervalSec}
                 onChange={(e) =>
-                  setDraft({ ...draft, pollingIntervalSec: Number(e.target.value) })
+                  updateDraft({ ...draft, pollingIntervalSec: Number(e.target.value) })
                 }
               />
               <span className="muted-mono" style={{ width: '32px', textAlign: 'right' }}>
@@ -304,7 +343,7 @@ export function MonitorParamsSection({
                   className="num-input"
                   value={numDraft.expandThresholdPct}
                   onChange={(e) =>
-                    setNumDraft({ ...numDraft, expandThresholdPct: e.target.value })
+                    updateNumDraft({ ...numDraft, expandThresholdPct: e.target.value })
                   }
                 />
                 <span>%</span>
@@ -317,7 +356,7 @@ export function MonitorParamsSection({
                   className="num-input"
                   value={numDraft.shrinkThresholdPct}
                   onChange={(e) =>
-                    setNumDraft({ ...numDraft, shrinkThresholdPct: e.target.value })
+                    updateNumDraft({ ...numDraft, shrinkThresholdPct: e.target.value })
                   }
                 />
                 <span>%</span>
@@ -336,7 +375,7 @@ export function MonitorParamsSection({
                   key={w}
                   type="button"
                   className={`seg-btn ${draft.slopeWindow === w ? 'active' : ''}`}
-                  onClick={() => setDraft({ ...draft, slopeWindow: w as SlopeWindowOption })}
+                  onClick={() => updateDraft({ ...draft, slopeWindow: w as SlopeWindowOption })}
                 >
                   {w} 分钟
                 </button>
@@ -358,7 +397,7 @@ export function MonitorParamsSection({
                   className="num-input"
                   value={numDraft.surgeSlopeThreshold}
                   onChange={(e) =>
-                    setNumDraft({ ...numDraft, surgeSlopeThreshold: e.target.value })
+                    updateNumDraft({ ...numDraft, surgeSlopeThreshold: e.target.value })
                   }
                 />
                 <span>%/分</span>
@@ -371,7 +410,7 @@ export function MonitorParamsSection({
                   className="num-input"
                   value={numDraft.surgeMultipleThreshold}
                   onChange={(e) =>
-                    setNumDraft({ ...numDraft, surgeMultipleThreshold: e.target.value })
+                    updateNumDraft({ ...numDraft, surgeMultipleThreshold: e.target.value })
                   }
                 />
                 <span>x</span>
@@ -393,7 +432,7 @@ export function MonitorParamsSection({
                   className="num-input"
                   value={numDraft.shrinkSlopeThreshold}
                   onChange={(e) =>
-                    setNumDraft({ ...numDraft, shrinkSlopeThreshold: e.target.value })
+                    updateNumDraft({ ...numDraft, shrinkSlopeThreshold: e.target.value })
                   }
                 />
                 <span>%/分</span>
@@ -406,7 +445,7 @@ export function MonitorParamsSection({
                   className="num-input"
                   value={numDraft.shrinkMultipleThreshold}
                   onChange={(e) =>
-                    setNumDraft({ ...numDraft, shrinkMultipleThreshold: e.target.value })
+                    updateNumDraft({ ...numDraft, shrinkMultipleThreshold: e.target.value })
                   }
                 />
                 <span>x</span>
@@ -426,7 +465,7 @@ export function MonitorParamsSection({
                     key={mode}
                     type="button"
                     className={`seg-btn ${draft.matchMode === mode ? 'active' : ''}`}
-                    onClick={() => setDraft({ ...draft, matchMode: mode })}
+                    onClick={() => updateDraft({ ...draft, matchMode: mode })}
                   >
                     {mode === 'AND' ? '且 (AND)' : '或 (OR)'}
                   </button>
@@ -442,7 +481,7 @@ export function MonitorParamsSection({
                   className="num-input"
                   value={numDraft.cooldownMinutes}
                   onChange={(e) =>
-                    setNumDraft({ ...numDraft, cooldownMinutes: e.target.value })
+                    updateNumDraft({ ...numDraft, cooldownMinutes: e.target.value })
                   }
                 />
                 <span>分</span>
@@ -451,7 +490,7 @@ export function MonitorParamsSection({
                 <input
                   type="checkbox"
                   checked={draft.alertsEnabled}
-                  onChange={(e) => setDraft({ ...draft, alertsEnabled: e.target.checked })}
+                  onChange={(e) => updateDraft({ ...draft, alertsEnabled: e.target.checked })}
                 />
                 <span>启用全局告警</span>
               </label>

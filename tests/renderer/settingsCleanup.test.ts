@@ -88,11 +88,26 @@ const samplePreviewWinDev: UninstallCleanupPreview = {
 };
 
 describe('SettingsPanel uninstall cleanup UI and confirmation modal', () => {
-  it('renders a single full-cleanup entry button in SettingsPanel without multi-tier or legacy options', () => {
+  it('renders a single full-cleanup entry button in SettingsPanel system subpage without multi-tier or legacy options', () => {
+    const defaultHtml = renderToStaticMarkup(
+      createElement(SettingsPanel, {
+        shell: makeShellState(false),
+        monitorConfig: sampleMonitorConfig,
+        bossKeyInput: 'Alt+Shift+A',
+        bossKeyFeedback: makeShellState(false).bossKeyStatus,
+        onBossKeyInputChange: vi.fn(),
+        onSaveBossKey: vi.fn(async () => {}),
+        onKeepCurrentBossKey: vi.fn(async () => {}),
+        onMonitorConfigUpdated: vi.fn(),
+      })
+    );
+    expect(defaultHtml).not.toContain('全量清理并退出…');
+
     const html = renderToStaticMarkup(
       createElement(SettingsPanel, {
         shell: makeShellState(false),
         monitorConfig: sampleMonitorConfig,
+        activeSubPage: 'system',
         bossKeyInput: 'Alt+Shift+A',
         bossKeyFeedback: makeShellState(false).bossKeyStatus,
         onBossKeyInputChange: vi.fn(),

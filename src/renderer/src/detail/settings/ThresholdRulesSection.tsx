@@ -91,6 +91,39 @@ export function reconcileThresholdRulesDraft(
   return toThresholdRulesDraft(nextConfig);
 }
 
+/** 比较阈值规则草稿与当前已提交配置，判断是否存在未保存修改 */
+export function hasUnsavedThresholdDraft(
+  committed: MonitorConfig,
+  draft: ThresholdRulesDraft
+): boolean {
+  const baseline = toThresholdRulesDraft(committed);
+  if (
+    draft.milestonesText !== baseline.milestonesText ||
+    draft.predictedAboveYi !== baseline.predictedAboveYi ||
+    draft.predictedBelowYi !== baseline.predictedBelowYi
+  ) {
+    return true;
+  }
+  for (const meta of MANAGED_DISPLAY_INDICES) {
+    const sym = meta.symbol as ManagedDisplayIndexSymbol;
+    const curRow = draft.indices[sym];
+    const baseRow = baseline.indices[sym];
+    if (!curRow) {
+      return true;
+    }
+    if (
+      curRow.enabled !== baseRow.enabled ||
+      curRow.priceAbove !== baseRow.priceAbove ||
+      curRow.priceBelow !== baseRow.priceBelow ||
+      curRow.changePctAbove !== baseRow.changePctAbove ||
+      curRow.changePctBelow !== baseRow.changePctBelow
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export type ThresholdRulesValidationResult =
   | {
       ok: true;
@@ -205,6 +238,12 @@ export interface ThresholdRulesSectionProps {
   onSaveThresholdRules: (
     patch: Pick<MonitorConfig, 'marketThresholds' | 'indexThresholds'>
   ) => Promise<MonitorConfig>;
+  draft?: ThresholdRulesDraft | null;
+  onDraftChange?: (
+    updater:
+      | ThresholdRulesDraft
+      | ((prev: ThresholdRulesDraft | null) => ThresholdRulesDraft | null)
+  ) => void;
 }
 
 /** 区块 3：阈值提醒（两市成交额里程碑 / 全天预测阈值 + 核心/扩展指数价格与涨跌幅提醒） */
@@ -212,19 +251,35 @@ export function ThresholdRulesSection({
   monitorConfig,
   savingMonitor = false,
   onSaveThresholdRules,
+  draft: controlledDraft,
+  onDraftChange,
 }: ThresholdRulesSectionProps) {
-  const [draft, setDraft] = useState<ThresholdRulesDraft | null>(
+  const isControlled = controlledDraft !== undefined;
+  const [internalDraft, setInternalDraft] = useState<ThresholdRulesDraft | null>(
     monitorConfig ? toThresholdRulesDraft(monitorConfig) : null
   );
   const [saving, setSaving] = useState(false);
   const [savedTip, setSavedTip] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
 
+  const draft = isControlled ? controlledDraft : internalDraft;
   const prevConfigRef = useRef<MonitorConfig | null>(monitorConfig);
   const draftRef = useRef<ThresholdRulesDraft | null>(draft);
   const mountedRef = useRef(true);
   const tipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   draftRef.current = draft;
+
+  const updateDraft = (
+    updater:
+      | ThresholdRulesDraft
+      | ((prev: ThresholdRulesDraft | null) => ThresholdRulesDraft | null)
+  ) => {
+    if (isControlled) {
+      onDraftChange?.(updater);
+    } else {
+      setInternalDraft(updater);
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -237,12 +292,13 @@ export function ThresholdRulesSection({
   }, []);
 
   useEffect(() => {
+    if (isControlled) return;
     if (!monitorConfig) return;
     const prev = prevConfigRef.current;
     prevConfigRef.current = monitorConfig;
     const nextDraft = reconcileThresholdRulesDraft(prev, monitorConfig, draftRef.current, false);
-    setDraft(nextDraft);
-  }, [monitorConfig]);
+    setInternalDraft(nextDraft);
+  }, [isControlled, monitorConfig]);
 
   const displayedIndexSet = useMemo(() => {
     const core = monitorConfig?.enabledCoreIndices ?? CORE_INDEX_SYMBOLS;
@@ -259,7 +315,7 @@ export function ThresholdRulesSection({
     symbol: ManagedDisplayIndexSymbol,
     patch: Partial<IndexRuleDraftRow>
   ) => {
-    setDraft((prev) => {
+    updateDraft((prev) => {
       if (!prev) return prev;
       return {
         ...prev,
@@ -297,7 +353,7 @@ export function ThresholdRulesSection({
       if (!mountedRef.current) return;
       // 直接基于本次保存权威返回值规范化回显，彻底免疫无关 IPC 推送竞态与双推送冲刷草稿
       prevConfigRef.current = updated;
-      setDraft(toThresholdRulesDraft(updated));
+      updateDraft(toThresholdRulesDraft(updated));
       setSavedTip('阈值规则已保存并生效');
       tipTimerRef.current = setTimeout(() => {
         if (!mountedRef.current) return;
@@ -362,7 +418,7 @@ export function ThresholdRulesSection({
                 placeholder="例如：10000, 12000, 15000"
                 value={draft.milestonesText}
                 onChange={(e) => {
-                  setDraft({ ...draft, milestonesText: e.target.value });
+                  updateDraft({ ...draft, milestonesText: e.target.value });
                   setValidationError(null);
                 }}
               />
@@ -398,7 +454,7 @@ export function ThresholdRulesSection({
                   placeholder="如 15000"
                   value={draft.predictedAboveYi}
                   onChange={(e) => {
-                    setDraft({ ...draft, predictedAboveYi: e.target.value });
+                    updateDraft({ ...draft, predictedAboveYi: e.target.value });
                     setValidationError(null);
                   }}
                 />
@@ -414,7 +470,7 @@ export function ThresholdRulesSection({
                   placeholder="如 8000"
                   value={draft.predictedBelowYi}
                   onChange={(e) => {
-                    setDraft({ ...draft, predictedBelowYi: e.target.value });
+                    updateDraft({ ...draft, predictedBelowYi: e.target.value });
                     setValidationError(null);
                   }}
                 />

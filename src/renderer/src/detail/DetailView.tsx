@@ -34,7 +34,11 @@ import {
   shouldShowPostCloseReplayGuide,
   type ReplayLaunchRequest,
 } from './ReplayConsolePanel';
-import { SettingsPanel } from './SettingsPanel';
+import {
+  DEFAULT_SETTINGS_SUBPAGE,
+  SettingsPanel,
+  type SettingsSubPage,
+} from './SettingsPanel';
 import { UpdateBanner } from './UpdateBanner';
 import { UpdateChangelogModal } from './UpdateChangelogModal';
 import { WatchlistPanel } from './WatchlistPanel';
@@ -50,6 +54,8 @@ export function DetailView() {
   const [alertsLoadedScopeKey, setAlertsLoadedScopeKey] = useState<string | null>(null);
   const [alertScope, setAlertScope] = useState<AlertHistoryScope>('today');
   const [activeTab, setActiveTab] = useState<DetailTab>('chart');
+  const [activeSettingsSubPage, setActiveSettingsSubPage] =
+    useState<SettingsSubPage>(DEFAULT_SETTINGS_SUBPAGE);
   const [selectedSymbol, setSelectedSymbol] = useState<string>(MARKET_TOTAL_SYMBOL);
   const [replayLaunchRequest, setReplayLaunchRequest] = useState<ReplayLaunchRequest | null>(null);
   const [pendingCleanupPromptSeq, setPendingCleanupPromptSeq] = useState<number>(0);
@@ -125,6 +131,7 @@ export function DetailView() {
       if (next.cleanupPromptSeq > lastCleanupPromptSeqRef.current) {
         lastCleanupPromptSeqRef.current = next.cleanupPromptSeq;
         setActiveTab('settings');
+        setActiveSettingsSubPage('system');
         setPendingCleanupPromptSeq(next.cleanupPromptSeq);
       }
 
@@ -496,7 +503,7 @@ export function DetailView() {
           </div>
         </header>
 
-        <main className="detail-body">
+        <main className={`detail-body ${activeTab === 'settings' ? 'detail-body-settings' : ''}`}>
           {activeTab === 'chart' && (
             <>
               <UpdateBanner
@@ -741,6 +748,8 @@ export function DetailView() {
               bossKeyInput={bossKeyInput}
               bossKeyFeedback={bossKeyFeedback}
               cleanupPromptSeq={pendingCleanupPromptSeq}
+              activeSubPage={activeSettingsSubPage}
+              onSubPageChange={setActiveSettingsSubPage}
               onCleanupPromptConsumed={handleCleanupPromptConsumed}
               onBossKeyInputChange={setBossKeyInput}
               onSaveBossKey={handleSaveBossKey}
