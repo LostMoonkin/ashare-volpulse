@@ -374,6 +374,11 @@ export class ThresholdAlertEngine {
 
   private collectConfiguredRuleKeys(input: ThresholdEvaluationInput): Set<string> {
     const keys = new Set<string>();
+    // 全局告警总闸门关闭时清理非 TRIGGERED 状态（保留当日已 TRIGGERED 锁定），
+    // 确保关闭期间越线的规则在重新开启首帧标为 SATISFIED 而非批量补发陈旧提醒
+    if (!input.globalAlertsEnabled) {
+      return keys;
+    }
     const mr = input.marketRules;
     if (mr) {
       for (const yi of mr.turnoverMilestonesYi) {
@@ -427,8 +432,8 @@ export class ThresholdAlertEngine {
     const minuteIndex = obs.minuteIndex ?? fallbackMinuteIndex;
     const safeMinuteIndex = clampMinuteIndex(minuteIndex);
 
-    // 1a. 两市累计成交额里程碑（单位统一按人民币元比较）
-    if (isFiniteNumber(obs.cumTurnover) && obs.cumTurnover >= 0) {
+    // 1a. 两市累计成交额里程碑（单位统一按人民币元比较；盘中首帧异常 0 成交额绝不误置 ARMED）
+    if (isFiniteNumber(obs.cumTurnover) && obs.cumTurnover > 0) {
       for (const thresholdYi of rules.turnoverMilestonesYi) {
         if (!isFiniteNumber(thresholdYi) || thresholdYi <= 0) continue;
         const thresholdCny = thresholdYi * YI_IN_CNY;

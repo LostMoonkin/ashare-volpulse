@@ -161,6 +161,7 @@ export function WatchlistPanel({
   const [draggingSymbol, setDraggingSymbol] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState<ThresholdDraft | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [savingModal, setSavingModal] = useState(false);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchReqIdRef = useRef<number>(0);
 
@@ -325,13 +326,14 @@ export function WatchlistPanel({
   };
 
   const saveThresholdModal = async () => {
-    if (!editingDraft) return;
+    if (!editingDraft || savingModal) return;
     const validated = validateAndBuildWatchlistThresholdPayload(editingDraft);
     if (!validated.ok) {
       setModalError(validated.error);
       return;
     }
 
+    setSavingModal(true);
     setModalError(null);
     setErrorMsg(null);
     try {
@@ -343,11 +345,14 @@ export function WatchlistPanel({
       setEditingDraft(null);
     } catch (err: unknown) {
       setModalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingModal(false);
     }
   };
 
   const resetThresholdsToGlobal = async () => {
-    if (!editingDraft) return;
+    if (!editingDraft || savingModal) return;
+    setSavingModal(true);
     setModalError(null);
     setErrorMsg(null);
     try {
@@ -359,6 +364,8 @@ export function WatchlistPanel({
       setEditingDraft(null);
     } catch (err: unknown) {
       setModalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingModal(false);
     }
   };
 
@@ -640,12 +647,13 @@ export function WatchlistPanel({
                 <select
                   className="text-input"
                   value={editingDraft.slopeWindow}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setModalError(null);
                     setEditingDraft({
                       ...editingDraft,
                       slopeWindow: e.target.value as '' | '3' | '5' | '10',
-                    })
-                  }
+                    });
+                  }}
                 >
                   <option value="">跟随全局 ({globalConfig?.slopeWindow ?? 5}m)</option>
                   <option value="3">3 分钟</option>
@@ -659,12 +667,13 @@ export function WatchlistPanel({
                 <select
                   className="text-input"
                   value={editingDraft.matchMode}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setModalError(null);
                     setEditingDraft({
                       ...editingDraft,
                       matchMode: e.target.value as '' | AlertMatchModeType,
-                    })
-                  }
+                    });
+                  }}
                 >
                   <option value="">跟随全局 ({globalConfig?.matchMode ?? 'AND'})</option>
                   <option value="AND">且 (AND) — 双指标同时满足</option>
@@ -682,9 +691,10 @@ export function WatchlistPanel({
                     globalConfig?.surgeSlopeThreshold ?? DEFAULT_ALERT_CONFIG.surgeSlopeThreshold
                   )}
                   value={editingDraft.surgeSlopeThreshold}
-                  onChange={(e) =>
-                    setEditingDraft({ ...editingDraft, surgeSlopeThreshold: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, surgeSlopeThreshold: e.target.value });
+                  }}
                 />
               </label>
 
@@ -696,9 +706,10 @@ export function WatchlistPanel({
                   className="text-input"
                   placeholder={String(globalConfig?.surgeMultipleThreshold ?? 1.5)}
                   value={editingDraft.surgeMultipleThreshold}
-                  onChange={(e) =>
-                    setEditingDraft({ ...editingDraft, surgeMultipleThreshold: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, surgeMultipleThreshold: e.target.value });
+                  }}
                 />
               </label>
 
@@ -712,9 +723,10 @@ export function WatchlistPanel({
                     globalConfig?.shrinkSlopeThreshold ?? DEFAULT_ALERT_CONFIG.shrinkSlopeThreshold
                   )}
                   value={editingDraft.shrinkSlopeThreshold}
-                  onChange={(e) =>
-                    setEditingDraft({ ...editingDraft, shrinkSlopeThreshold: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, shrinkSlopeThreshold: e.target.value });
+                  }}
                 />
               </label>
 
@@ -726,9 +738,10 @@ export function WatchlistPanel({
                   className="text-input"
                   placeholder={String(globalConfig?.shrinkMultipleThreshold ?? 0.65)}
                   value={editingDraft.shrinkMultipleThreshold}
-                  onChange={(e) =>
-                    setEditingDraft({ ...editingDraft, shrinkMultipleThreshold: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, shrinkMultipleThreshold: e.target.value });
+                  }}
                 />
               </label>
 
@@ -742,9 +755,10 @@ export function WatchlistPanel({
                   className="text-input"
                   placeholder={String(globalConfig?.cooldownMinutes ?? 5)}
                   value={editingDraft.cooldownMinutes}
-                  onChange={(e) =>
-                    setEditingDraft({ ...editingDraft, cooldownMinutes: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditingDraft({ ...editingDraft, cooldownMinutes: e.target.value });
+                  }}
                 />
               </label>
             </div>
@@ -753,20 +767,28 @@ export function WatchlistPanel({
               <button
                 type="button"
                 className="btn"
+                disabled={savingModal}
+                title="清空全部单股价格/涨跌幅阈值并将急缩放参数恢复为跟随全局默认"
                 onClick={() => void resetThresholdsToGlobal()}
               >
-                恢复跟随全局默认
+                清空全部单股配置
               </button>
               <div style={{ display: 'flex', gap: '8px' }}>
-                <button type="button" className="btn" onClick={() => setEditingDraft(null)}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={savingModal}
+                  onClick={() => setEditingDraft(null)}
+                >
                   取消
                 </button>
                 <button
                   type="button"
                   className="btn btn-accent"
+                  disabled={savingModal}
                   onClick={() => void saveThresholdModal()}
                 >
-                  保存覆写
+                  {savingModal ? '保存中…' : '保存覆写'}
                 </button>
               </div>
             </div>

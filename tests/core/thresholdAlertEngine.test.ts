@@ -631,6 +631,132 @@ describe('ThresholdAlertEngine', () => {
     expect(resolveThresholdAlertTone('CHANGE_PCT_ABOVE')).toBe('up');
     expect(resolveThresholdAlertTone('CHANGE_PCT_BELOW')).toBe('down');
   });
+
+  it('clears non-TRIGGERED states when global alerts switch is turned off (preventing stale bursts on re-enable) and guards zero turnover, invalid snapshots, null prediction, and REPLAY/POST_MARKET', () => {
+    const engine = new ThresholdAlertEngine();
+    const baseMarketRules = {
+      turnoverMilestonesYi: [10000],
+      predictedAboveYi: 15000,
+      predictedBelowYi: null,
+    };
+
+    // 1. 偶发 0 成交额 / snapshotValid=false / REPLAY / POST_MARKET / 10:00 后 predicted=null 均不污染 UNSEEN 状态
+    engine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 40,
+      marketRules: baseMarketRules,
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 0, // 异常 0 成交额绝不误置 ARMED
+        predictedFullDayTurnover: null,
+        minuteIndex: 40,
+      },
+      symbols: [
+        {
+          symbol: '600519.SH',
+          name: '贵州茅台',
+          alertEnabled: true,
+          snapshotValid: false, // 单标快照缺失不污染状态
+          price: 1520,
+          prevClose: 1500,
+          minuteIndex: 40,
+          rules: { priceAbove: 1510 },
+        },
+      ],
+    });
+    expect(engine.getRuleState('MARKET_TOTAL:MARKET_MILESTONE:10000')).toBe('UNSEEN');
+    expect(engine.getRuleState('MARKET_TOTAL:MARKET_PREDICT_ABOVE:15000')).toBe('UNSEEN');
+    expect(engine.getRuleState('600519.SH:PRICE_ABOVE:1510')).toBe('UNSEEN');
+
+    // marketObservation.snapshotValid=false 与 REPLAY / POST_MARKET 均不触发不污染
+    for (const [mode, phase] of [
+      ['REPLAY', 'AFTERNOON_SESSION'],
+      ['LIVE', 'POST_MARKET'],
+    ] as const) {
+      const ignored = engine.evaluate({
+        mode,
+        phase,
+        tradeDate: '2026-12-25',
+        timestampMs: BASE_TS + 3_000,
+        globalAlertsEnabled: true,
+        globalStale: false,
+        currentMinuteIndex: 60,
+        marketRules: baseMarketRules,
+        marketObservation: {
+          snapshotValid: false,
+          cumTurnover: 12000 * YI_IN_CNY,
+          predictedFullDayTurnover: 18000 * YI_IN_CNY,
+          minuteIndex: 60,
+        },
+      });
+      expect(ignored.triggeredEvents).toHaveLength(0);
+    }
+    expect(engine.getRuleState('MARKET_TOTAL:MARKET_MILESTONE:10000')).toBe('UNSEEN');
+
+    // 2. ARMED → 关闭全局告警总开关 → 期间越过里程碑 → 重新开启全局告警：首帧标 SATISFIED 不补发陈旧提醒
+    engine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS + 6_000,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 45,
+      marketRules: { turnoverMilestonesYi: [10000], predictedAboveYi: null, predictedBelowYi: null },
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 9500 * YI_IN_CNY,
+        predictedFullDayTurnover: null,
+        minuteIndex: 45,
+      },
+    });
+    expect(engine.getRuleState('MARKET_TOTAL:MARKET_MILESTONE:10000')).toBe('ARMED');
+
+    // 关闭全局告警（期间已达 10200 亿）
+    const offRes = engine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS + 9_000,
+      globalAlertsEnabled: false,
+      globalStale: false,
+      currentMinuteIndex: 46,
+      marketRules: { turnoverMilestonesYi: [10000], predictedAboveYi: null, predictedBelowYi: null },
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 10200 * YI_IN_CNY,
+        predictedFullDayTurnover: null,
+        minuteIndex: 46,
+      },
+    });
+    expect(offRes.triggeredEvents).toHaveLength(0);
+    expect(engine.getRuleState('MARKET_TOTAL:MARKET_MILESTONE:10000')).toBe('UNSEEN');
+
+    // 重新开启全局告警，当前仍在 10300 亿：应标为 SATISFIED 绝不补发
+    const reEnabledRes = engine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS + 12_000,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 47,
+      marketRules: { turnoverMilestonesYi: [10000], predictedAboveYi: null, predictedBelowYi: null },
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 10300 * YI_IN_CNY,
+        predictedFullDayTurnover: null,
+        minuteIndex: 47,
+      },
+    });
+    expect(reEnabledRes.triggeredEvents).toHaveLength(0);
+    expect(engine.getRuleState('MARKET_TOTAL:MARKET_MILESTONE:10000')).toBe('SATISFIED');
+  });
 });
 
 describe('thresholdRules validation and sanitization', () => {

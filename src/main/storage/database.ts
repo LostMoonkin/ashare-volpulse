@@ -144,6 +144,22 @@ export class AppDatabase {
       const selectIsRead = alertColMap.has('is_read') ? 'COALESCE(is_read, 0)' : '0';
 
       this.runInTransaction(() => {
+        // 保留原 sqlite_sequence 高水位，防止尾部记录曾被 30 日清理/删除或空表迁移后复用历史 ID
+        let prevSeq = 0;
+        const hasSeqTable = Boolean(
+          this.db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'")
+            .get()
+        );
+        if (hasSeqTable) {
+          const seqRow = this.db
+            .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'alert_events'")
+            .get() as { seq: number } | undefined;
+          if (seqRow && Number.isFinite(seqRow.seq) && seqRow.seq > 0) {
+            prevSeq = Math.floor(seqRow.seq);
+          }
+        }
+
         this.db.exec(`
           CREATE TABLE alert_events_migrated (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,6 +195,21 @@ export class AppDatabase {
           CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date_rule_key
             ON alert_events (trade_date, rule_key);
         `);
+
+        if (prevSeq > 0) {
+          const curSeqRow = this.db
+            .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'alert_events'")
+            .get() as { seq: number } | undefined;
+          if (!curSeqRow) {
+            this.db
+              .prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('alert_events', ?)")
+              .run(prevSeq);
+          } else if (curSeqRow.seq < prevSeq) {
+            this.db
+              .prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'alert_events'")
+              .run(prevSeq);
+          }
+        }
       });
     } else {
       this.db.exec(`

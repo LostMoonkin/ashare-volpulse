@@ -672,4 +672,102 @@ describe('AppDatabase', () => {
     expect(db2.getAlertEvents(days[0].date)).toHaveLength(0);
     db2.close();
   });
+
+  it('preserves sqlite_sequence high-water mark across alert_events rebuild migration even when tail rows were pruned or table is empty, and migrates pre-is_read schema', () => {
+    // 场景 1：极老旧库（无 is_read 列）且尾部 id=50 曾被删除/清理（seq=50，存活仅 id=10）
+    const dbPath1 = createTempDbPath();
+    const legacy1 = new DatabaseSync(dbPath1);
+    legacy1.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        slope REAL NOT NULL,
+        window_multiple REAL NOT NULL,
+        cum_ratio REAL NOT NULL,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO alert_events (
+        id, symbol, name, trade_date, minute_index, direction,
+        slope, window_multiple, cum_ratio, message, created_at
+      ) VALUES
+        (10, '000001.SH', '上证指数', '2026-11-24', 10, 'SURGE', 3.2, 1.6, 0.1, '旧记录10', 1795484000000),
+        (50, '000001.SH', '上证指数', '2026-11-24', 20, 'SURGE', 3.5, 1.7, 0.12, '已清理记录50', 1795485000000);
+      DELETE FROM alert_events WHERE id = 50;
+    `);
+    legacy1.close();
+
+    const db1 = new AppDatabase(dbPath1);
+    const existing1 = db1.getAlertEvents('2026-11-24');
+    expect(existing1).toHaveLength(1);
+    expect(existing1[0]).toMatchObject({
+      id: 10,
+      eventType: 'VOLUME_SLOPE',
+      isRead: false,
+    });
+    const newId1 = db1.insertAlertEvent({
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-11-24',
+      minuteIndex: 35,
+      eventType: 'MARKET_MILESTONE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+      thresholdMeta: null,
+      message: '里程碑',
+      createdAt: 1795486000000,
+    });
+    expect(newId1).toBe(51);
+    db1.close();
+
+    // 场景 2：旧库历史记录全部被清理成空表（sqlite_sequence.seq = 88），迁移后仍不得复用历史 ID
+    const dbPath2 = createTempDbPath();
+    const legacy2 = new DatabaseSync(dbPath2);
+    legacy2.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        slope REAL NOT NULL,
+        window_multiple REAL NOT NULL,
+        cum_ratio REAL NOT NULL,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO alert_events VALUES
+        (88, '000001.SH', '上证指数', '2026-10-01', 10, 'SURGE', 3.1, 1.6, 0.1, '过期记录', 1790000000000, 1);
+      DELETE FROM alert_events;
+    `);
+    legacy2.close();
+
+    const db2 = new AppDatabase(dbPath2);
+    const newId2 = db2.insertAlertEvent({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-11-24',
+      minuteIndex: 40,
+      eventType: 'PRICE_ABOVE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: '600519.SH:PRICE_ABOVE:1500',
+      thresholdMeta: null,
+      message: '上破 1500',
+      createdAt: 1795487000000,
+    });
+    expect(newId2).toBe(89);
+    db2.close();
+  });
 });

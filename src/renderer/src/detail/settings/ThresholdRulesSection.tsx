@@ -166,14 +166,16 @@ export function validateAndBuildThresholdRulesPatch(
 
 export interface ThresholdRulesSectionProps {
   monitorConfig: MonitorConfig | null;
+  savingMonitor?: boolean;
   onSaveThresholdRules: (
     patch: Pick<MonitorConfig, 'marketThresholds' | 'indexThresholds'>
-  ) => Promise<void>;
+  ) => Promise<MonitorConfig>;
 }
 
 /** 区块 3：阈值提醒（两市成交额里程碑 / 全天预测阈值 + 核心/扩展指数价格与涨跌幅提醒） */
 export function ThresholdRulesSection({
   monitorConfig,
+  savingMonitor = false,
   onSaveThresholdRules,
 }: ThresholdRulesSectionProps) {
   const [draft, setDraft] = useState<ThresholdRulesDraft | null>(
@@ -185,12 +187,14 @@ export function ThresholdRulesSection({
 
   const prevConfigRef = useRef<MonitorConfig | null>(monitorConfig);
   const draftRef = useRef<ThresholdRulesDraft | null>(draft);
-  const forceSyncNextRef = useRef(false);
+  const mountedRef = useRef(true);
   const tipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   draftRef.current = draft;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (tipTimerRef.current) {
         clearTimeout(tipTimerRef.current);
       }
@@ -200,10 +204,8 @@ export function ThresholdRulesSection({
   useEffect(() => {
     if (!monitorConfig) return;
     const prev = prevConfigRef.current;
-    const forceSync = forceSyncNextRef.current;
-    forceSyncNextRef.current = false;
     prevConfigRef.current = monitorConfig;
-    const nextDraft = reconcileThresholdRulesDraft(prev, monitorConfig, draftRef.current, forceSync);
+    const nextDraft = reconcileThresholdRulesDraft(prev, monitorConfig, draftRef.current, false);
     setDraft(nextDraft);
   }, [monitorConfig]);
 
@@ -239,7 +241,7 @@ export function ThresholdRulesSection({
   };
 
   const handleSave = async () => {
-    if (!draft || saving) return;
+    if (!draft || saving || savingMonitor) return;
     const validated = validateAndBuildThresholdRulesPatch(draft);
     if (!validated.ok) {
       setValidationError(validated.error);
@@ -255,22 +257,28 @@ export function ThresholdRulesSection({
       tipTimerRef.current = null;
     }
 
-    forceSyncNextRef.current = true;
     try {
-      await onSaveThresholdRules({
+      const updated = await onSaveThresholdRules({
         marketThresholds: validated.marketThresholds,
         indexThresholds: validated.indexThresholds,
       });
+      if (!mountedRef.current) return;
+      // 直接基于本次保存权威返回值规范化回显，彻底免疫无关 IPC 推送竞态与双推送冲刷草稿
+      prevConfigRef.current = updated;
+      setDraft(toThresholdRulesDraft(updated));
       setSavedTip('阈值规则已保存并生效');
       tipTimerRef.current = setTimeout(() => {
+        if (!mountedRef.current) return;
         setSavedTip(null);
         tipTimerRef.current = null;
       }, 2400);
     } catch (err: unknown) {
-      forceSyncNextRef.current = false;
+      if (!mountedRef.current) return;
       setValidationError(`保存失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -286,7 +294,7 @@ export function ThresholdRulesSection({
           <button
             type="button"
             className="btn btn-accent"
-            disabled={!draft || saving}
+            disabled={!draft || saving || savingMonitor}
             onClick={() => void handleSave()}
           >
             {saving ? '保存中…' : '保存阈值规则'}
@@ -388,7 +396,7 @@ export function ThresholdRulesSection({
             <div>
               <div>指数点位与涨跌幅提醒（核心指数 & 可选扩展指数）</div>
               <div className="setting-desc">
-                价格留空停用（最多 4 位小数）；涨幅填正数（如 2），跌幅填负数（如 -2）；未开启展示的可选指数暂不参与判定
+                价格留空停用（最多 4 位小数）；涨幅填正数（如 2），跌幅填负数（如 -2）；未开启展示的指数暂不参与判定
               </div>
             </div>
             <div className="threshold-index-list">

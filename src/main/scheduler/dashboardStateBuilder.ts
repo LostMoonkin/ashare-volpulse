@@ -204,11 +204,12 @@ export class DashboardStateBuilder {
   }
 
   private hydrateThresholdEngineForDate(displayDate: string | null): void {
-    this.hydratedTradeDate = displayDate;
     if (!displayDate || this.isStopped()) {
+      this.hydratedTradeDate = null;
       this.thresholdAlertEngine.resetForTradeDate(displayDate, []);
       return;
     }
+    this.hydratedTradeDate = displayDate;
     const hydratedKeys = this.db.getTriggeredRuleKeys(displayDate);
     this.thresholdAlertEngine.resetForTradeDate(displayDate, hydratedKeys);
   }

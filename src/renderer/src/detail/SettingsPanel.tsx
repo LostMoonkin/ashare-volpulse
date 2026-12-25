@@ -134,10 +134,16 @@ export function SettingsPanel({
 
   const applyThresholdPatch = async (
     patch: Pick<MonitorConfig, 'marketThresholds' | 'indexThresholds'>
-  ) => {
-    const updated = await window.api.updateMonitorConfig(patch);
-    setEffectiveConfig(updated);
-    onMonitorConfigUpdated(updated);
+  ): Promise<MonitorConfig> => {
+    setSavingMonitor(true);
+    try {
+      const updated = await window.api.updateMonitorConfig(patch);
+      setEffectiveConfig(updated);
+      onMonitorConfigUpdated(updated);
+      return updated;
+    } finally {
+      setSavingMonitor(false);
+    }
   };
 
   return (
@@ -170,6 +176,7 @@ export function SettingsPanel({
 
       <ThresholdRulesSection
         monitorConfig={effectiveConfig}
+        savingMonitor={savingMonitor}
         onSaveThresholdRules={applyThresholdPatch}
       />
 

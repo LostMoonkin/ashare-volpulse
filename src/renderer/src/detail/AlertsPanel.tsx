@@ -53,7 +53,15 @@ export function matchesAlertTypeFilter(item: AlertEventRow, filter: AlertTypeFil
 }
 
 function formatThresholdMetaSummary(item: AlertEventRow, meta: ThresholdAlertMeta | null): string | null {
-  if (!meta) return null;
+  if (
+    !meta ||
+    typeof meta.thresholdValue !== 'number' ||
+    !Number.isFinite(meta.thresholdValue) ||
+    typeof meta.actualValue !== 'number' ||
+    !Number.isFinite(meta.actualValue)
+  ) {
+    return null;
+  }
   const actionLabel = getThresholdRuleActionLabel(meta.ruleType);
   if (meta.unit === 'CNY') {
     return `${actionLabel} ${formatCnyAsYiText(meta.thresholdValue, 2)} · 触发值 ${formatCnyAsYiText(meta.actualValue, 1)}`;

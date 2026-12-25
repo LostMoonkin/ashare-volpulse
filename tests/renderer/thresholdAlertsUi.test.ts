@@ -174,12 +174,24 @@ describe('Threshold alerts UI (HUD, Settings, Watchlist)', () => {
     const html = renderToStaticMarkup(
       createElement(ThresholdRulesSection, {
         monitorConfig: cfg,
-        onSaveThresholdRules: vi.fn(async () => {}),
+        savingMonitor: false,
+        onSaveThresholdRules: vi.fn(async () => cfg),
       })
     );
     expect(html).toContain('两市累计成交额里程碑');
     expect(html).toContain('10:00 后解禁');
     expect(html).toContain('未开启展示·暂不判定');
+    expect(html).toContain('未开启展示的指数暂不参与判定');
+
+    // 外部 savingMonitor=true 时保存按钮自动禁用，防止与相邻设置卡片并发提交
+    const disabledHtml = renderToStaticMarkup(
+      createElement(ThresholdRulesSection, {
+        monitorConfig: cfg,
+        savingMonitor: true,
+        onSaveThresholdRules: vi.fn(async () => cfg),
+      })
+    );
+    expect(disabledHtml).toMatch(/disabled=""[^>]*>保存阈值规则/);
 
     // 合法输入规范化
     const draft = toThresholdRulesDraft(cfg);
