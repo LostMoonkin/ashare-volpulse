@@ -8,6 +8,7 @@ import {
   getPrevTradingDate,
   minuteIndexToLabel,
   resolveAlertConfig,
+  resolvePrevClose,
   shanghaiToTimestampMs,
   type AlertRuleConfig,
   type EnergyEngineConfig,
@@ -927,7 +928,7 @@ export class DayReplayEngine {
     const prevAuc = this.prevAuctionBySymbol.get(symbol)?.auctionTurnover ?? null;
     const prevFullDayTurnover =
       prevAll.length > 0 ? prevAll[prevAll.length - 1].cumTurnover : null;
-    const prevClose = prevAll.length > 0 ? prevAll[prevAll.length - 1].price : 0;
+    const prevClose = resolvePrevClose({ prevSeries: prevAll }) ?? 0;
 
     if (minuteIndex === null) {
       let aucDegraded = todayAuc === null;

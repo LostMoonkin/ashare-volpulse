@@ -29,6 +29,12 @@ export type MarketPhaseType =
 
 export type VolumeStateType = 'EXPANDING' | 'FLAT' | 'SHRINKING' | 'UNAVAILABLE';
 
+export type VolumePriceQuadrantType =
+  | 'EXPANDING_UP'
+  | 'EXPANDING_DOWN'
+  | 'SHRINKING_UP'
+  | 'SHRINKING_DOWN';
+
 /** 标准化单标的实时快照（金额统一为人民币元，成交量统一为股） */
 export interface QuoteSnapshot {
   symbol: string;

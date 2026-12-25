@@ -498,4 +498,33 @@ describe('DayReplayEngine', () => {
     expect(partialSummary.triggeredAlerts.length).toBeGreaterThan(0);
     expect(partialSummary.triggeredAlerts.some((a) => a.symbol === '600519.SH')).toBe(false);
   });
+
+  it('never fabricates prevClose from an incomplete previous day missing minuteIndex 239', () => {
+    const db = createMemoryDb();
+    db.upsertTradingDays([
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    // 昨日 000001.SH 缺少收盘分钟 minuteIndex === 239
+    seedFullTradingDay(db, '2026-11-24', {
+      omitMinutesForSymbol: { symbol: '000001.SH', minutes: [239] },
+    });
+    seedFullTradingDay(db, '2026-11-25');
+
+    const engine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-25',
+      stepIntervalMs: 0,
+    });
+    const frames = engine.computeAllFrames();
+    const shClose = frames[240].state.indices.find((i) => i.symbol === '000001.SH');
+    expect(shClose?.degraded).toBe(true);
+    expect(shClose?.quote?.prevClose).toBe(0);
+
+    // 昨日完整含 minuteIndex === 239 的 399001.SZ 应精确取到 239 分钟收盘价作为昨收
+    const szClose = frames[240].state.indices.find((i) => i.symbol === '399001.SZ');
+    const expectedSzPrevClose = 3300 + 239 * 0.2;
+    expect(szClose?.degraded).toBe(false);
+    expect(szClose?.quote?.prevClose).toBeCloseTo(expectedSzPrevClose, 6);
+  });
 });
