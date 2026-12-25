@@ -157,6 +157,7 @@ export function applyMonitorConfigToScheduler(
   config: MonitorConfig
 ): void {
   if (rt.replayEngine) {
+    rt.replayEngine.updateBaselineMode(config.baselineMode);
     rt.replayEngine.updateEnabledCoreIndices(config.enabledCoreIndices);
     rt.replayEngine.updateEnabledOptionalIndices(config.enabledOptionalIndices);
     rt.replayEngine.updateEnergyConfig({
@@ -176,6 +177,7 @@ export function applyMonitorConfigToScheduler(
     });
   }
   if (!rt.scheduler) return;
+  rt.scheduler.updateBaselineMode(config.baselineMode);
   rt.scheduler.updateEnabledCoreIndices(config.enabledCoreIndices);
   rt.scheduler.updateEnabledOptionalIndices(config.enabledOptionalIndices);
   rt.scheduler.updatePollingInterval(config.pollingIntervalSec);

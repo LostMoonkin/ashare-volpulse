@@ -52,7 +52,7 @@ export interface BaselineMeta {
   targetDays: number;
   sampleDays: number;
   fallbackToPrevDay: boolean;
-  sampleDates: string[];
+  sampleDates: readonly string[];
 }
 
 /** 标准化单标的实时快照（金额统一为人民币元，成交量统一为股） */

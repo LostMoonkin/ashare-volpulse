@@ -2,6 +2,7 @@ import {
   getMarketPhase,
   getShanghaiParts,
   type AlertRuleConfig,
+  type BaselineMode,
   type EnergyEngineConfig,
   type MarketPhase,
 } from '../../core';
@@ -48,6 +49,7 @@ export interface PollingSchedulerOptions {
   primaryIntradayProvider: MarketDataProvider;
   secondaryIntradayProvider: MarketDataProvider;
   configuredIntervalSec?: number;
+  baselineMode?: BaselineMode;
   energyConfig?: Partial<EnergyEngineConfig>;
   alertConfig?: Partial<AlertRuleConfig>;
   enabledCoreIndices?: readonly CoreIndexSymbol[];
@@ -165,6 +167,9 @@ export class PollingScheduler {
       store: this.store,
       getPredictionProfile: (sym, tradeDate) =>
         this.backfillService.getPredictionProfile(sym, tradeDate),
+      getMultiDayBaseline: (sym, tradeDate, cybGroup) =>
+        this.backfillService.getMultiDayBaseline(sym, tradeDate, cybGroup),
+      baselineMode: options.baselineMode,
       energyConfig: options.energyConfig,
       alertConfig: options.alertConfig,
       isStopped,
@@ -212,6 +217,11 @@ export class PollingScheduler {
     if (this.running && !this.stopped) {
       this.scheduleNextTick();
     }
+  }
+
+  updateBaselineMode(mode: BaselineMode): void {
+    this.stateBuilder.updateBaselineMode(mode);
+    this.configRevision += 1;
   }
 
   updateEnergyConfig(next: Partial<EnergyEngineConfig>): void {

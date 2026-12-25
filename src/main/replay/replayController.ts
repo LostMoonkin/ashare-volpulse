@@ -439,6 +439,7 @@ export class InteractiveReplayController {
       database: this.db,
       tradeDate,
       stepIntervalMs: computeReplayStepIntervalMs(this.speed),
+      baselineMode: params.baselineMode,
       enabledCoreIndices: liveConfig.enabledCoreIndices,
       enabledOptionalIndices: liveConfig.enabledOptionalIndices,
       energyConfig: {

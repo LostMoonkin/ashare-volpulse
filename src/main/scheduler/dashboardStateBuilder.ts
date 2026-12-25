@@ -1,17 +1,23 @@
 import {
   AlertEngine,
+  DEFAULT_BASELINE_MODE,
   DEFAULT_ENERGY_CONFIG,
   aggregateMarketTotalAuction,
   aggregateMarketTotalSeries,
   aggregateMarketTotalSnapshot,
+  createBaselineMeta,
   evaluateEnergy,
+  formatBaselineCopy,
   getElapsedSecondsInMinute,
   resolveAlertConfig,
   timestampToMinuteIndex,
   type AlertRuleConfig,
+  type BaselineMode,
+  type CybScopeGroup,
   type EnergyEngineConfig,
   type IntradayPredictionProfile,
   type MarketPhase,
+  type MultiDayBaselineResult,
   type SymbolAlertOverride,
   type SymbolTurnoverSnapshot,
 } from '../../core';
@@ -25,6 +31,7 @@ import {
 import {
   hasCybCrossSourceMismatch,
   hasSeriesGap,
+  resolveActiveCybScopeGroup,
   toAggregatorBars,
 } from '../../shared/seriesGuards';
 import type {
@@ -57,6 +64,12 @@ export interface DashboardStateBuilderOptions {
     symbol: string,
     displayTradeDate: string | null
   ) => IntradayPredictionProfile | null;
+  getMultiDayBaseline?: (
+    symbol: string,
+    displayTradeDate: string | null,
+    requiredCybScopeGroup?: CybScopeGroup | null
+  ) => MultiDayBaselineResult | null;
+  baselineMode?: BaselineMode;
   energyConfig?: Partial<EnergyEngineConfig>;
   alertConfig?: Partial<AlertRuleConfig>;
   isStopped: () => boolean;
@@ -97,10 +110,12 @@ export class DashboardStateBuilder {
   private readonly db: AppDatabase;
   private readonly store: SchedulerMarketStore;
   private readonly getPredictionProfile: DashboardStateBuilderOptions['getPredictionProfile'];
+  private readonly getMultiDayBaseline?: DashboardStateBuilderOptions['getMultiDayBaseline'];
   private readonly isStopped: () => boolean;
   private readonly onAlertTriggered?: (event: AlertEventInput) => void;
 
   private readonly alertEngine: AlertEngine;
+  private baselineMode: BaselineMode;
   private energyConfig: EnergyEngineConfig;
   private readonly recentAlerts: AlertEventInput[] = [];
 
@@ -108,6 +123,8 @@ export class DashboardStateBuilder {
     this.db = options.database;
     this.store = options.store;
     this.getPredictionProfile = options.getPredictionProfile;
+    this.getMultiDayBaseline = options.getMultiDayBaseline;
+    this.baselineMode = options.baselineMode ?? DEFAULT_BASELINE_MODE;
     this.isStopped = options.isStopped;
     this.onAlertTriggered = options.onAlertTriggered;
 
@@ -121,6 +138,10 @@ export class DashboardStateBuilder {
         : {}),
       ...(options.alertConfig ?? {}),
     });
+  }
+
+  updateBaselineMode(mode: BaselineMode): void {
+    this.baselineMode = mode;
   }
 
   updateEnergyConfig(next: Partial<EnergyEngineConfig>): void {
@@ -173,6 +194,7 @@ export class DashboardStateBuilder {
         stale: false,
         degraded: false,
         degradedReasons: [],
+        baselineMode: this.baselineMode,
       },
       marketTotal: {
         symbol: MARKET_TOTAL_SYMBOL,
@@ -284,6 +306,7 @@ export class DashboardStateBuilder {
       stale,
       degraded: degradedReasons.length > 0,
       degradedReasons,
+      baselineMode: this.baselineMode,
     };
 
     return {
@@ -482,6 +505,18 @@ export class DashboardStateBuilder {
       }
     }
 
+    const multiDayBaseline =
+      this.baselineMode === 'avg_5d'
+        ? (this.getMultiDayBaseline?.(MARKET_TOTAL_SYMBOL, ctx.displayTradeDate) ?? null)
+        : null;
+    const baselineMeta = createBaselineMeta({
+      requestedMode: this.baselineMode,
+      multiDayBaseline,
+      prevTradeDate: ctx.prevTradeDate,
+      hasPrevDayData: prevAggSeries.bars.length > 0,
+    });
+    const usingMultiDay = baselineMeta.effectiveMode === 'avg_5d' && multiDayBaseline !== null;
+
     const expectedTodayLast = this.expectedTodayLastClosedIndex(ctx.mode, ctx.phase, evalMinuteIndex);
     const todaySeriesHasGap = hasSeriesGap(todayAggSeries.bars, expectedTodayLast);
     const prevSeriesMissing = prevAggSeries.bars.length === 0;
@@ -489,13 +524,16 @@ export class DashboardStateBuilder {
       !prevSeriesMissing &&
       (prevAggSeries.degraded || hasSeriesGap(prevAggSeries.bars, TOTAL_DAY_BARS - 1));
 
-    if (prevSeriesMissing) {
+    if (!usingMultiDay && prevSeriesMissing) {
       degraded = true;
       degradedReason = degradedReason ?? 'MISSING_PREV_BASELINE';
       alertDegraded = true;
-    } else if (todaySeriesHasGap || prevSeriesIncomplete) {
+    } else if (todaySeriesHasGap) {
       degraded = true;
-      degradedReason = degradedReason ?? (todaySeriesHasGap ? 'SERIES_GAP' : 'PREV_SERIES_INCOMPLETE');
+      degradedReason = degradedReason ?? 'SERIES_GAP';
+    } else if (!usingMultiDay && prevSeriesIncomplete) {
+      degraded = true;
+      degradedReason = degradedReason ?? 'PREV_SERIES_INCOMPLETE';
     }
 
     const alertCfg = resolveAlertConfig(this.alertEngine.getGlobalConfig());
@@ -504,6 +542,8 @@ export class DashboardStateBuilder {
         ? evaluateEnergy({
             todaySeries: todayAggSeries.bars,
             prevSeries: prevAggSeries.bars,
+            baselineSeries: usingMultiDay ? multiDayBaseline.bars : undefined,
+            baselineAuctionTurnover: usingMultiDay ? multiDayBaseline.auctionTurnover : undefined,
             minuteIndex: evalMinuteIndex,
             currentTodayCumTurnover: cumTurnover,
             elapsedSeconds: evalElapsedSec,
@@ -525,6 +565,7 @@ export class DashboardStateBuilder {
         timestampMs: ctx.nowMs,
         metrics,
         degraded: alertDegraded,
+        baselineLabel: formatBaselineCopy(baselineMeta).alertTag,
       });
     }
 
@@ -550,6 +591,15 @@ export class DashboardStateBuilder {
         cumTurnover: b.cumTurnover,
         barTurnover: b.barTurnover,
       })),
+      baselineSeries: usingMultiDay
+        ? multiDayBaseline.bars.map((b) => ({
+            minuteIndex: b.minuteIndex,
+            cumTurnover: b.cumTurnover,
+            barTurnover: b.barTurnover,
+          }))
+        : undefined,
+      baselineAuctionTurnover: usingMultiDay ? multiDayBaseline.auctionTurnover : undefined,
+      baselineMeta,
       shReference: {
         todaySeries: [...shTodayBars],
         minuteIndex: metrics?.minuteIndex ?? currentMinuteIndex,
@@ -582,13 +632,33 @@ export class DashboardStateBuilder {
 
     const snap = this.store.latestSnapshots.get(symbol) ?? null;
 
-    // 399006.SZ 跨源口径防跳变检查（同时覆盖 LIVE 与 REPLAY）
-    const crossSourceMismatch = hasCybCrossSourceMismatch({
+    // 解析 399006.SZ 当日生效口径组；均值基线模式下按同口径组过滤历史完整日，不足 2 日再回退昨日并走跨源检查
+    const activeCybScope = resolveActiveCybScopeGroup({
       symbol,
       todayBars: todaySeries,
-      prevBars: prevSeries,
       liveSnap: ctx.mode === 'LIVE' ? snap : null,
     });
+    const multiDayBaseline =
+      this.baselineMode === 'avg_5d' && !activeCybScope.conflict
+        ? (this.getMultiDayBaseline?.(symbol, ctx.displayTradeDate, activeCybScope.group) ?? null)
+        : null;
+    const baselineMeta = createBaselineMeta({
+      requestedMode: this.baselineMode,
+      multiDayBaseline,
+      prevTradeDate: ctx.prevTradeDate,
+      hasPrevDayData: prevSeries.length > 0,
+    });
+    const usingMultiDay = baselineMeta.effectiveMode === 'avg_5d' && multiDayBaseline !== null;
+
+    // 399006.SZ 跨源口径防跳变检查（均值基线生效且同源样本 ≥ 2 时仅防当日混源；回退或 prev_day 模式下比对今/昨）
+    const crossSourceMismatch = usingMultiDay
+      ? activeCybScope.conflict
+      : hasCybCrossSourceMismatch({
+          symbol,
+          todayBars: todaySeries,
+          prevBars: prevSeries,
+          liveSnap: ctx.mode === 'LIVE' ? snap : null,
+        });
 
     let degraded = false;
     let degradedReason: string | null = null;
@@ -634,13 +704,13 @@ export class DashboardStateBuilder {
       ctx.phase,
       evalMinuteIndex
     );
-    if (prevSeries.length === 0) {
+    if (!usingMultiDay && prevSeries.length === 0) {
       degraded = true;
       degradedReason = degradedReason ?? 'MISSING_PREV_BASELINE';
       alertDegraded = true;
     } else if (
       hasSeriesGap(todaySeries, expectedTodayLast) ||
-      hasSeriesGap(prevSeries, TOTAL_DAY_BARS - 1)
+      (!usingMultiDay && hasSeriesGap(prevSeries, TOTAL_DAY_BARS - 1))
     ) {
       degraded = true;
       degradedReason = degradedReason ?? 'MISSING_MINUTES';
@@ -652,6 +722,8 @@ export class DashboardStateBuilder {
         ? evaluateEnergy({
             todaySeries,
             prevSeries,
+            baselineSeries: usingMultiDay ? multiDayBaseline.bars : undefined,
+            baselineAuctionTurnover: usingMultiDay ? multiDayBaseline.auctionTurnover : undefined,
             minuteIndex: evalMinuteIndex,
             currentTodayCumTurnover: evalTodayTurnover,
             elapsedSeconds: evalElapsedSec,
@@ -674,6 +746,7 @@ export class DashboardStateBuilder {
         metrics,
         degraded: alertDegraded,
         symbolOverride: params.symbolOverride,
+        baselineLabel: formatBaselineCopy(baselineMeta).alertTag,
       });
     }
 
@@ -690,6 +763,15 @@ export class DashboardStateBuilder {
       prevFullDayTurnover,
       todaySeries,
       prevSeries,
+      baselineSeries: usingMultiDay
+        ? multiDayBaseline.bars.map((b) => ({
+            minuteIndex: b.minuteIndex,
+            cumTurnover: b.cumTurnover,
+            barTurnover: b.barTurnover,
+          }))
+        : undefined,
+      baselineAuctionTurnover: usingMultiDay ? multiDayBaseline.auctionTurnover : undefined,
+      baselineMeta,
       degraded,
       degradedReason,
     };
@@ -703,6 +785,7 @@ export class DashboardStateBuilder {
     metrics: NonNullable<SymbolEnergySnapshot['metrics']>;
     degraded: boolean;
     symbolOverride?: SymbolAlertOverride | null;
+    baselineLabel?: string | null;
   }): void {
     const res = this.alertEngine.evaluate(params);
     if (!res.triggered || !res.event) return;

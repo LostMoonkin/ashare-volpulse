@@ -1,8 +1,10 @@
 import {
   getShanghaiParts,
   timestampToMinuteIndex,
+  type CybScopeGroup,
   type IntradayPredictionProfile,
   type MarketPhase,
+  type MultiDayBaselineResult,
 } from '../../core';
 import {
   MARKET_TOTAL_COMPONENTS,
@@ -17,6 +19,10 @@ import {
 import type { CollectorMode, IntradayDayData, ProviderId } from '../../shared/types';
 import { defaultSleep, type MarketDataProvider, type SleepLike } from '../providers';
 import type { AppDatabase } from '../storage/database';
+import {
+  loadMarketTotalMultiDayBaseline,
+  loadSymbolMultiDayBaseline,
+} from '../storage/baselineLoader';
 import {
   loadMarketTotalPredictionProfile,
   loadSymbolPredictionProfile,
@@ -67,6 +73,7 @@ export class IntradayBackfillService {
   private activeIntradayProvider: ProviderId | null = null;
   private readonly loadedFromDbSymbols = new Set<string>();
   private readonly predictionProfiles = new Map<string, IntradayPredictionProfile | null>();
+  private readonly multiDayBaselines = new Map<string, MultiDayBaselineResult | null>();
   private readonly lastBackfillAttemptAt = new Map<string, number>();
   private readonly intradaySourceBySymbol = new Map<string, ProviderId>();
   private readonly cybRealignedGroups = new Set<string>();
@@ -97,6 +104,7 @@ export class IntradayBackfillService {
   resetForDateContext(displayDateChanged: boolean, displayDate: string | null): void {
     this.loadedFromDbSymbols.clear();
     this.predictionProfiles.clear();
+    this.multiDayBaselines.clear();
     this.lastBackfillAttemptAt.clear();
     this.intradaySourceBySymbol.clear();
     this.cybRealignedGroups.clear();
@@ -188,6 +196,43 @@ export class IntradayBackfillService {
         : loadSymbolPredictionProfile(this.db, symbol, displayTradeDate);
     this.predictionProfiles.set(symbol, profile);
     return profile;
+  }
+
+  getMultiDayBaseline(
+    symbol: string,
+    displayTradeDate: string | null,
+    requiredCybScopeGroup?: CybScopeGroup | null
+  ): MultiDayBaselineResult | null {
+    if (this.isStopped() || !displayTradeDate) return null;
+    const cacheKey = `${symbol}|${displayTradeDate}|${requiredCybScopeGroup ?? ''}`;
+    if (this.multiDayBaselines.has(cacheKey)) {
+      return this.multiDayBaselines.get(cacheKey) ?? null;
+    }
+    const baseline =
+      symbol === MARKET_TOTAL_SYMBOL
+        ? loadMarketTotalMultiDayBaseline(this.db, displayTradeDate)
+        : loadSymbolMultiDayBaseline(this.db, symbol, displayTradeDate, {
+            requiredCybScopeGroup,
+          });
+    this.multiDayBaselines.set(cacheKey, baseline);
+    return baseline;
+  }
+
+  private invalidateMultiDayBaseline(symbol: string): void {
+    const prefix = `${symbol}|`;
+    for (const key of this.multiDayBaselines.keys()) {
+      if (key.startsWith(prefix)) {
+        this.multiDayBaselines.delete(key);
+      }
+    }
+    if ((MARKET_TOTAL_COMPONENTS as readonly string[]).includes(symbol)) {
+      const mtPrefix = `${MARKET_TOTAL_SYMBOL}|`;
+      for (const key of this.multiDayBaselines.keys()) {
+        if (key.startsWith(mtPrefix)) {
+          this.multiDayBaselines.delete(key);
+        }
+      }
+    }
   }
 
   async inferTradingDatesFromPublicIntraday(nowMs: number): Promise<string[]> {
@@ -415,6 +460,7 @@ export class IntradayBackfillService {
     }
 
     this.loadedFromDbSymbols.add(symbol);
+    this.invalidateMultiDayBaseline(symbol);
     this.predictionProfiles.set(
       symbol,
       loadSymbolPredictionProfile(this.db, symbol, displayTradeDate)
@@ -510,6 +556,7 @@ export class IntradayBackfillService {
     for (const day of days) {
       if (day.bars.length > 0) {
         this.db.upsertIntradayBars(day.bars);
+        this.invalidateMultiDayBaseline(day.symbol);
         this.onDirtyTradeDate?.(day.tradeDate);
       }
       if (day.auction) {
@@ -520,6 +567,7 @@ export class IntradayBackfillService {
           auctionTurnover: day.auction.auctionTurnover,
           capturedAt: nowMs,
         });
+        this.invalidateMultiDayBaseline(day.symbol);
         this.onDirtyTradeDate?.(day.tradeDate);
       }
     }

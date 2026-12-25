@@ -2152,4 +2152,95 @@ describe('PollingScheduler', () => {
       db.close();
     }
   });
+
+  it('switches baselineMode to avg_5d in live/replay without extra network calls, avoids false degradation on missing yesterday, and filters 399006.SZ by source group', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const dates = ['2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25'];
+      db.upsertTradingDays(dates.map((date) => ({ date, isOpen: true })));
+      db.setSetting('calendar.lastSyncedDate', '2026-11-25');
+
+      const allSymbols = ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH'];
+      for (const sym of allSymbols) {
+        // 2 个更早的完整 tencent 历史日
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: '2026-11-20', barCount: 240, baseTurnoverPerMin: 1e9, source: 'tencent' }).bars
+        );
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: '2026-11-23', barCount: 240, baseTurnoverPerMin: 1e9, source: 'tencent' }).bars
+        );
+        // 昨日 2026-11-24：
+        // - 000001.SH / 399106.SZ 残缺仅 100 分钟（验证 avg_5d 不误降级）
+        // - 399006.SZ 为 eastmoney 异源完整日（验证 avg_5d 按 tx_sina 同源过滤且不误报 CROSS_SOURCE_SCOPE_MISMATCH）
+        if (sym === '399006.SZ') {
+          db.upsertIntradayBars(
+            makeIntradayDay({ symbol: sym, tradeDate: '2026-11-24', barCount: 240, baseTurnoverPerMin: 2e9, source: 'eastmoney' }).bars
+          );
+        } else if (sym === '000001.SH' || sym === '399106.SZ') {
+          db.upsertIntradayBars(
+            makeIntradayDay({ symbol: sym, tradeDate: '2026-11-24', barCount: 100, baseTurnoverPerMin: 2e9, source: 'tencent' }).bars
+          );
+        } else {
+          db.upsertIntradayBars(
+            makeIntradayDay({ symbol: sym, tradeDate: '2026-11-24', barCount: 240, baseTurnoverPerMin: 2e9, source: 'tencent' }).bars
+          );
+        }
+        // 今日 2026-11-25 完整 240 分钟（每分钟 1.3e9 → 相对近 2 日均值 1.0e9 为 +30% 放量；相对昨日 2.0e9 为 -35% 缩量）
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: '2026-11-25', barCount: 240, baseTurnoverPerMin: 1.3e9, source: 'tencent' }).bars
+        );
+      }
+      db.setSetting('post_close.reconciled', { tradeDate: '2026-11-25', symbols: allSymbols });
+
+      const nowMs = shanghaiToTimestampMs('2026-11-25', 16, 30, 0);
+      const intradaySpy = vi.fn(async () => []);
+      const primary = createFakeProvider('tencent', { fetchIntradayMinutes: intradaySpy });
+      const eastmoney = createFakeProvider('eastmoney', { fetchIntradayMinutes: intradaySpy });
+
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: eastmoney,
+        baselineMode: 'prev_day',
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      const prevState = await scheduler.tickOnce();
+      expect(prevState.status.baselineMode).toBe('prev_day');
+      expect(prevState.marketTotal.degraded).toBe(true);
+      expect(prevState.marketTotal.degradedReason).toBe('PREV_SERIES_INCOMPLETE');
+      const cybPrev = prevState.indices.find((i) => i.symbol === '399006.SZ');
+      expect(cybPrev?.degradedReason).toBe('CROSS_SOURCE_SCOPE_MISMATCH');
+
+      // 切换为 avg_5d 并立即刷新（无需新增分时请求）
+      intradaySpy.mockClear();
+      scheduler.updateBaselineMode('avg_5d');
+      const avgState = await scheduler.refreshNow();
+
+      expect(intradaySpy).not.toHaveBeenCalled();
+      expect(avgState.status.baselineMode).toBe('avg_5d');
+      expect(avgState.marketTotal.degraded).toBe(false);
+      expect(avgState.marketTotal.baselineMeta?.effectiveMode).toBe('avg_5d');
+      expect(avgState.marketTotal.baselineMeta?.sampleDays).toBe(2);
+      expect(avgState.marketTotal.metrics?.volumeState).toBe('EXPANDING');
+      expect(avgState.marketTotal.metrics?.cumRatioPct).toBeCloseTo(30, 4);
+      // prevSeries 仍保留昨日 100 根真实序列
+      expect(avgState.marketTotal.prevSeries).toHaveLength(100);
+
+      // 399006.SZ 仅使用 2 个 tx_sina 历史日均值，不误报 CROSS_SOURCE_SCOPE_MISMATCH，且 prevSeries 不被覆写
+      const cybAvg = avgState.indices.find((i) => i.symbol === '399006.SZ');
+      expect(cybAvg?.degraded).toBe(false);
+      expect(cybAvg?.baselineMeta?.effectiveMode).toBe('avg_5d');
+      expect(cybAvg?.baselineMeta?.sampleDays).toBe(2);
+      expect(cybAvg?.metrics?.cumRatioPct).toBeCloseTo(30, 4);
+      expect(cybAvg?.prevSeries[0]?.source).toBe('eastmoney');
+    } finally {
+      db.close();
+    }
+  });
 });

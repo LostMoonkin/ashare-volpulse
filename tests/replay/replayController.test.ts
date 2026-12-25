@@ -368,4 +368,48 @@ describe('InteractiveReplayController', () => {
 
     controller.dispose();
   });
+
+  it('recomputes replay under avg_5d baselineMode and writes baselineMode back when applied to live', () => {
+    const db = createMemoryDb();
+    db.upsertTradingDays([
+      { date: '2026-11-20', isOpen: true },
+      { date: '2026-11-23', isOpen: true },
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    seedTradingDay(db, '2026-11-20');
+    seedTradingDay(db, '2026-11-23');
+    seedTradingDay(db, '2026-11-24');
+    seedTradingDay(db, '2026-11-25', {
+      surgeMinuteRange: [40, 46],
+    });
+
+    let liveConfig: MonitorConfig = { ...DEFAULT_MONITOR_CONFIG };
+    const controller = new InteractiveReplayController({
+      database: db,
+      getLiveMonitorConfig: () => liveConfig,
+    });
+
+    const initial = controller.loadDate('2026-11-25');
+    expect(initial.params.baselineMode).toBe('prev_day');
+    expect(initial.isCustomParams).toBe(false);
+    expect(initial.marketState?.marketTotal.baselineMeta?.effectiveMode).toBe('prev_day');
+
+    const switched = controller.updateParams({ baselineMode: 'avg_5d' });
+    expect(switched.isCustomParams).toBe(true);
+    expect(switched.params.baselineMode).toBe('avg_5d');
+    expect(switched.marketState?.marketTotal.baselineMeta?.effectiveMode).toBe('avg_5d');
+    expect(switched.marketState?.marketTotal.baselineMeta?.sampleDays).toBe(3);
+    expect(switched.alerts.some((a) => a.message.includes('（较近 3 日同期）'))).toBe(true);
+    expect(liveConfig.baselineMode).toBe('prev_day');
+
+    // 模拟点击「应用为实盘配置」
+    liveConfig = { ...liveConfig, ...controller.getEffectiveParams() };
+    expect(liveConfig.baselineMode).toBe('avg_5d');
+    const applied = controller.markAppliedToLive(liveConfig);
+    expect(applied.isCustomParams).toBe(false);
+    expect(applied.params.baselineMode).toBe('avg_5d');
+
+    controller.dispose();
+  });
 });

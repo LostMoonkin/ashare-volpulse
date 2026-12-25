@@ -231,6 +231,36 @@ describe('trayTooltip and trayIcon', () => {
     expect(degradedMissing).toContain('不可用');
     expect(degradedMissing).toContain('降级');
     expect(degradedMissing).not.toContain('0元');
+
+    // 默认 prev_day 模式不追加额外基线标签
+    expect(expanding).not.toContain('较近');
+    expect(expanding).not.toContain('基线回退');
+
+    // 近 N 日均值基线同步展示实际可用天数
+    const avg5State = makeDashboardState({ cumTurnover: 1.28e12, volumeState: 'EXPANDING', cumRatioPct: 12.4 });
+    avg5State.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'avg_5d',
+      targetDays: 5,
+      sampleDays: 4,
+      fallbackToPrevDay: false,
+      sampleDates: ['2026-11-24', '2026-11-23', '2026-11-20', '2026-11-19'],
+    };
+    const avgTip = formatTrayTooltip(avg5State);
+    expect(avgTip).toContain('较近 4 日同期');
+
+    // 样本不足回退时显式标注「基线回退：上一交易日」
+    const fallbackState = makeDashboardState({ cumTurnover: 1.28e12, volumeState: 'EXPANDING', cumRatioPct: 12.4 });
+    fallbackState.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'prev_day',
+      targetDays: 5,
+      sampleDays: 1,
+      fallbackToPrevDay: true,
+      sampleDates: ['2026-11-24'],
+    };
+    const fallbackTip = formatTrayTooltip(fallbackState);
+    expect(fallbackTip).toContain('基线回退：上一交易日');
   });
 
   it('generates valid distinct PNG buffers for all tray icon moods', () => {

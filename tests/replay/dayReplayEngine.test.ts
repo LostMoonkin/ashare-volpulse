@@ -527,4 +527,68 @@ describe('DayReplayEngine', () => {
     expect(szClose?.degraded).toBe(false);
     expect(szClose?.quote?.prevClose).toBeCloseTo(expectedSzPrevClose, 6);
   });
+
+  it('supports avg_5d baseline without degrading on incomplete yesterday, tags alert messages, preserves prevSeries prices, and falls back when < 2 complete days', () => {
+    const db = createMemoryDb();
+    db.upsertTradingDays([
+      { date: '2026-11-20', isOpen: true },
+      { date: '2026-11-23', isOpen: true },
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    // 2 个更早的完整历史日
+    seedFullTradingDay(db, '2026-11-20', { scaleBySymbol: { '000001.SH': 0.9, '399106.SZ': 0.9 } });
+    seedFullTradingDay(db, '2026-11-23', { scaleBySymbol: { '000001.SH': 1.1, '399106.SZ': 1.1 } });
+    // 昨日 2026-11-24 残缺（000001.SH 缺第 100 分钟），但收盘分钟 239 价格保留用于昨收
+    seedFullTradingDay(db, '2026-11-24', {
+      scaleBySymbol: { '000001.SH': 2.5, '399106.SZ': 2.5 },
+      omitMinutesForSymbol: { symbol: '000001.SH', minutes: [100] },
+    });
+    // 今日在 40..46 分钟放量脉冲，触发急放告警
+    seedFullTradingDay(db, '2026-11-25', {
+      surgeMinuteRange: [40, 46],
+    });
+
+    const avgEngine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-25',
+      stepIntervalMs: 0,
+      baselineMode: 'avg_5d',
+    });
+    const avgSummary = avgEngine.runAllSteps();
+
+    // 昨日残缺但更早有 2 个完整日 → 均值基线有效，不误降级、不阻断告警
+    expect(avgSummary.degradedStepsCount).toBe(0);
+    expect(avgSummary.finalState.status.baselineMode).toBe('avg_5d');
+    expect(avgSummary.finalState.marketTotal.baselineMeta).toEqual({
+      requestedMode: 'avg_5d',
+      effectiveMode: 'avg_5d',
+      targetDays: 5,
+      sampleDays: 2,
+      fallbackToPrevDay: false,
+      sampleDates: ['2026-11-23', '2026-11-20'],
+    });
+    expect(avgSummary.finalState.marketTotal.baselineSeries).toHaveLength(240);
+    // prevSeries 保持昨日真实序列（残缺 239 根），绝不被 5 日均值覆盖
+    expect(avgSummary.finalState.marketTotal.prevSeries).toHaveLength(239);
+    const shClose = avgSummary.finalState.indices.find((i) => i.symbol === '000001.SH');
+    expect(shClose?.degraded).toBe(false);
+    expect(shClose?.quote?.prevClose).toBeCloseTo(3300 + 239 * 0.2, 6);
+
+    const mtAlerts = avgSummary.triggeredAlerts.filter((a) => a.symbol === MARKET_TOTAL_SYMBOL);
+    expect(mtAlerts.length).toBeGreaterThan(0);
+    expect(mtAlerts[0].message).toContain('（较近 2 日同期）');
+
+    // 当仅存在 1 个完整日时（回放 2026-11-23，仅有 2026-11-20 1 个历史完整日）→ 自动回退上一交易日并显式标注
+    const fallbackEngine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-23',
+      stepIntervalMs: 0,
+      baselineMode: 'avg_5d',
+    });
+    const fbSummary = fallbackEngine.runAllSteps();
+    expect(fbSummary.finalState.marketTotal.baselineMeta?.effectiveMode).toBe('prev_day');
+    expect(fbSummary.finalState.marketTotal.baselineMeta?.fallbackToPrevDay).toBe(true);
+    expect(fbSummary.finalState.marketTotal.baselineSeries).toBeUndefined();
+  });
 });
