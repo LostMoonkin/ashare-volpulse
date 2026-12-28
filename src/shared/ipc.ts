@@ -2,6 +2,11 @@ import type { ReplaySpeedMultiplier } from './constants';
 import type {
   LivePluginBadgesPayload,
   LivePluginOverlaysPayload,
+  PluginCommitImportOptions,
+  PluginCommitImportResult,
+  PluginImportPreview,
+  PluginLogEntry,
+  PluginManagerSnapshot,
   ReplayPluginUpdatePatch,
 } from './pluginTypes';
 import type {
@@ -110,6 +115,20 @@ export const IPC_CHANNELS = {
   UPDATE_OPEN_EXTERNAL_URL: 'update:open-external-url',
   UPDATE_DISMISS_LAST_ERROR: 'update:dismiss-last-error',
   UPDATE_STATE_UPDATED: 'update:state-updated',
+  PLUGIN_GET_ALL: 'plugin:get-all',
+  PLUGIN_PICK_AND_PREVIEW: 'plugin:pick-and-preview',
+  PLUGIN_COMMIT_IMPORT: 'plugin:commit-import',
+  PLUGIN_SET_ENABLED: 'plugin:set-enabled',
+  PLUGIN_SET_REPLAY_ENABLED: 'plugin:set-replay-enabled',
+  PLUGIN_SAVE_CONFIG: 'plugin:save-config',
+  PLUGIN_SAVE_SECRET: 'plugin:save-secret',
+  PLUGIN_CLEAR_SECRET: 'plugin:clear-secret',
+  PLUGIN_RELOAD: 'plugin:reload',
+  PLUGIN_RESTART_WORKER: 'plugin:restart-worker',
+  PLUGIN_UNINSTALL: 'plugin:uninstall',
+  PLUGIN_GET_LOGS: 'plugin:get-logs',
+  PLUGIN_OPEN_DIR: 'plugin:open-dir',
+  PLUGIN_STATE_UPDATED: 'plugin:state-updated',
   PLUGIN_GET_LIVE_OVERLAYS: 'plugin:get-live-overlays',
   PLUGIN_GET_LIVE_BADGES: 'plugin:get-live-badges',
   PLUGIN_OVERLAYS_UPDATED: 'plugin:overlays-updated',
@@ -187,6 +206,26 @@ export interface PreloadApi {
   openUpdateDownloadFolder(): Promise<boolean>;
   openExternalUrl(url: string): Promise<boolean>;
   dismissLastUpdateError(): Promise<UpdateState>;
+  getPluginsSnapshot(): Promise<PluginManagerSnapshot>;
+  pickAndPreviewPlugin(): Promise<PluginImportPreview | null>;
+  commitImportPlugin(
+    previewToken: string,
+    options?: PluginCommitImportOptions
+  ): Promise<PluginCommitImportResult>;
+  setPluginEnabled(pluginId: string, enabled: boolean): Promise<PluginManagerSnapshot>;
+  setPluginReplayEnabled(pluginId: string, replayEnabled: boolean): Promise<PluginManagerSnapshot>;
+  savePluginConfig(pluginId: string, config: unknown): Promise<PluginManagerSnapshot>;
+  savePluginSecret(
+    pluginId: string,
+    fieldKey: string,
+    plainValue: string
+  ): Promise<PluginManagerSnapshot>;
+  clearPluginSecret(pluginId: string, fieldKey: string): Promise<PluginManagerSnapshot>;
+  reloadPlugin(pluginId: string): Promise<PluginManagerSnapshot>;
+  restartPluginWorker(): Promise<PluginManagerSnapshot>;
+  uninstallPlugin(pluginId: string, removeDataDir?: boolean): Promise<PluginManagerSnapshot>;
+  getPluginLogs(pluginId: string): Promise<PluginLogEntry[]>;
+  openPluginsDir(): Promise<boolean>;
   getLivePluginOverlays(): Promise<LivePluginOverlaysPayload | null>;
   getLivePluginBadges(): Promise<LivePluginBadgesPayload | null>;
   onMarketStateUpdated(listener: (state: MarketDashboardState) => void): () => void;
@@ -196,6 +235,7 @@ export interface PreloadApi {
   onMonitorConfigUpdated(listener: (config: MonitorConfig) => void): () => void;
   onReplayStateUpdated(listener: (state: ReplaySessionState) => void): () => void;
   onUpdateStateUpdated(listener: (state: UpdateState) => void): () => void;
+  onPluginStateUpdated(listener: (snapshot: PluginManagerSnapshot) => void): () => void;
   onPluginOverlaysUpdated(listener: (payload: LivePluginOverlaysPayload) => void): () => void;
   onPluginBadgesUpdated(listener: (payload: LivePluginBadgesPayload) => void): () => void;
 }

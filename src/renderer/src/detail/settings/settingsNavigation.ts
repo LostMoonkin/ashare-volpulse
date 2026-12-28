@@ -1,4 +1,4 @@
-export type SettingsSubPage = 'monitor' | 'thresholds' | 'desktop' | 'system';
+export type SettingsSubPage = 'monitor' | 'thresholds' | 'desktop' | 'plugins' | 'system';
 
 export const DEFAULT_SETTINGS_SUBPAGE: SettingsSubPage = 'monitor';
 
@@ -25,6 +25,11 @@ export const SETTINGS_SUBPAGES: readonly SettingsSubPageMeta[] = [
     desc: '悬浮窗、缩放与老板键',
   },
   {
+    id: 'plugins',
+    label: '插件扩展',
+    desc: '单文件 JS 策略与外发',
+  },
+  {
     id: 'system',
     label: '数据与系统',
     desc: 'API Key、存储与更新',
@@ -40,6 +45,8 @@ export function resolveSettingsNavIndicators(input: {
   monitorDirty: boolean;
   thresholdsDirty: boolean;
   customProviderDirty?: boolean;
+  pluginsDirty?: boolean;
+  pluginsAttention?: boolean;
   bossKeyConflict: boolean;
   hasUpdate: boolean;
 }): Record<SettingsSubPage, SettingsNavIndicator | null> {
@@ -53,6 +60,11 @@ export function resolveSettingsNavIndicators(input: {
     desktop: input.bossKeyConflict
       ? { tone: 'warn', label: '全局老板键存在冲突' }
       : null,
+    plugins: input.pluginsAttention
+      ? { tone: 'warn', label: '插件存在熔断或本地待确认修改' }
+      : input.pluginsDirty
+        ? { tone: 'warn', label: '插件配置有未保存草稿' }
+        : null,
     system: input.customProviderDirty
       ? { tone: 'warn', label: '自定义数据源有未保存草稿' }
       : input.hasUpdate

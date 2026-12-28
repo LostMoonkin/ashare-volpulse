@@ -27,11 +27,12 @@
   - `thresholdAlertEngine.ts`：两市累计成交额里程碑、两市全天预测高低（`10:00` 解禁，区分开盘前在线观察与 `10:00` 后中途启动/热改）、受管指数与自选股价格上破/下破（最多 4 位小数兼容 ETF/LOF）及涨跌幅阈值提醒；确定性 `ruleKey` 当日单次状态机（`UNSEEN → ARMED → TRIGGERED / SATISFIED`）、盘中重启水合与连续竞价守卫。
 - **主进程（`src/main/`）**：
   - **行情调度（`scheduler/`）**：盘中高频批量快照与分时补齐、自适应指数退避、主备切源恢复探测、盘后收盘集合竞价（`15:00:15` 与 `15:02:00`）终态校准，以及新落盘通知。
-  - **独立复盘回放（`replay/`）**：`DayReplayEngine` 负责逐帧推演并支持命令行 `--replay`；`InteractiveReplayController` 一次性预计算 `09:25 → 15:00` 全天 241 帧快照，支持毫秒级确定性 `Seek`、倍速播放、临时参数试调与一键应用至实盘；与实盘轮询、HUD、实盘 `alert_events` 及系统通知完全隔离。
+  - **独立复盘回放（`replay/`）**：`DayReplayEngine` 负责逐帧推演并支持命令行 `--replay`；`InteractiveReplayController` 一次性预计算 `09:25 → 15:00` 全天 241 帧快照，支持毫秒级确定性 `Seek`、倍速播放、临时参数试调与一键应用至实盘，并支持防前视（anti-look-ahead）插件分钟级近似回测与 `computeGeneration` 竞态保护；与实盘轮询、HUD、实盘 `alert_events` 及系统通知完全隔离。
+  - **单文件 JS 插件系统（`plugins/`、`storage/pluginSecretStore.ts`）**：采用 Electron `utilityProcess` 独立子进程（`out/main/pluginWorker.js`，懒启动）与 `PluginWorkerTransport` 抽象实现稳定性隔离（非安全沙箱），支持两阶段防 TOCTOU 源码预览确认导入、一次性短生命周期校验子进程、本地文件 SHA-256 篡改确认、单插件 150ms 连续 3 次熔断与 500ms 死循环看门狗自动重启摘除、实盘 0ms 非阻塞单飞评估、独立增量 `PLUGIN_OVERLAYS_UPDATED`（仅详情窗）/`PLUGIN_BADGES_UPDATED` 推送，以及 `plugin-secrets.enc` 独立 `safeStorage` 加密与日志 `[REDACTED]` 脱敏（协议见 [`docs/plugin-sdk/volpulse-plugin.d.ts`](plugin-sdk/volpulse-plugin.d.ts) 与 [`docs/PLUGIN_GUIDE.md`](PLUGIN_GUIDE.md)）。
   - **桌面窗口与托盘（`windows/`、`tray/`、`alerts/`、`cleanup/`）**：双态悬浮窗与全局界面缩放管理（支持 `85%–150%` 原生 `setZoomFactor` 全局缩放并联动窗口边界；标准模式按基准 `340×360`–`720×960` 随倍率动态调整边界并支持自由缩放与防抖持久化，极简模式按基准 `320×212` 随倍率等比联动防裁切；Windows 下详情浮层打开时驻留任务栏、收起或老板键隐藏后不残留，HUD 保持不占任务栏）、系统托盘生命周期加固（`TaskbarCreated` 自动恢复与无托盘兜底）、全局老板键、多通道告警派发，以及跨平台应用内全量卸载清理。
 - **渲染进程（`src/renderer/`）**：
   - `hud/`：暗色半透明紧凑 HUD（标准模式 / 极简模式），遵循 A 股红涨绿跌视觉规范。
-  - `detail/`：详情浮层窗口，包含「分时能量」双图、`ReplayConsolePanel` 独立「复盘回放」控制台、「自选股」管理（含单股急缩放覆写与价格/涨跌幅阈值配置）、「异动事件流」（多态类型徽章/筛选与已读未读管理）与「设置」页（含独立「阈值提醒」配置区块）。
+  - `detail/`：详情浮层窗口，包含「分时能量」双图（含插件叠加线/参考线/点位标注）、`ReplayConsolePanel` 独立「复盘回放」控制台（含可折叠「插件回放」调参面板）、「自选股」管理（含单股急缩放覆写与价格/涨跌幅阈值配置）、「异动事件流」（多态急缩放/阈值/插件信号筛选与已读未读管理）与「设置」页（含独立「阈值提醒」与「插件扩展」管理子页）。
   - `audio/`：基于 Web Audio 的急放 / 急缩 / 阈值提醒区分短提示音（支持实盘静音与回放独立静音开关）。
 
 ---

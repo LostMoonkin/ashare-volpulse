@@ -138,6 +138,9 @@ async function initServices(): Promise<void> {
     secretStore: pluginSecretStore,
     workerEntryPath: path.join(__dirname, 'pluginWorker.js'),
     transportFactory: createElectronUtilityProcessTransportFactory(utilityProcess),
+    onStateChanged: (snapshot) => {
+      runtime.windowManager?.sendToDetail(IPC_CHANNELS.PLUGIN_STATE_UPDATED, snapshot);
+    },
   });
   await pluginHost.initialize(getShanghaiParts(Date.now()).dateStr);
   runtime.pluginHost = pluginHost;

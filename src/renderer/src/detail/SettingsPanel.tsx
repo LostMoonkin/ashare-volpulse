@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type {
+  PluginConfigValues,
+  PluginManagerSnapshot,
+} from '../../../shared/pluginTypes';
+import type {
   BossKeyStatus,
   CustomHttpProviderConfig,
   CustomProviderTokenStatus,
@@ -8,6 +12,7 @@ import type {
   MonitorConfig,
   SecretStatus,
   UpdateState,
+  WatchlistItemRow,
 } from '../../../shared/types';
 import { UpdateBanner } from './UpdateBanner';
 import { ApiKeySection } from './settings/ApiKeySection';
@@ -27,6 +32,11 @@ import {
   toNumericDraftStrings,
   type NumericDraftStrings,
 } from './settings/MonitorParamsSection';
+import {
+  PluginsSection,
+  hasPluginAttentionNeeded,
+  hasUnsavedPluginConfigDrafts,
+} from './settings/PluginsSection';
 import { RetentionStatsSection } from './settings/RetentionStatsSection';
 import {
   ThresholdRulesSection,
@@ -68,6 +78,8 @@ export {
 export interface SettingsPanelProps {
   shell: DesktopShellState | null;
   monitorConfig: MonitorConfig | null;
+  watchlistRows?: readonly WatchlistItemRow[];
+  initialPluginsSnapshot?: PluginManagerSnapshot | null;
   updateState?: UpdateState | null;
   bossKeyInput: string;
   bossKeyFeedback: BossKeyStatus | null;
@@ -96,6 +108,8 @@ export interface SettingsPanelProps {
 export function SettingsPanel({
   shell,
   monitorConfig,
+  watchlistRows = [],
+  initialPluginsSnapshot = null,
   updateState = null,
   bossKeyInput,
   bossKeyFeedback,
@@ -161,6 +175,12 @@ export function SettingsPanel({
   const [customProviderDraft, setCustomProviderDraft] = useState<CustomProviderFormDraft | null>(null);
   const [customProviderTokenStatus, setCustomProviderTokenStatus] =
     useState<CustomProviderTokenStatus | null>(null);
+  const [pluginsSnapshot, setPluginsSnapshot] = useState<PluginManagerSnapshot | null>(
+    initialPluginsSnapshot
+  );
+  const [pluginConfigDrafts, setPluginConfigDrafts] = useState<
+    Record<string, PluginConfigValues>
+  >({});
   const [retention, setRetention] = useState<DatabaseRetentionStats | null>(null);
 
   const selectSubPage = useCallback(
@@ -266,10 +286,19 @@ export function SettingsPanel({
     if (typeof window.api.getCustomProviderTokenStatus === 'function') {
       void window.api.getCustomProviderTokenStatus().then(setCustomProviderTokenStatus).catch(() => {});
     }
+    if (typeof window.api.getPluginsSnapshot === 'function') {
+      void window.api.getPluginsSnapshot().then(setPluginsSnapshot).catch(() => {});
+    }
   };
 
   useEffect(() => {
     loadStorageAndSecret();
+    const unsubPlugins = window.api.onPluginStateUpdated?.((next) => {
+      setPluginsSnapshot(next);
+    });
+    return () => {
+      unsubPlugins?.();
+    };
   }, []);
 
   const showSavedTip = () => {
@@ -389,10 +418,14 @@ export function SettingsPanel({
     customProviderConfig,
     customProviderDraft
   );
+  const pluginsDirty = hasUnsavedPluginConfigDrafts(pluginsSnapshot, pluginConfigDrafts);
+  const pluginsAttention = hasPluginAttentionNeeded(pluginsSnapshot);
   const navIndicators = resolveSettingsNavIndicators({
     monitorDirty,
     thresholdsDirty,
     customProviderDirty,
+    pluginsDirty,
+    pluginsAttention,
     bossKeyConflict: Boolean(bossKeyFeedback?.conflictMessage),
     hasUpdate: Boolean(updateState?.hasUpdate),
   });
@@ -503,6 +536,27 @@ export function SettingsPanel({
               onBossKeyInputChange={onBossKeyInputChange}
               onSaveBossKey={onSaveBossKey}
               onKeepCurrentBossKey={onKeepCurrentBossKey}
+            />
+          )}
+
+          {effectiveSubPage === 'plugins' && (
+            <PluginsSection
+              snapshot={pluginsSnapshot}
+              configDrafts={pluginConfigDrafts}
+              watchlistRows={watchlistRows}
+              onSnapshotUpdated={setPluginsSnapshot}
+              onConfigDraftChange={(pluginId, nextCfg) =>
+                setPluginConfigDrafts((prev) => ({ ...prev, [pluginId]: nextCfg }))
+              }
+              onConfigDraftReset={(pluginId) =>
+                setPluginConfigDrafts((prev) => {
+                  const next = { ...prev };
+                  delete next[pluginId];
+                  return next;
+                })
+              }
+              onOpenExternalUrl={onOpenExternalUrl}
+              onModalOpenChange={onModalOpenChange}
             />
           )}
 

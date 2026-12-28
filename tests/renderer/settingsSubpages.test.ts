@@ -149,12 +149,13 @@ function renderPanel(options: {
 }
 
 describe('SettingsPanel subpages navigation, draft safety, and indicators', () => {
-  it('defaults to monitor subpage, renders all 4 tabs in order with ARIA attributes, and maps all 8 sections exclusively', () => {
+  it('defaults to monitor subpage, renders all 5 tabs in order with ARIA attributes, and maps all sections exclusively', () => {
     expect(DEFAULT_SETTINGS_SUBPAGE).toBe('monitor');
     expect(SETTINGS_SUBPAGES.map((p) => p.id)).toEqual([
       'monitor',
       'thresholds',
       'desktop',
+      'plugins',
       'system',
     ]);
 
@@ -209,6 +210,13 @@ describe('SettingsPanel subpages navigation, draft safety, and indicators', () =
     expect(systemHtml).not.toContain('指数展示配置');
     expect(systemHtml).not.toContain('两市累计成交额里程碑');
     expect(systemHtml).not.toContain('桌面外壳、提示音与全局老板键');
+
+    const pluginsHtml = renderPanel({ activeSubPage: 'plugins' });
+    expect(pluginsHtml).toContain('id="settings-panel-plugins"');
+    expect(pluginsHtml).toContain('单文件 JS 插件扩展（v1）');
+    expect(pluginsHtml).toContain('导入 .js 插件');
+    expect(pluginsHtml).toContain('重启插件进程');
+    expect(pluginsHtml).not.toContain('同花顺 Fuyao API Key');
   });
 
   it('supports controlled activeSubPage restoration across top-level tab switches', () => {
@@ -310,19 +318,32 @@ describe('SettingsPanel subpages navigation, draft safety, and indicators', () =
       monitor: null,
       thresholds: null,
       desktop: null,
+      plugins: null,
       system: null,
     });
 
     const active = resolveSettingsNavIndicators({
       monitorDirty: true,
       thresholdsDirty: true,
+      pluginsDirty: true,
       bossKeyConflict: true,
       hasUpdate: true,
     });
     expect(active.monitor).toEqual({ tone: 'warn', label: '监控参数有未保存草稿' });
     expect(active.thresholds).toEqual({ tone: 'warn', label: '阈值规则有未保存草稿' });
     expect(active.desktop).toEqual({ tone: 'warn', label: '全局老板键存在冲突' });
+    expect(active.plugins).toEqual({ tone: 'warn', label: '插件配置有未保存草稿' });
     expect(active.system).toEqual({ tone: 'accent', label: '发现可用新版本' });
+
+    const attention = resolveSettingsNavIndicators({
+      monitorDirty: false,
+      thresholdsDirty: false,
+      pluginsDirty: true,
+      pluginsAttention: true,
+      bossKeyConflict: false,
+      hasUpdate: false,
+    });
+    expect(attention.plugins).toEqual({ tone: 'warn', label: '插件存在熔断或本地待确认修改' });
 
     const html = renderPanel({
       activeSubPage: 'monitor',

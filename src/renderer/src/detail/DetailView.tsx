@@ -811,6 +811,7 @@ export function DetailView() {
             <SettingsPanel
               shell={shell}
               monitorConfig={monitorConfig}
+              watchlistRows={watchlistRows}
               updateState={updateState}
               bossKeyInput={bossKeyInput}
               bossKeyFeedback={bossKeyFeedback}
