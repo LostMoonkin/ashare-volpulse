@@ -22,6 +22,9 @@ import {
   DATABASE_FILENAME,
   ENCRYPTED_CUSTOM_PROVIDER_TOKEN_FILENAME,
   ENCRYPTED_KEY_FILENAME,
+  ENCRYPTED_PLUGIN_SECRETS_FILENAME,
+  PLUGIN_DATA_DIR_NAME,
+  PLUGINS_DIR_NAME,
 } from '../../src/shared/constants';
 
 function encodeGuidLE(guid: string): Buffer {
@@ -682,6 +685,64 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
     expect(fs.existsSync(keyPath)).toBe(false);
     expect(fs.existsSync(customTokenPath)).toBe(false);
     expect(fs.existsSync(globalCredPath)).toBe(true);
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('lists and cleans plugins/, plugin-data/, and plugin-secrets.enc during uninstall cleanup', async () => {
+    const sandboxRoot = makeTempDir('volpulse-plugin-cleanup-');
+    const appDataDir = path.join(sandboxRoot, 'AppData');
+    const userDataDir = path.join(appDataDir, 'ashare-volpulse');
+    const pluginsDir = path.join(userDataDir, PLUGINS_DIR_NAME);
+    const pluginDataDir = path.join(userDataDir, PLUGIN_DATA_DIR_NAME);
+    const pluginSecretsPath = path.join(userDataDir, ENCRYPTED_PLUGIN_SECRETS_FILENAME);
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    fs.mkdirSync(path.join(pluginDataDir, 'community.demo'), { recursive: true });
+    fs.writeFileSync(path.join(pluginsDir, 'community.demo.mjs'), 'export default {};');
+    fs.writeFileSync(path.join(pluginDataDir, 'community.demo', 'state.json'), '{}');
+    fs.writeFileSync(pluginSecretsPath, 'enc-plugin-secrets');
+
+    const { adapter } = createFakeRegistry();
+    const preview = await buildUninstallCleanupPreview({
+      platform: process.platform,
+      isPackaged: true,
+      userDataDir,
+      execPath:
+        process.platform === 'win32'
+          ? `D:\\Release\\${APP_WINDOWS_EXE_NAME}`
+          : '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
+      pid: process.pid,
+      appDataDir,
+      homeDir: sandboxRoot,
+      registry: adapter,
+    });
+
+    expect(preview.items.some((i) => i.target === pluginsDir && i.exists)).toBe(true);
+    expect(preview.items.some((i) => i.target === pluginDataDir && i.exists)).toBe(true);
+    expect(preview.items.some((i) => i.target === pluginSecretsPath && i.exists)).toBe(true);
+
+    const spawned: DeferredRemoveCommand[] = [];
+    const res = await executeUninstallCleanup({
+      platform: process.platform,
+      isPackaged: true,
+      userDataDir,
+      execPath:
+        process.platform === 'win32'
+          ? `D:\\Release\\${APP_WINDOWS_EXE_NAME}`
+          : '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
+      pid: process.pid,
+      appDataDir,
+      homeDir: sandboxRoot,
+      registry: adapter,
+      disableAutoLaunch: vi.fn(() => true),
+      beforeExternalCleanup: vi.fn(),
+      beforeDatabaseRemoval: vi.fn(),
+      spawnDeferred: (cmd) => spawned.push(cmd),
+    });
+
+    expect(res.ok).toBe(true);
+    expect(fs.existsSync(pluginsDir)).toBe(false);
+    expect(fs.existsSync(pluginDataDir)).toBe(false);
+    expect(fs.existsSync(pluginSecretsPath)).toBe(false);
     expect(spawned).toHaveLength(1);
   });
 });

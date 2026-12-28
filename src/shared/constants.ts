@@ -339,6 +339,46 @@ export const GITHUB_RELEASE_REPO = 'LostMoonkin/ashare-volpulse';
 export const GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_RELEASE_REPO}/releases/latest`;
 export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_RELEASE_REPO}/releases`;
 export const CUSTOM_PROVIDER_DOC_URL = `https://github.com/${GITHUB_RELEASE_REPO}/blob/main/docs/CUSTOM_PROVIDER.md`;
+export const PLUGIN_GUIDE_DOC_URL = `https://github.com/${GITHUB_RELEASE_REPO}/blob/main/docs/PLUGIN_GUIDE.md`;
+
+/** 单文件 JS 插件系统（v1）协议、路径与运行限额常量 */
+export const PLUGIN_API_VERSION = 1;
+export const PLUGIN_RULE_KEY_PREFIX = 'PLUGIN:';
+export const PLUGINS_DIR_NAME = 'plugins';
+export const PLUGIN_DATA_DIR_NAME = 'plugin-data';
+export const ENCRYPTED_PLUGIN_SECRETS_FILENAME = 'plugin-secrets.enc';
+
+export const PLUGIN_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const PLUGIN_PREVIEW_TOKEN_TTL_MS = 5 * 60 * 1000;
+export const PLUGIN_MAX_CONFIG_FIELDS = 20;
+export const PLUGIN_SERIES_LENGTH = 241;
+
+export const PLUGIN_MAX_LINES_PER_SYMBOL = 6;
+export const PLUGIN_MAX_PRICE_LINES_PER_SYMBOL = 10;
+export const PLUGIN_MAX_MARKERS_PER_SYMBOL = 40;
+export const PLUGIN_MAX_BADGES_PER_SYMBOL = 2;
+export const PLUGIN_GLOBAL_MAX_LINES_PER_CHART = 12;
+export const PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL = 3;
+
+export const PLUGIN_SIGNAL_SLIDING_WINDOW_MS = 60_000;
+export const PLUGIN_SIGNAL_MAX_PER_WINDOW = 5;
+export const PLUGIN_SIGNAL_MAX_PER_DAY = 100;
+export const PLUGIN_DEFAULT_COOLDOWN_MINUTES = 5;
+export const PLUGIN_MAX_COOLDOWN_MINUTES = 240;
+export const PLUGIN_MIN_SCHEDULE_INTERVAL_SEC = 5;
+
+export const PLUGIN_EVAL_SOFT_WARN_MS = 100;
+export const PLUGIN_EVAL_BUDGET_MS = 150;
+export const PLUGIN_LIVE_FRAME_WATCHDOG_MS = 500;
+export const PLUGIN_REPLAY_BATCH_WATCHDOG_MS = 5_000;
+export const PLUGIN_VALIDATE_TIMEOUT_MS = 5_000;
+export const PLUGIN_MAX_CONSECUTIVE_FAULTS = 3;
+export const PLUGIN_MAX_CRASH_RESTARTS = 3;
+
+export const PLUGIN_ALERT_MAX_CONCURRENCY = 3;
+export const PLUGIN_ALERT_MAX_QUEUE = 20;
+export const PLUGIN_ALERT_TIMEOUT_MS = 10_000;
+export const PLUGIN_MAX_LOGS_PER_PLUGIN = 100;
 export const UPDATE_CACHE_DIRNAME = 'updates';
 export const UPDATE_LAST_ERROR_FILENAME = 'last-update-error.json';
 export const UPDATE_SHA256_SUMS_FILENAME = 'SHA256SUMS.txt';

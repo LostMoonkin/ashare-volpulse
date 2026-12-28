@@ -11,6 +11,9 @@ import {
   DATABASE_FILENAME,
   ENCRYPTED_CUSTOM_PROVIDER_TOKEN_FILENAME,
   ENCRYPTED_KEY_FILENAME,
+  ENCRYPTED_PLUGIN_SECRETS_FILENAME,
+  PLUGIN_DATA_DIR_NAME,
+  PLUGINS_DIR_NAME,
 } from '../../shared/constants';
 import type {
   UninstallCleanupItem,
@@ -70,12 +73,14 @@ export interface CleanupFsOps {
   existsSync(filePath: string): boolean;
   readFileSync(filePath: string): Buffer;
   unlinkSync(filePath: string): void;
+  rmSync?(targetPath: string, options?: { recursive?: boolean; force?: boolean }): void;
 }
 
 const DEFAULT_FS_OPS: CleanupFsOps = {
   existsSync: (filePath) => fs.existsSync(filePath),
   readFileSync: (filePath) => fs.readFileSync(filePath),
   unlinkSync: (filePath) => fs.unlinkSync(filePath),
+  rmSync: (targetPath, options) => fs.rmSync(targetPath, options),
 };
 
 export interface UninstallCleanupContext {
@@ -675,6 +680,12 @@ interface ScannedCleanupTargets {
   databaseFiles: string[];
   encryptedKeyPath: string;
   encryptedKeyExists: boolean;
+  pluginsDirPath: string;
+  pluginsDirExists: boolean;
+  pluginDataDirPath: string;
+  pluginDataDirExists: boolean;
+  pluginSecretsPath: string;
+  pluginSecretsExists: boolean;
   userDataExists: boolean;
 }
 
@@ -694,6 +705,16 @@ async function scanCleanupTargets(ctx: UninstallCleanupContext): Promise<Scanned
     ENCRYPTED_CUSTOM_PROVIDER_TOKEN_FILENAME
   );
   const encryptedKeyExists = fsOps.existsSync(encryptedKeyPath) || fsOps.existsSync(customTokenPath);
+  const pluginsDirPath = joinForPlatform(ctx.platform, ctx.userDataDir, PLUGINS_DIR_NAME);
+  const pluginsDirExists = fsOps.existsSync(pluginsDirPath);
+  const pluginDataDirPath = joinForPlatform(ctx.platform, ctx.userDataDir, PLUGIN_DATA_DIR_NAME);
+  const pluginDataDirExists = fsOps.existsSync(pluginDataDirPath);
+  const pluginSecretsPath = joinForPlatform(
+    ctx.platform,
+    ctx.userDataDir,
+    ENCRYPTED_PLUGIN_SECRETS_FILENAME
+  );
+  const pluginSecretsExists = fsOps.existsSync(pluginSecretsPath);
   const userDataExists = fsOps.existsSync(ctx.userDataDir);
 
   if (ctx.platform !== 'win32') {
@@ -707,6 +728,12 @@ async function scanCleanupTargets(ctx: UninstallCleanupContext): Promise<Scanned
       databaseFiles: existingDbFiles,
       encryptedKeyPath,
       encryptedKeyExists,
+      pluginsDirPath,
+      pluginsDirExists,
+      pluginDataDirPath,
+      pluginDataDirExists,
+      pluginSecretsPath,
+      pluginSecretsExists,
       userDataExists,
     };
   }
@@ -758,6 +785,12 @@ async function scanCleanupTargets(ctx: UninstallCleanupContext): Promise<Scanned
     databaseFiles: existingDbFiles,
     encryptedKeyPath,
     encryptedKeyExists,
+    pluginsDirPath,
+    pluginsDirExists,
+    pluginDataDirPath,
+    pluginDataDirExists,
+    pluginSecretsPath,
+    pluginSecretsExists,
     userDataExists,
   };
 }
@@ -840,6 +873,27 @@ export async function buildUninstallCleanupPreview(
     label: '本地 SQLite 数据库（含 -wal / -shm）与加密凭据（API Key / 自定义数据源令牌）',
     target: dbPath,
     exists: scanned.databaseFiles.length > 0 || scanned.encryptedKeyExists,
+  });
+
+  items.push({
+    category: 'userData',
+    label: '已安装单文件插件目录（plugins/）',
+    target: scanned.pluginsDirPath,
+    exists: scanned.pluginsDirExists,
+  });
+
+  items.push({
+    category: 'userData',
+    label: '插件私有数据目录（plugin-data/）',
+    target: scanned.pluginDataDirPath,
+    exists: scanned.pluginDataDirExists,
+  });
+
+  items.push({
+    category: 'database',
+    label: '插件加密密钥文件（plugin-secrets.enc）',
+    target: scanned.pluginSecretsPath,
+    exists: scanned.pluginSecretsExists,
   });
 
   items.push({
@@ -1034,6 +1088,7 @@ export async function executeUninstallCleanup(
     `${dbPath}-shm`,
     joinForPlatform(ctx.platform, ctx.userDataDir, ENCRYPTED_KEY_FILENAME),
     joinForPlatform(ctx.platform, ctx.userDataDir, ENCRYPTED_CUSTOM_PROVIDER_TOKEN_FILENAME),
+    joinForPlatform(ctx.platform, ctx.userDataDir, ENCRYPTED_PLUGIN_SECRETS_FILENAME),
   ];
   for (const filePath of directFiles) {
     if (!fsOps.existsSync(filePath)) continue;
@@ -1043,6 +1098,24 @@ export async function executeUninstallCleanup(
     } catch (err: unknown) {
       errors.push(
         `删除本地文件失败 (${filePath})：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  const pluginDirs = [
+    joinForPlatform(ctx.platform, ctx.userDataDir, PLUGINS_DIR_NAME),
+    joinForPlatform(ctx.platform, ctx.userDataDir, PLUGIN_DATA_DIR_NAME),
+  ];
+  for (const dirPath of pluginDirs) {
+    if (!fsOps.existsSync(dirPath)) continue;
+    try {
+      if (fsOps.rmSync) {
+        fsOps.rmSync(dirPath, { recursive: true, force: true });
+        removedTargets.push(dirPath);
+      }
+    } catch (err: unknown) {
+      errors.push(
+        `删除插件目录失败 (${dirPath})：${err instanceof Error ? err.message : String(err)}`
       );
     }
   }

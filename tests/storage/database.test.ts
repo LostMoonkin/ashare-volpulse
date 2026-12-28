@@ -770,4 +770,148 @@ describe('AppDatabase', () => {
     expect(newId2).toBe(89);
     db2.close();
   });
+
+  it('supports installed_plugins CRUD, idempotent plugin_meta_json migration, hydration prefix isolation, daily counts, and 30-day pruning', () => {
+    // 1. 从缺 plugin_meta_json 的已有 alert_events 表幂等迁移（保留原 id 与记录）
+    const dbPath = createTempDbPath();
+    const prePluginDb = new DatabaseSync(dbPath);
+    prePluginDb.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'VOLUME_SLOPE',
+        direction TEXT,
+        slope REAL,
+        window_multiple REAL,
+        cum_ratio REAL,
+        rule_key TEXT,
+        threshold_meta_json TEXT,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO alert_events (
+        id, symbol, name, trade_date, minute_index, event_type,
+        rule_key, message, created_at, is_read
+      ) VALUES (
+        42, '600519.SH', '贵州茅台', '2026-12-25', 15, 'PRICE_ABOVE',
+        '600519.SH:PRICE_ABOVE:1500', '上破 1500', 1798165800000, 0
+      );
+    `);
+    prePluginDb.close();
+
+    const db = new AppDatabase(dbPath);
+
+    // 2. installed_plugins CRUD
+    db.upsertInstalledPlugin({
+      id: 'community.vwap-t-trade',
+      fileName: 'community.vwap-t-trade.mjs',
+      moduleFormat: 'esm',
+      enabled: true,
+      replayEnabled: true,
+      configJson: JSON.stringify({ global: { buyDevPct: -1.5 }, perSymbol: {} }),
+      sha256: 'abc123',
+      installedAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(db.getInstalledPlugins()).toHaveLength(1);
+    expect(db.getInstalledPlugin('community.vwap-t-trade')?.sha256).toBe('abc123');
+    expect(
+      db.updateInstalledPlugin('community.vwap-t-trade', { enabled: false, sha256: 'def456' })
+    ).toBe(true);
+    expect(db.getInstalledPlugin('community.vwap-t-trade')?.enabled).toBe(false);
+    expect(db.getInstalledPlugin('community.vwap-t-trade')?.sha256).toBe('def456');
+
+    // 3. PLUGIN_SIGNAL 写入、前缀水合严格隔离与每日计数恢复
+    db.insertAlertEvent({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-25',
+      minuteIndex: -1,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:600519.SH:AUCTION_SIGNAL',
+      thresholdMeta: null,
+      pluginMeta: {
+        pluginId: 'community.vwap-t-trade',
+        pluginName: '分时均价线做T提醒',
+        tag: '竞价信号',
+        tone: 'up',
+        chartMarker: { label: '竞买', shape: 'triangleUp', color: '#f85149' },
+      },
+      message: '集合竞价触发',
+      createdAt: 1798161900000,
+    });
+    db.insertAlertEvent({
+      symbol: '300750.SZ',
+      name: '宁德时代',
+      tradeDate: '2026-12-25',
+      minuteIndex: 20,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:300750.SZ:VWAP_BUY',
+      thresholdMeta: null,
+      pluginMeta: {
+        pluginId: 'community.vwap-t-trade',
+        pluginName: '分时均价线做T提醒',
+        tag: '做T低吸',
+        tone: 'up',
+      },
+      message: '低吸触发',
+      createdAt: 1798166000000,
+    });
+
+    // 内置阈值水合严禁混入 PLUGIN: 前缀；插件水合仅返回 PLUGIN: 前缀
+    expect(db.getTriggeredRuleKeys('2026-12-25')).toEqual(['600519.SH:PRICE_ABOVE:1500']);
+    expect(db.getTriggeredPluginRuleKeys('2026-12-25').sort()).toEqual([
+      'PLUGIN:community.vwap-t-trade:300750.SZ:VWAP_BUY',
+      'PLUGIN:community.vwap-t-trade:600519.SH:AUCTION_SIGNAL',
+    ]);
+    expect(db.getPluginDailyAlertCounts('2026-12-25')).toEqual({
+      'community.vwap-t-trade': 2,
+    });
+
+    const events = db.getAlertEvents('2026-12-25');
+    expect(events.find((e) => e.id === 42)?.eventType).toBe('PRICE_ABOVE');
+    const auctionEvent = events.find((e) => e.minuteIndex === -1);
+    expect(auctionEvent?.pluginMeta?.chartMarker?.label).toBe('竞买');
+
+    // 4. 30 交易日滚动清理同样覆盖 PLUGIN_SIGNAL
+    const days: TradingDayRow[] = Array.from({ length: 3 }, (_, idx) => ({
+      date: makeDate(idx),
+      isOpen: true,
+    }));
+    db.upsertTradingDays(days);
+    db.insertAlertEvent({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: makeDate(0),
+      minuteIndex: 10,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:600519.SH:OLD',
+      pluginMeta: { pluginId: 'community.vwap-t-trade', pluginName: 'T', tag: '旧', tone: 'neutral' },
+      message: '旧信号',
+      createdAt: 1000,
+    });
+    const pruneRes = db.pruneOlderThanTradingDays(2, makeDate(2));
+    expect(pruneRes.pruned).toBe(true);
+    expect(db.getAlertEvents(makeDate(0))).toHaveLength(0);
+
+    expect(db.removeInstalledPlugin('community.vwap-t-trade')).toBe(true);
+    expect(db.getInstalledPlugins()).toHaveLength(0);
+    db.close();
+  });
 });
