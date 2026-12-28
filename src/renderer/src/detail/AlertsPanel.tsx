@@ -23,7 +23,8 @@ export type AlertTypeFilter =
   | 'MILESTONE'
   | 'PREDICT'
   | 'PRICE'
-  | 'CHANGE_PCT';
+  | 'CHANGE_PCT'
+  | 'PLUGIN';
 
 export interface AlertsPanelProps {
   alerts: readonly AlertEventRow[];
@@ -43,6 +44,12 @@ export interface AlertsPanelProps {
 /** 筛选器匹配函数（导出供单测验证多态类型筛选行为） */
 export function matchesAlertTypeFilter(item: AlertEventRow, filter: AlertTypeFilter): boolean {
   if (filter === 'ALL') return true;
+  if (filter === 'PLUGIN') {
+    return item.eventType === 'PLUGIN_SIGNAL';
+  }
+  if (item.eventType === 'PLUGIN_SIGNAL') {
+    return false;
+  }
   if (filter === 'SURGE') {
     return !isThresholdAlertEventType(item.eventType) && item.direction === 'SURGE';
   }
@@ -157,6 +164,7 @@ export function AlertsPanel({
                 ['PREDICT', '预测'],
                 ['PRICE', '价格'],
                 ['CHANGE_PCT', '涨跌幅'],
+                ['PLUGIN', '插件信号'],
               ] as const
             ).map(([val, label]) => (
               <button
@@ -227,6 +235,72 @@ export function AlertsPanel({
           {filtered.map((item) => {
             const isReplay = item.message.startsWith(REPLAY_ALERT_PREFIX);
             const isSim = item.message.startsWith(SIMULATED_ALERT_PREFIX);
+
+            if (item.eventType === 'PLUGIN_SIGNAL') {
+              const pluginMeta = item.pluginMeta;
+              const tone = pluginMeta?.tone ?? 'neutral';
+              const tag = pluginMeta?.tag?.trim() || '插件信号';
+              const pluginName = pluginMeta?.pluginName?.trim() || '插件扩展';
+              const badgeToneClass =
+                tone === 'up' ? 'badge-up' : tone === 'down' ? 'badge-down' : 'badge-flat';
+              const rowToneClass =
+                tone === 'up' ? 'threshold-up' : tone === 'down' ? 'threshold-down' : '';
+              const timeDisplay =
+                item.minuteIndex === -1 ? '09:25' : formatClockTime(item.createdAt);
+              return (
+                <div
+                  key={item.id}
+                  className={`alert-row clickable ${rowToneClass} ${item.isRead ? 'read' : 'unread'}`}
+                  onClick={() => {
+                    if (!item.isRead) {
+                      onMarkRead(item.id);
+                    }
+                    onJumpToChart(item.symbol);
+                  }}
+                  title={`点击定位 ${item.name} (${item.symbol}) 分时对比图`}
+                >
+                  <div className="alert-row-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      {!item.isRead && <span className="unread-dot" aria-label="未读" />}
+                      <span className={`badge ${badgeToneClass}`}>{tag}</span>
+                      <span className="badge badge-compact badge-muted">[{pluginName}]</span>
+                      {item.minuteIndex === -1 && (
+                        <span className="badge badge-compact badge-warn">09:25竞价</span>
+                      )}
+                      <span
+                        className={`badge badge-compact ${item.isRead ? 'badge-muted' : 'badge-unread'}`}
+                      >
+                        {item.isRead ? '已读' : '未读'}
+                      </span>
+                      {isReplay && <span className="badge badge-flat">回放</span>}
+                      {isSim && <span className="badge badge-warn">模拟测试</span>}
+                      <strong className="alert-row-title">
+                        {item.name} ({item.symbol})
+                      </strong>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {!item.isRead && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title="仅标记此条为已读"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onMarkRead(item.id);
+                          }}
+                        >
+                          标为已读
+                        </button>
+                      )}
+                      <span className="alert-row-meta">
+                        {item.tradeDate} {timeDisplay} · 点击看图 →
+                      </span>
+                    </div>
+                  </div>
+                  <div className="alert-row-message">{item.message}</div>
+                </div>
+              );
+            }
 
             if (isThresholdAlertEventType(item.eventType)) {
               const ruleType = item.eventType;

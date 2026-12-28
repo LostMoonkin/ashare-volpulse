@@ -178,4 +178,38 @@ describe('AlertsPanel read/unread UI', () => {
     expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'PRICE')).map((a) => a.id)).toEqual([4]);
     expect(mixedAlerts.filter((a) => matchesAlertTypeFilter(a, 'CHANGE_PCT')).map((a) => a.id)).toEqual([5]);
   });
+
+  it('filters and renders PLUGIN_SIGNAL rows including source badge and minuteIndex=-1 (09:25) auction display', () => {
+    const pluginAlert = makeAlert({
+      id: 99,
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      minuteIndex: -1,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:600519.SH:AUCTION',
+      pluginMeta: {
+        pluginId: 'community.vwap-t-trade',
+        pluginName: '分时均价线做T提醒',
+        tag: '竞价做T',
+        tone: 'up',
+      },
+      message: '集合竞价低吸触发',
+    });
+
+    const html = renderPanel({ alerts: [pluginAlert] });
+    expect(html).toContain('插件信号');
+    expect(html).toContain('竞价做T');
+    expect(html).toContain('[分时均价线做T提醒]');
+    expect(html).toContain('09:25竞价');
+    expect(html).toContain('2026-11-25 09:25');
+
+    expect(matchesAlertTypeFilter(pluginAlert, 'PLUGIN')).toBe(true);
+    expect(matchesAlertTypeFilter(pluginAlert, 'ALL')).toBe(true);
+    expect(matchesAlertTypeFilter(pluginAlert, 'SURGE')).toBe(false);
+    expect(matchesAlertTypeFilter(pluginAlert, 'PRICE')).toBe(false);
+  });
 });

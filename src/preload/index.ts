@@ -2,6 +2,10 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { ReplaySpeedMultiplier } from '../shared/constants';
 import { IPC_CHANNELS, type PreloadApi } from '../shared/ipc';
 import type {
+  LivePluginBadgesPayload,
+  LivePluginOverlaysPayload,
+} from '../shared/pluginTypes';
+import type {
   AlertDirection,
   AlertDispatchPayload,
   CustomHttpProviderConfig,
@@ -115,6 +119,8 @@ const api: PreloadApi = {
   openUpdateDownloadFolder: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_OPEN_DOWNLOAD_FOLDER),
   openExternalUrl: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_OPEN_EXTERNAL_URL, url),
   dismissLastUpdateError: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_DISMISS_LAST_ERROR),
+  getLivePluginOverlays: () => ipcRenderer.invoke(IPC_CHANNELS.PLUGIN_GET_LIVE_OVERLAYS),
+  getLivePluginBadges: () => ipcRenderer.invoke(IPC_CHANNELS.PLUGIN_GET_LIVE_BADGES),
 
   onMarketStateUpdated: (listener: (state: MarketDashboardState) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: MarketDashboardState) => {
@@ -183,6 +189,26 @@ const api: PreloadApi = {
     ipcRenderer.on(IPC_CHANNELS.UPDATE_STATE_UPDATED, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.UPDATE_STATE_UPDATED, handler);
+    };
+  },
+
+  onPluginOverlaysUpdated: (listener: (payload: LivePluginOverlaysPayload) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: LivePluginOverlaysPayload) => {
+      listener(payload);
+    };
+    ipcRenderer.on(IPC_CHANNELS.PLUGIN_OVERLAYS_UPDATED, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.PLUGIN_OVERLAYS_UPDATED, handler);
+    };
+  },
+
+  onPluginBadgesUpdated: (listener: (payload: LivePluginBadgesPayload) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: LivePluginBadgesPayload) => {
+      listener(payload);
+    };
+    ipcRenderer.on(IPC_CHANNELS.PLUGIN_BADGES_UPDATED, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.PLUGIN_BADGES_UPDATED, handler);
     };
   },
 };

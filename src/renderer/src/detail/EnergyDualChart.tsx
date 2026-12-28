@@ -11,6 +11,7 @@ import {
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { buildEnergyChartDataset } from '../../../shared/chartData';
+import type { SanitizedPluginSymbolOverlay } from '../../../shared/pluginTypes';
 import type { AlertEventRow, MarketDashboardState } from '../../../shared/types';
 import { buildEnergyChartOption } from './chartOption';
 
@@ -33,6 +34,7 @@ export interface EnergyDualChartProps {
   market: MarketDashboardState | null;
   symbol: string;
   alerts: readonly AlertEventRow[];
+  pluginOverlay?: SanitizedPluginSymbolOverlay | null;
   slopeWindow?: number;
   expandThresholdPct?: number;
   shrinkThresholdPct?: number;
@@ -49,6 +51,7 @@ export function EnergyDualChart({
   market,
   symbol,
   alerts,
+  pluginOverlay,
   slopeWindow,
   expandThresholdPct,
   shrinkThresholdPct,
@@ -64,11 +67,12 @@ export function EnergyDualChart({
         market,
         symbol,
         alerts,
+        pluginOverlay,
         slopeWindow,
         expandThresholdPct,
         shrinkThresholdPct,
       }),
-    [market, symbol, alerts, slopeWindow, expandThresholdPct, shrinkThresholdPct]
+    [market, symbol, alerts, pluginOverlay, slopeWindow, expandThresholdPct, shrinkThresholdPct]
   );
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;

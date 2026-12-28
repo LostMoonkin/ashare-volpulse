@@ -35,6 +35,8 @@ export interface AlertDispatcherOptions {
   broadcastAlert: (payload: AlertDispatchPayload) => void;
   onNotificationClick?: (symbol: string) => void;
   sendNativeNotification?: (req: NativeNotificationRequest) => void;
+  /** 实盘告警派发完成后的异步扩展回调（用于驱动插件 onAlert） */
+  onDispatched?: (payload: AlertDispatchPayload) => void;
   allowSimulation: boolean;
   nowFn?: () => number;
   /** 原生通知实例强引用兜底释放时长（毫秒，默认 10 分钟，防止长期未关闭导致泄漏） */
@@ -55,6 +57,19 @@ export function buildAlertNotification(
   isSimulated: boolean
 ): Omit<NativeNotificationRequest, 'silent'> {
   const simSuffix = isSimulated ? '（测试演练，非实盘信号）' : '';
+
+  if (event.eventType === 'PLUGIN_SIGNAL') {
+    const pluginName = event.pluginMeta?.pluginName?.trim() || '插件扩展';
+    const tag = event.pluginMeta?.tag?.trim() || pluginName;
+    const prefix = isSimulated ? '【模拟测试】' : '🧩 ';
+    const auctionTag = event.minuteIndex === -1 ? ' [09:25]' : '';
+    const title = `${prefix}${tag} · ${event.name}${auctionTag}`;
+    return {
+      title,
+      body: `[${pluginName}] ${event.message}${simSuffix}`,
+      symbol: event.symbol,
+    };
+  }
 
   if (isThresholdAlertEventType(event.eventType)) {
     const ruleType = event.eventType;
@@ -123,6 +138,7 @@ export class AlertDispatcher {
   private readonly broadcastAlert: (payload: AlertDispatchPayload) => void;
   private readonly onNotificationClick?: (symbol: string) => void;
   private readonly sendNativeNotification: (req: NativeNotificationRequest) => void;
+  private readonly onDispatched?: (payload: AlertDispatchPayload) => void;
   private readonly allowSimulation: boolean;
   private readonly nowFn: () => number;
   private readonly notificationRetentionMs: number;
@@ -137,6 +153,7 @@ export class AlertDispatcher {
     this.isMuted = options.isMuted;
     this.broadcastAlert = options.broadcastAlert;
     this.onNotificationClick = options.onNotificationClick;
+    this.onDispatched = options.onDispatched;
     this.allowSimulation = options.allowSimulation;
     this.nowFn = options.nowFn ?? Date.now;
     this.notificationRetentionMs =
@@ -190,6 +207,15 @@ export class AlertDispatcher {
 
     // 4. 经 IPC 通知 HUD 呼吸高亮、提示音与详情事件流
     this.broadcastAlert(payload);
+
+    // 5. 异步通知实盘订阅告警的插件（onAlert），绝不阻塞告警派发主链路
+    if (this.onDispatched && !payload.isReplay) {
+      try {
+        this.onDispatched(payload);
+      } catch {
+        // 忽略插件外发钩子通知触发异常
+      }
+    }
 
     return payload;
   }

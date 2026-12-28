@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ALL_INDEX_SYMBOLS, MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
+import {
+  ALL_INDEX_SYMBOLS,
+  MARKET_TOTAL_SYMBOL,
+  PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL,
+} from '../../../shared/constants';
+import type {
+  LivePluginBadgesPayload,
+  LivePluginOverlaysPayload,
+  PluginSemanticTone,
+} from '../../../shared/pluginTypes';
 import type {
   AlertDirection,
   AlertEventRow,
@@ -63,6 +72,8 @@ export function DetailView() {
   const [bossKeyInput, setBossKeyInput] = useState<string>('Alt+Shift+A');
   const [bossKeyFeedback, setBossKeyFeedback] = useState<BossKeyStatus | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [pluginOverlays, setPluginOverlays] = useState<LivePluginOverlaysPayload | null>(null);
+  const [pluginBadges, setPluginBadges] = useState<LivePluginBadgesPayload | null>(null);
   const [changelogModalOpen, setChangelogModalOpen] = useState<boolean>(false);
   const [childModalOpen, setChildModalOpen] = useState<boolean>(false);
   const lastFocusSeqRef = useRef<number>(-1);
@@ -160,6 +171,18 @@ export function DetailView() {
       .getUpdateState()
       .then(setUpdateState)
       .catch(() => {});
+    void window.api
+      .getLivePluginOverlays?.()
+      .then((initial) => {
+        if (initial) setPluginOverlays(initial);
+      })
+      .catch(() => {});
+    void window.api
+      .getLivePluginBadges?.()
+      .then((initial) => {
+        if (initial) setPluginBadges(initial);
+      })
+      .catch(() => {});
     loadWatchlist();
 
     const unsubMarket = window.api.onMarketStateUpdated((next) => {
@@ -191,6 +214,12 @@ export function DetailView() {
       }
       setAlerts((prev) => [payload, ...prev.filter((item) => item.id !== payload.id)].slice(0, 150));
     });
+    const unsubPluginOverlays = window.api.onPluginOverlaysUpdated?.((next) => {
+      setPluginOverlays(next);
+    });
+    const unsubPluginBadges = window.api.onPluginBadgesUpdated?.((next) => {
+      setPluginBadges(next);
+    });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented && !modalOpenRef.current) {
@@ -205,6 +234,8 @@ export function DetailView() {
       unsubMonitor();
       unsubUpdate();
       unsubAlert();
+      unsubPluginOverlays?.();
+      unsubPluginBadges?.();
       window.removeEventListener('keydown', onKeyDown);
       if (modalOpenRef.current) {
         modalOpenRef.current = false;
@@ -567,6 +598,32 @@ export function DetailView() {
                         </span>
                       </span>
                     )}
+                    {(pluginBadges?.bySymbol?.[selectedSymbol] ?? [])
+                      .slice(0, PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL)
+                      .map((pb, idx) => {
+                        const toneClass: Record<PluginSemanticTone, string> = {
+                          up: 'badge-up',
+                          down: 'badge-down',
+                          warn: 'badge-warn',
+                          accent: 'badge-unread',
+                          neutral: 'badge-flat',
+                        };
+                        return (
+                          <span
+                            key={`${pb.pluginId}-${idx}`}
+                            className={`badge badge-compact ${toneClass[pb.tone]}`}
+                            style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                            title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                          >
+                            {pb.text}
+                          </span>
+                        );
+                      })}
+                    {pluginOverlays?.stale && (
+                      <span className="badge badge-compact badge-warn" title="插件评估超时或子进程重启中，暂保留上一帧叠加层">
+                        插件陈旧
+                      </span>
+                    )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     {baselineCopy.badgeLabel && (
@@ -675,6 +732,7 @@ export function DetailView() {
                   market={market}
                   symbol={selectedSymbol}
                   alerts={alerts}
+                  pluginOverlay={pluginOverlays?.bySymbol?.[selectedSymbol] ?? null}
                   slopeWindow={metrics?.slopeWindow ?? monitorConfig?.slopeWindow ?? 5}
                   expandThresholdPct={monitorConfig?.expandThresholdPct}
                   shrinkThresholdPct={monitorConfig?.shrinkThresholdPct}

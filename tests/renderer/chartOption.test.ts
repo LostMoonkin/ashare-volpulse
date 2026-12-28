@@ -50,6 +50,9 @@ function makeStockDataset(overrides?: Partial<EnergyChartDataset>): EnergyChartD
     prevAuctionTurnover: null,
     baselineMeta: null,
     alertMarkers: [],
+    pluginLines: [],
+    pluginPriceLines: [],
+    pluginMarkers: [],
     hasData: true,
     degraded: false,
     degradedReason: null,
@@ -295,5 +298,84 @@ describe('chartOption', () => {
     const fbHtml = fbOpt.tooltip.formatter([{ axisValueIndex: 5, dataIndex: 5 }]);
     expect(fbHtml).toContain('昨日同期（基线回退）：');
     expect(fbHtml).toContain('/ 昨(回退) ');
+  });
+
+  it('renders namespaced plugin lines/markers with [pluginName] tooltip escaping XSS, and skips price-axis plugin overlays when priceSeries is absent', () => {
+    const vwapData = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    vwapData[5] = 15.68;
+
+    // 1. 无价格曲线（如 MARKET_TOTAL 缺上证点位）时安全跳过 price 轴插件线与标注
+    const noPriceOpt = buildEnergyChartOption(
+      makeStockDataset({
+        pluginLines: [
+          {
+            pluginId: 'community.vwap',
+            pluginName: '<script>xss</script>',
+            id: 'vwap',
+            seriesKey: 'plugin:community.vwap:vwap',
+            name: '<b>均价</b>',
+            axis: 'price',
+            color: '#f59e0b',
+            width: 1.4,
+            style: 'solid',
+            data: vwapData,
+            repaintable: false,
+          },
+        ],
+      })
+    ) as { series: Array<{ id?: string }> };
+    expect(noPriceOpt.series.some((s) => s.id === 'plugin:community.vwap:vwap')).toBe(false);
+
+    // 2. 有价格曲线时渲染带命名空间 ID 的插件线、参考线与买卖点标注，且 Tooltip 强制标注 [插件名] 并转义 HTML
+    const priceSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    priceSeries[5] = 15.8;
+    const withPriceOpt = buildEnergyChartOption(
+      makeStockDataset({
+        priceSeries,
+        pluginLines: [
+          {
+            pluginId: 'community.vwap',
+            pluginName: '<script>xss</script>',
+            id: 'vwap',
+            seriesKey: 'plugin:community.vwap:vwap',
+            name: '<b>均价</b>',
+            axis: 'price',
+            color: '#f59e0b',
+            width: 1.4,
+            style: 'solid',
+            data: vwapData,
+            repaintable: false,
+          },
+        ],
+        pluginMarkers: [
+          {
+            id: 'm1',
+            pluginId: 'community.vwap',
+            pluginName: '<script>xss</script>',
+            slotIndex: 5,
+            axis: 'price',
+            value: null,
+            label: 'T买',
+            detail: '<img src=x onerror=alert(1)>',
+            shape: 'triangleUp',
+            color: '#f85149',
+            fromSignal: true,
+          },
+        ],
+      })
+    ) as {
+      series: Array<{ id?: string; name?: string }>;
+      tooltip: { formatter: (params: unknown) => string };
+    };
+
+    expect(withPriceOpt.series.some((s) => s.id === 'plugin:community.vwap:vwap')).toBe(true);
+    expect(withPriceOpt.series.some((s) => s.id === 'plugin:__markers__:price')).toBe(true);
+
+    const html = withPriceOpt.tooltip.formatter([{ axisValueIndex: 5, dataIndex: 5 }]);
+    expect(html).toContain('[&lt;script&gt;xss&lt;/script&gt;]');
+    expect(html).toContain('&lt;b&gt;均价&lt;/b&gt;');
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).not.toContain('<script>');
+    expect(html).not.toContain('<img');
   });
 });

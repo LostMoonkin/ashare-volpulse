@@ -14,6 +14,10 @@ import {
 } from '../shared/constants';
 import { IPC_CHANNELS } from '../shared/ipc';
 import type {
+  LivePluginBadgesPayload,
+  LivePluginOverlaysPayload,
+} from '../shared/pluginTypes';
+import type {
   AlertEventInput,
   DesktopShellSettings,
   DesktopShellState,
@@ -25,6 +29,7 @@ import type {
 } from '../shared/types';
 import type { AlertDispatcher } from './alerts';
 import type { UninstallCleanupContext } from './cleanup';
+import type { PluginHost } from './plugins';
 import type { CustomHttpProvider, HithinkProvider } from './providers';
 import type { DayReplayEngine, InteractiveReplayController } from './replay';
 import type { PollingScheduler } from './scheduler';
@@ -32,6 +37,7 @@ import type { CustomProviderSettingsStore } from './storage/customProviderSettin
 import type { CustomProviderTokenStore } from './storage/customProviderTokenStore';
 import type { AppDatabase } from './storage/database';
 import type { MonitorSettingsStore } from './storage/monitorSettingsStore';
+import type { PluginSecretStore } from './storage/pluginSecretStore';
 import type { SecretStore } from './storage/secretStore';
 import type { WatchlistService } from './storage/watchlistService';
 import { getTrayNativeImage, type BossKeyManager, type TrayManager } from './tray';
@@ -48,6 +54,10 @@ export interface MainRuntimeContainer {
   monitorSettingsStore: MonitorSettingsStore | null;
   customProviderSettingsStore: CustomProviderSettingsStore | null;
   customProviderTokenStore: CustomProviderTokenStore | null;
+  pluginSecretStore: PluginSecretStore | null;
+  pluginHost: PluginHost | null;
+  latestPluginOverlays: LivePluginOverlaysPayload | null;
+  latestPluginBadges: LivePluginBadgesPayload | null;
   watchlistService: WatchlistService | null;
   hithinkProvider: HithinkProvider | null;
   customHttpProvider: CustomHttpProvider | null;
@@ -74,6 +84,10 @@ export function createMainRuntimeContainer(isDevMode: boolean): MainRuntimeConta
     monitorSettingsStore: null,
     customProviderSettingsStore: null,
     customProviderTokenStore: null,
+    pluginSecretStore: null,
+    pluginHost: null,
+    latestPluginOverlays: null,
+    latestPluginBadges: null,
     watchlistService: null,
     hithinkProvider: null,
     customHttpProvider: null,
@@ -219,6 +233,12 @@ export function sanitizeErrorText(rt: MainRuntimeContainer, text: string | null)
   if (customToken && sanitized.includes(customToken)) {
     sanitized = sanitized.split(customToken).join('***');
   }
+  const pluginSecrets = rt.pluginSecretStore?.getAllPlainSecretValues() ?? [];
+  for (const sec of pluginSecrets) {
+    if (sec && sanitized.includes(sec)) {
+      sanitized = sanitized.split(sec).join('[REDACTED]');
+    }
+  }
   return sanitized;
 }
 
@@ -336,6 +356,10 @@ export function disposeRuntimeServices(
   rt.interactiveReplayController = null;
   rt.scheduler?.stop();
   rt.scheduler = null;
+  if (rt.pluginHost) {
+    void rt.pluginHost.dispose().catch(() => {});
+    rt.pluginHost = null;
+  }
   rt.alertDispatcher?.dispose();
   rt.alertDispatcher = null;
   rt.hithinkProvider = null;
@@ -400,15 +424,20 @@ export function createUninstallCleanupContext(rt: MainRuntimeContainer): Uninsta
         void rt.scheduler.start().catch(() => {});
       }
     },
-    beforeDatabaseRemoval: () => {
+    beforeDatabaseRemoval: async () => {
       rt.isCleanupQuitting = true;
       rt.cleanupSuppressAlerts = true;
       rt.windowManager?.prepareForQuit({ skipFlush: true });
+      if (rt.pluginHost) {
+        await rt.pluginHost.dispose().catch(() => {});
+        rt.pluginHost = null;
+      }
       disposeRuntimeServices(rt, { destroyWindows: false });
       rt.watchlistService = null;
       rt.monitorSettingsStore = null;
       rt.settingsStore = null;
       rt.secretStore = null;
+      rt.pluginSecretStore = null;
     },
   };
 }

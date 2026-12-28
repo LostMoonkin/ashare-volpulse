@@ -4,9 +4,17 @@ import { minuteIndexToLabel } from '../core/tradingClock';
 import { evaluateVolumePriceQuadrant, resolvePrevClose } from '../core/volumePriceQuadrant';
 import {
   MARKET_TOTAL_SYMBOL,
+  PLUGIN_GLOBAL_MAX_LINES_PER_CHART,
   REPLAY_ALERT_PREFIX,
   SIMULATED_ALERT_PREFIX,
 } from './constants';
+import type {
+  PluginMarkerShape,
+  SanitizedPluginOverlayLine,
+  SanitizedPluginOverlayMarker,
+  SanitizedPluginPriceLine,
+  SanitizedPluginSymbolOverlay,
+} from './pluginTypes';
 import type {
   AlertDirection,
   AlertEventRow,
@@ -34,6 +42,20 @@ export interface ChartAlertMarker {
   message: string;
   isSimulated: boolean;
   isReplay: boolean;
+}
+
+export interface ChartPluginMarker {
+  id: string;
+  pluginId: string;
+  pluginName: string;
+  slotIndex: number;
+  axis: 'price' | 'marginal';
+  value: number | null;
+  label: string;
+  detail: string | null;
+  shape: PluginMarkerShape;
+  color: string;
+  fromSignal: boolean;
 }
 
 export interface EnergyChartDataset {
@@ -70,6 +92,12 @@ export interface EnergyChartDataset {
   baselineMeta: BaselineMeta | null;
   /** 当日该标的异动散点 */
   alertMarkers: ChartAlertMarker[];
+  /** 插件叠加折线（跨插件单图硬上限 12 条，缺失保持 null 绝不补零） */
+  pluginLines: SanitizedPluginOverlayLine[];
+  /** 插件水平参考线 */
+  pluginPriceLines: SanitizedPluginPriceLine[];
+  /** 插件主/副图点位标注（合并持久化 PLUGIN_SIGNAL 的 chartMarker 与实时 overlays.markers） */
+  pluginMarkers: ChartPluginMarker[];
   /** 是否存在任意可绘制的有效数据 */
   hasData: boolean;
   degraded: boolean;
@@ -202,11 +230,12 @@ export function buildEnergyChartDataset(params: {
   market: MarketDashboardState | null;
   symbol: string;
   alerts: readonly AlertEventRow[];
+  pluginOverlay?: SanitizedPluginSymbolOverlay | null;
   slopeWindow?: number;
   expandThresholdPct?: number;
   shrinkThresholdPct?: number;
 }): EnergyChartDataset {
-  const { market, symbol, alerts } = params;
+  const { market, symbol, alerts, pluginOverlay } = params;
   const xLabels = [...CACHED_X_LABELS];
   const emptyCum = () => new Array<number | null>(CHART_SLOT_COUNT).fill(null);
   const emptyVolumeStates = () =>
@@ -236,6 +265,9 @@ export function buildEnergyChartDataset(params: {
       prevAuctionTurnover: null,
       baselineMeta: null,
       alertMarkers: [],
+      pluginLines: [],
+      pluginPriceLines: [],
+      pluginMarkers: [],
       hasData: false,
       degraded: true,
       degradedReason: '行情数据初始化中',
@@ -514,12 +546,46 @@ export function buildEnergyChartDataset(params: {
     priceSeries,
   });
 
-  // 当日该标的异动散点（仅渲染急放/急缩 VOLUME_SLOPE 事件，绝不把阈值提醒画到边际量比曲线上）
+  // 当日该标的异动散点（仅渲染急放/急缩 VOLUME_SLOPE 事件，绝不把阈值提醒或插件信号画到边际量比曲线上）
   const displayDate = market.status.tradeDate;
   const alertMarkers: ChartAlertMarker[] = [];
+  const pluginMarkers: ChartPluginMarker[] = [];
+
   for (const ev of alerts) {
     if (ev.symbol !== symbol) continue;
     if (displayDate && ev.tradeDate !== displayDate) continue;
+
+    // 持久化插件信号若带 chartMarker，自动投影到主图价格曲线（兼容 minuteIndex === -1 -> slotIndex = 0）
+    if (ev.eventType === 'PLUGIN_SIGNAL') {
+      const marker = ev.pluginMeta?.chartMarker;
+      if (marker && marker.label && ev.minuteIndex >= -1 && ev.minuteIndex <= 239) {
+        const slotIndex = ev.minuteIndex === -1 ? 0 : ev.minuteIndex + 1;
+        pluginMarkers.push({
+          id: `sig_${ev.id}_${slotIndex}`,
+          pluginId: ev.pluginMeta?.pluginId ?? 'plugin',
+          pluginName: ev.pluginMeta?.pluginName ?? '插件扩展',
+          slotIndex,
+          axis: 'price',
+          value:
+            typeof marker.price === 'number' && Number.isFinite(marker.price)
+              ? marker.price
+              : null,
+          label: marker.label,
+          detail: ev.message,
+          shape: marker.shape ?? (ev.pluginMeta?.tone === 'down' ? 'triangleDown' : 'triangleUp'),
+          color:
+            marker.color ??
+            (ev.pluginMeta?.tone === 'down'
+              ? '#3fb950'
+              : ev.pluginMeta?.tone === 'up'
+                ? '#f85149'
+                : '#58a6ff'),
+          fromSignal: true,
+        });
+      }
+      continue;
+    }
+
     if (ev.minuteIndex < 0 || ev.minuteIndex > 239) continue;
     if (isThresholdAlertEventType(ev.eventType)) continue;
     if (
@@ -552,6 +618,28 @@ export function buildEnergyChartDataset(params: {
     });
   }
 
+  // 合并实时 overlays（跨插件总线数硬上限 12 条）
+  const pluginLines: SanitizedPluginOverlayLine[] = (pluginOverlay?.lines ?? []).slice(
+    0,
+    PLUGIN_GLOBAL_MAX_LINES_PER_CHART
+  );
+  const pluginPriceLines: SanitizedPluginPriceLine[] = [...(pluginOverlay?.priceLines ?? [])];
+  for (const m of (pluginOverlay?.markers ?? []) as SanitizedPluginOverlayMarker[]) {
+    pluginMarkers.push({
+      id: `ov_${m.pluginId}_${m.id}`,
+      pluginId: m.pluginId,
+      pluginName: m.pluginName,
+      slotIndex: m.slotIndex,
+      axis: m.axis,
+      value: m.value,
+      label: m.label,
+      detail: m.detail,
+      shape: m.shape,
+      color: m.color,
+      fromSignal: false,
+    });
+  }
+
   const hasData =
     todayCum.some((v) => v !== null) ||
     prevCum.some((v) => v !== null) ||
@@ -578,6 +666,9 @@ export function buildEnergyChartDataset(params: {
     prevAuctionTurnover,
     baselineMeta,
     alertMarkers,
+    pluginLines,
+    pluginPriceLines,
+    pluginMarkers,
     hasData,
     degraded: degraded || !hasData,
     degradedReason: degradedReason ?? (!hasData ? '暂无分时数据' : null),

@@ -1,5 +1,9 @@
 import type { ReplaySpeedMultiplier } from './constants';
 import type {
+  LivePluginBadgesPayload,
+  LivePluginOverlaysPayload,
+} from './pluginTypes';
+import type {
   AlertDirection,
   AlertDispatchPayload,
   AlertEventRow,
@@ -104,6 +108,10 @@ export const IPC_CHANNELS = {
   UPDATE_OPEN_EXTERNAL_URL: 'update:open-external-url',
   UPDATE_DISMISS_LAST_ERROR: 'update:dismiss-last-error',
   UPDATE_STATE_UPDATED: 'update:state-updated',
+  PLUGIN_GET_LIVE_OVERLAYS: 'plugin:get-live-overlays',
+  PLUGIN_GET_LIVE_BADGES: 'plugin:get-live-badges',
+  PLUGIN_OVERLAYS_UPDATED: 'plugin:overlays-updated',
+  PLUGIN_BADGES_UPDATED: 'plugin:badges-updated',
 } as const;
 
 /** 通过 contextBridge 暴露给渲染进程的严格类型化 API */
@@ -176,6 +184,8 @@ export interface PreloadApi {
   openUpdateDownloadFolder(): Promise<boolean>;
   openExternalUrl(url: string): Promise<boolean>;
   dismissLastUpdateError(): Promise<UpdateState>;
+  getLivePluginOverlays(): Promise<LivePluginOverlaysPayload | null>;
+  getLivePluginBadges(): Promise<LivePluginBadgesPayload | null>;
   onMarketStateUpdated(listener: (state: MarketDashboardState) => void): () => void;
   onAlertTriggered(listener: (event: AlertDispatchPayload) => void): () => void;
   onShellStateUpdated(listener: (state: DesktopShellState) => void): () => void;
@@ -183,4 +193,6 @@ export interface PreloadApi {
   onMonitorConfigUpdated(listener: (config: MonitorConfig) => void): () => void;
   onReplayStateUpdated(listener: (state: ReplaySessionState) => void): () => void;
   onUpdateStateUpdated(listener: (state: UpdateState) => void): () => void;
+  onPluginOverlaysUpdated(listener: (payload: LivePluginOverlaysPayload) => void): () => void;
+  onPluginBadgesUpdated(listener: (payload: LivePluginBadgesPayload) => void): () => void;
 }

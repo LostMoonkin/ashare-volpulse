@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, ipcMain, safeStorage, shell } from 'electron';
+import { app, ipcMain, safeStorage, shell, utilityProcess } from 'electron';
 import { getShanghaiParts } from '../core/tradingClock';
 import {
   APP_USER_MODEL_ID,
@@ -7,10 +7,15 @@ import {
   DEFAULT_RETENTION_TRADING_DAYS,
   ENCRYPTED_CUSTOM_PROVIDER_TOKEN_FILENAME,
   ENCRYPTED_KEY_FILENAME,
+  ENCRYPTED_PLUGIN_SECRETS_FILENAME,
 } from '../shared/constants';
 import { IPC_CHANNELS } from '../shared/ipc';
 import { AlertDispatcher } from './alerts';
 import { registerAllIpcHandlers } from './ipc';
+import {
+  PluginHost,
+  createElectronUtilityProcessTransportFactory,
+} from './plugins';
 import {
   CustomHttpProvider,
   EastmoneyProvider,
@@ -52,6 +57,7 @@ import { CustomProviderTokenStore } from './storage/customProviderTokenStore';
 import { AppDatabase } from './storage/database';
 import { migrateLegacyUserDataDir } from './storage/legacyDataMigration';
 import { MonitorSettingsStore } from './storage/monitorSettingsStore';
+import { PluginSecretStore } from './storage/pluginSecretStore';
 import { SecretStore } from './storage/secretStore';
 import { WatchlistService } from './storage/watchlistService';
 import { BossKeyManager, TrayManager } from './tray';
@@ -119,6 +125,23 @@ async function initServices(): Promise<void> {
   await customProviderTokenStore.initialize();
   runtime.customProviderTokenStore = customProviderTokenStore;
 
+  const pluginSecretStore = new PluginSecretStore({
+    encryptedFilePath: path.join(userDataDir, ENCRYPTED_PLUGIN_SECRETS_FILENAME),
+    safeStorage,
+  });
+  await pluginSecretStore.initialize();
+  runtime.pluginSecretStore = pluginSecretStore;
+
+  const pluginHost = new PluginHost({
+    userDataDir,
+    database,
+    secretStore: pluginSecretStore,
+    workerEntryPath: path.join(__dirname, 'pluginWorker.js'),
+    transportFactory: createElectronUtilityProcessTransportFactory(utilityProcess),
+  });
+  await pluginHost.initialize(getShanghaiParts(Date.now()).dateStr);
+  runtime.pluginHost = pluginHost;
+
   runtime.customProviderSettingsStore = new CustomProviderSettingsStore(database);
   const initialCustomProviderConfig = runtime.customProviderSettingsStore.load();
 
@@ -172,6 +195,17 @@ async function initServices(): Promise<void> {
       if (runtime.updateService) {
         win.webContents.send(IPC_CHANNELS.UPDATE_STATE_UPDATED, runtime.updateService.getState());
       }
+      const latestBadges =
+        runtime.scheduler?.getLatestPluginBadges() ?? runtime.latestPluginBadges;
+      if (latestBadges) {
+        win.webContents.send(IPC_CHANNELS.PLUGIN_BADGES_UPDATED, latestBadges);
+      }
+      // overlays 仅补发给详情浮层窗口，绝不发给 HUD
+      const latestOverlays =
+        runtime.scheduler?.getLatestPluginOverlays() ?? runtime.latestPluginOverlays;
+      if (latestOverlays && runtime.windowManager?.isDetailWindow(win)) {
+        win.webContents.send(IPC_CHANNELS.PLUGIN_OVERLAYS_UPDATED, latestOverlays);
+      }
     },
   });
 
@@ -180,6 +214,27 @@ async function initServices(): Promise<void> {
     isMuted: () => Boolean(runtime.shellSettings?.muted),
     broadcastAlert: (payload) => {
       runtime.windowManager?.broadcast(IPC_CHANNELS.ALERT_TRIGGERED, payload);
+    },
+    onDispatched: (payload) => {
+      if (!runtime.pluginHost || payload.isReplay) return;
+      runtime.pluginHost.notifyLiveAlert({
+        id: payload.id,
+        eventType: payload.eventType ?? 'VOLUME_SLOPE',
+        symbol: payload.symbol,
+        name: payload.name,
+        tradeDate: payload.tradeDate,
+        minuteIndex: payload.minuteIndex,
+        direction: payload.direction,
+        slope: payload.slope,
+        windowMultiple: payload.windowMultiple,
+        cumRatio: payload.cumRatio,
+        ruleKey: payload.ruleKey ?? null,
+        thresholdMeta: payload.thresholdMeta ?? null,
+        pluginMeta: payload.pluginMeta ?? null,
+        message: payload.message,
+        createdAt: payload.createdAt,
+        isSimulated: payload.isSimulated,
+      });
     },
     onNotificationClick: (symbol) => {
       runtime.windowManager?.openDetail({ symbol, tab: 'alerts' });
@@ -307,6 +362,16 @@ async function initServices(): Promise<void> {
       onAlertTriggered: (event) => handleAlertTriggered(runtime, event),
       onRecordedDataUpdated: (dates) => {
         runtime.interactiveReplayController?.notifyRecordedDataUpdated(dates);
+      },
+      pluginHost,
+      onPluginOverlaysUpdated: (payload) => {
+        runtime.latestPluginOverlays = payload;
+        // 仅推送给详情浮层窗口，绝不广播给 HUD
+        runtime.windowManager?.sendToDetail(IPC_CHANNELS.PLUGIN_OVERLAYS_UPDATED, payload);
+      },
+      onPluginBadgesUpdated: (payload) => {
+        runtime.latestPluginBadges = payload;
+        runtime.windowManager?.broadcast(IPC_CHANNELS.PLUGIN_BADGES_UPDATED, payload);
       },
     });
   }

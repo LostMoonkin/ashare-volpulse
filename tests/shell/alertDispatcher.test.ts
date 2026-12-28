@@ -346,4 +346,53 @@ describe('AlertDispatcher', () => {
       ])
     );
   });
+
+  it('dispatches PLUGIN_SIGNAL with minuteIndex=-1 auction tag, invokes onDispatched hook, and isolates PLUGIN: ruleKey hydration', () => {
+    const db = new AppDatabase(':memory:');
+    const notifications: NativeNotificationRequest[] = [];
+    const dispatchedHooks: AlertDispatchPayload[] = [];
+    const dispatcher = new AlertDispatcher({
+      database: db,
+      isMuted: () => false,
+      broadcastAlert: () => {},
+      sendNativeNotification: (req) => notifications.push(req),
+      onDispatched: (payload) => dispatchedHooks.push(payload),
+      allowSimulation: false,
+    });
+
+    const payload = dispatcher.dispatch({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-25',
+      minuteIndex: -1,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:600519.SH:AUCTION_HIGH',
+      thresholdMeta: null,
+      pluginMeta: {
+        pluginId: 'community.vwap-t-trade',
+        pluginName: '分时均价线做T提醒',
+        tag: '竞价异动',
+        tone: 'up',
+        chartMarker: { label: '竞买', shape: 'triangleUp', color: '#f85149' },
+      },
+      message: '集合竞价高开超预期',
+      createdAt: 1798161900000,
+    });
+
+    expect(payload.eventType).toBe('PLUGIN_SIGNAL');
+    expect(payload.minuteIndex).toBe(-1);
+    expect(notifications[0].title).toBe('🧩 竞价异动 · 贵州茅台 [09:25]');
+    expect(notifications[0].body).toContain('[分时均价线做T提醒]');
+    expect(dispatchedHooks).toHaveLength(1);
+    expect(dispatchedHooks[0].pluginMeta?.pluginId).toBe('community.vwap-t-trade');
+    // 内置阈值规则水合不含 PLUGIN: 键
+    expect(db.getTriggeredRuleKeys('2026-12-25')).toEqual([]);
+    expect(db.getTriggeredPluginRuleKeys('2026-12-25')).toEqual([
+      'PLUGIN:community.vwap-t-trade:600519.SH:AUCTION_HIGH',
+    ]);
+  });
 });
