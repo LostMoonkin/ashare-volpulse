@@ -6,7 +6,7 @@
 > - 应用功能规格：[`docs/specs/plugin-system.md`](plugin-system.md)
 > - 所在分支：`feat/plugin-system`
 >
-> 本文档将 [`plugin-system.md`](plugin-system.md) 拆解为 5 个可独立验证、按逻辑节点本地提交的实施阶段，确保每一步均可静态类型检查与单测闭环。**当前文档处于评审中，待评审确认后按阶段顺序实施。**
+> 本文档将 [`plugin-system.md`](plugin-system.md) 拆解为 5 个可独立验证、按逻辑节点本地提交的实施阶段，确保每一步均可静态类型检查与单测闭环。**当前设计与实施计划已评审确认，将按 Step 1 → Step 5 顺序逐步实施。**
 
 ---
 

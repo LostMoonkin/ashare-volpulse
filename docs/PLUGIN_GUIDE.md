@@ -7,7 +7,7 @@
 - **同一份 `evaluate` 代码支持分钟级近似回测**：同步编写的 `evaluate(ctx)` 可在盘中实时评估，也可在「复盘回放控制台」对历史录制交易日一键回测验证买卖点效果。
 - **保留完整 Node.js 能力**：插件运行在独立的 Electron `utilityProcess` 子进程中，原生保留 `fetch`、`node:fs`、`node:path` 等标准 Node 能力，同时防止插件异常拖垮主界面。
 
-> **状态与权威源说明**：当前文档处于**评审中**。本协议的唯一权威类型源为 [`docs/plugin-sdk/volpulse-plugin.d.ts`](plugin-sdk/volpulse-plugin.d.ts)；应用功能规格见 [`docs/specs/plugin-system.md`](specs/plugin-system.md)，分阶段实施计划见 [`docs/specs/plugin-system-plan.md`](specs/plugin-system-plan.md)。编写单 JS 插件时可通过 JSDoc `@type {import('./volpulse-plugin').VolpulsePluginV1}` 直接获得完整 IDE 补全。
+> **状态与权威源说明**：当前文档状态为**已确认（待实施）**。本协议的唯一权威类型源为 [`docs/plugin-sdk/volpulse-plugin.d.ts`](plugin-sdk/volpulse-plugin.d.ts)；应用功能规格见 [`docs/specs/plugin-system.md`](specs/plugin-system.md)，分阶段实施计划见 [`docs/specs/plugin-system-plan.md`](specs/plugin-system-plan.md)。编写单 JS 插件时可通过 JSDoc `@type {import('./volpulse-plugin').VolpulsePluginV1}` 直接获得完整 IDE 补全。
 
 ---
 
