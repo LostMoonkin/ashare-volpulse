@@ -416,7 +416,7 @@ export function createUninstallCleanupContext(rt: MainRuntimeContainer): Uninsta
       rt.cleanupSuppressAlerts = true;
       rt.scheduler?.stop();
       rt.replayEngine?.stop();
-      rt.interactiveReplayController?.pause();
+      void rt.interactiveReplayController?.pause().catch(() => {});
     },
     onExternalCleanupAborted: () => {
       rt.cleanupSuppressAlerts = false;

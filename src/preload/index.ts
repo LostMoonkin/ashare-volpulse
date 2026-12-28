@@ -4,6 +4,7 @@ import { IPC_CHANNELS, type PreloadApi } from '../shared/ipc';
 import type {
   LivePluginBadgesPayload,
   LivePluginOverlaysPayload,
+  ReplayPluginUpdatePatch,
 } from '../shared/pluginTypes';
 import type {
   AlertDirection,
@@ -106,6 +107,8 @@ const api: PreloadApi = {
   updateReplayParams: (patch: Partial<ReplayMonitorParams>) =>
     ipcRenderer.invoke(IPC_CHANNELS.REPLAY_UPDATE_PARAMS, patch),
   resetReplayParams: () => ipcRenderer.invoke(IPC_CHANNELS.REPLAY_RESET_PARAMS),
+  updateReplayPlugins: (patch: ReplayPluginUpdatePatch) =>
+    ipcRenderer.invoke(IPC_CHANNELS.REPLAY_UPDATE_PLUGINS, patch),
   applyReplayParamsToLive: () => ipcRenderer.invoke(IPC_CHANNELS.REPLAY_APPLY_PARAMS_TO_LIVE),
 
   getUpdateState: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_GET_STATE),

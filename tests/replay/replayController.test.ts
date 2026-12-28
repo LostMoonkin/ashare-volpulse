@@ -75,7 +75,7 @@ function seedTradingDay(
 }
 
 describe('InteractiveReplayController', () => {
-  it('handles empty SQLite gracefully without throwing', () => {
+  it('handles empty SQLite gracefully without throwing', async () => {
     const db = createMemoryDb();
     let liveConfig: MonitorConfig = { ...DEFAULT_MONITOR_CONFIG };
     const controller = new InteractiveReplayController({
@@ -84,7 +84,7 @@ describe('InteractiveReplayController', () => {
     });
 
     expect(controller.getAvailableDates()).toEqual([]);
-    const state = controller.loadDate();
+    const state = await controller.loadDate();
     expect(state.tradeDate).toBeNull();
     expect(state.marketState).toBeNull();
     expect(state.error).toContain('暂无已录制分钟数据');
@@ -92,7 +92,7 @@ describe('InteractiveReplayController', () => {
     controller.dispose();
   });
 
-  it('lists recorded dates with baseline flags, defaults to 15:00 on load, and keeps Seek 100% deterministic', () => {
+  it('lists recorded dates with baseline flags, defaults to 15:00 on load, and keeps Seek 100% deterministic', async () => {
     const db = createMemoryDb();
     db.upsertTradingDays([
       { date: '2026-11-23', isOpen: true },
@@ -118,7 +118,7 @@ describe('InteractiveReplayController', () => {
     ]);
 
     // 默认选中最新有基线的交易日并直接推演至 15:00 收盘（stepIndex=240）
-    const loaded = controller.loadDate();
+    const loaded = await controller.loadDate();
     expect(loaded.tradeDate).toBe('2026-11-25');
     expect(loaded.prevTradeDate).toBe('2026-11-24');
     expect(loaded.stepIndex).toBe(240);
@@ -133,13 +133,13 @@ describe('InteractiveReplayController', () => {
     expect(loaded.alerts.every((a) => a.message.startsWith(REPLAY_ALERT_PREFIX))).toBe(true);
 
     // 验证顺序单步推进与任意 Seek 到同一帧的结果严格一致
-    controller.seek(0);
+    await controller.seek(0);
     const sequentialFrames = new Map<
       number,
       { cum: number | null; slope: number | null; alertIds: number[]; len: number }
     >();
     for (let s = 0; s <= 240; s++) {
-      const cur = s === 0 ? controller.seek(0) : controller.step(1);
+      const cur = s === 0 ? await controller.seek(0) : await controller.step(1);
       sequentialFrames.set(s, {
         cum: cur.marketState?.marketTotal.cumTurnover ?? null,
         slope: cur.marketState?.marketTotal.metrics?.slope ?? null,
@@ -149,7 +149,7 @@ describe('InteractiveReplayController', () => {
     }
 
     for (const checkStep of [240, 44, 123, 3, 45, 0]) {
-      const seeked = controller.seek(checkStep);
+      const seeked = await controller.seek(checkStep);
       const expected = sequentialFrames.get(checkStep)!;
       expect(seeked.triggerReason).toBe('seek');
       expect(seeked.newlyTriggeredAlerts).toEqual([]);
@@ -160,7 +160,7 @@ describe('InteractiveReplayController', () => {
     }
 
     // 切换到无昨日基线日期时保持显式降级，绝不补零
-    const noBaseline = controller.loadDate('2026-11-23');
+    const noBaseline = await controller.loadDate('2026-11-23');
     expect(noBaseline.tradeDate).toBe('2026-11-23');
     expect(noBaseline.marketState?.status.degraded).toBe(true);
     expect(noBaseline.marketState?.marketTotal.degraded).toBe(true);
@@ -170,7 +170,7 @@ describe('InteractiveReplayController', () => {
     controller.dispose();
   });
 
-  it('emits newlyTriggeredAlerts only during active playback ticks and stops at 15:00', () => {
+  it('emits newlyTriggeredAlerts only during active playback ticks and stops at 15:00', async () => {
     vi.useFakeTimers();
     const db = createMemoryDb();
     db.upsertTradingDays([
@@ -199,9 +199,9 @@ describe('InteractiveReplayController', () => {
       },
     });
 
-    controller.loadDate('2026-11-25');
+    await controller.loadDate('2026-11-25');
     // 在 15:00 点击播放应自动从 09:25 (step 0) 开始
-    const started = controller.play();
+    const started = await controller.play();
     expect(started.stepIndex).toBe(0);
     expect(started.playing).toBe(true);
     expect(started.newlyTriggeredAlerts).toEqual([]);
@@ -221,7 +221,7 @@ describe('InteractiveReplayController', () => {
 
     // Seek 到有告警的帧不会触发 newlyTriggeredAlerts（防误发声）
     const alertFrameStep = playAlertEvents[0].stepIndex;
-    const seeked = controller.seek(alertFrameStep);
+    const seeked = await controller.seek(alertFrameStep);
     expect(seeked.triggerReason).toBe('seek');
     expect(seeked.newlyTriggeredAlerts).toEqual([]);
     expect(seeked.alerts.length).toBeGreaterThan(0);
@@ -229,7 +229,7 @@ describe('InteractiveReplayController', () => {
     controller.dispose();
   });
 
-  it('supports isolated temporary parameter tuning, reset, apply-to-live, and watchlist sync without polluting live config', () => {
+  it('supports isolated temporary parameter tuning, reset, apply-to-live, and watchlist sync without polluting live config', async () => {
     const db = createMemoryDb();
     db.upsertTradingDays([
       { date: '2026-11-24', isOpen: true },
@@ -244,13 +244,13 @@ describe('InteractiveReplayController', () => {
       getLiveMonitorConfig: () => liveConfig,
     });
 
-    const baselineState = controller.loadDate('2026-11-25');
+    const baselineState = await controller.loadDate('2026-11-25');
     const baselineAlertCount = baselineState.totalDayAlertCount;
     expect(baselineAlertCount).toBeGreaterThan(0);
     expect(baselineState.isCustomParams).toBe(false);
 
     // 调高急放阈值使推演告警归零；实盘 liveConfig 绝不被改变
-    const strictState = controller.updateParams({
+    const strictState = await controller.updateParams({
       surgeSlopeThreshold: 45,
       surgeMultipleThreshold: 10,
     });
@@ -260,22 +260,22 @@ describe('InteractiveReplayController', () => {
     expect(liveConfig.surgeSlopeThreshold).toBe(DEFAULT_MONITOR_CONFIG.surgeSlopeThreshold);
 
     // 关闭告警总开关同样即时生效
-    const disabledState = controller.updateParams({ alertsEnabled: false });
+    const disabledState = await controller.updateParams({ alertsEnabled: false });
     expect(disabledState.totalDayAlertCount).toBe(0);
 
     // 重置回实盘配置后恢复原始告警数
-    const resetState = controller.resetParams();
+    const resetState = await controller.resetParams();
     expect(resetState.isCustomParams).toBe(false);
     expect(resetState.totalDayAlertCount).toBe(baselineAlertCount);
 
     // 自定义为 OR 模式后应用至实盘
-    const orState = controller.updateParams({
+    const orState = await controller.updateParams({
       matchMode: 'OR',
       surgeSlopeThreshold: 1.5,
     });
     expect(orState.isCustomParams).toBe(true);
     liveConfig = { ...liveConfig, ...controller.getEffectiveParams() };
-    const appliedState = controller.markAppliedToLive(liveConfig);
+    const appliedState = await controller.markAppliedToLive(liveConfig);
     expect(appliedState.isCustomParams).toBe(false);
     expect(appliedState.params.matchMode).toBe('OR');
 
@@ -288,6 +288,7 @@ describe('InteractiveReplayController', () => {
       customThresholdsJson: null,
     });
     controller.syncWatchlistChanged();
+    await Promise.resolve();
     const afterWl = controller.getState();
     expect(afterWl.marketState?.watchlist.map((w) => w.symbol)).toEqual(['300750.SZ']);
     expect(afterWl.marketState?.marketTotal.symbol).toBe(MARKET_TOTAL_SYMBOL);
@@ -296,7 +297,7 @@ describe('InteractiveReplayController', () => {
     controller.dispose();
   });
 
-  it('refreshes cached replay frames on notifyRecordedDataUpdated immediately when paused and defers cleanly when playing', () => {
+  it('refreshes cached replay frames on notifyRecordedDataUpdated immediately when paused and defers cleanly when playing', async () => {
     vi.useFakeTimers();
     const db = createMemoryDb();
     db.upsertTradingDays([
@@ -320,11 +321,11 @@ describe('InteractiveReplayController', () => {
       getLiveMonitorConfig: () => ({ ...DEFAULT_MONITOR_CONFIG }),
     });
 
-    const initial = controller.loadDate('2026-11-25');
+    const initial = await controller.loadDate('2026-11-25');
     expect(initial.marketState?.watchlist[0]?.degraded).toBe(true);
 
     // 1. 后台异步补齐落盘后，若当前未播放则立即重算刷新且保留所在步号
-    controller.seek(100);
+    await controller.seek(100);
     const bars600519: IntradayBarRow[] = [];
     for (const d of ['2026-11-24', '2026-11-25']) {
       for (let m = 0; m < 240; m++) {
@@ -343,13 +344,14 @@ describe('InteractiveReplayController', () => {
     }
     db.upsertIntradayBars(bars600519);
     controller.notifyRecordedDataUpdated(['2026-11-25', '2026-11-24']);
+    await Promise.resolve();
 
     const afterBackfill = controller.getState();
     expect(afterBackfill.stepIndex).toBe(100);
     expect(afterBackfill.marketState?.watchlist[0]?.degraded).toBe(false);
 
     // 2. 播放期间新写入数据应延后至暂停时刷盘，绝不打断播放
-    controller.play();
+    await controller.play();
     expect(controller.getState().playing).toBe(true);
     db.upsertWatchlistItem({
       symbol: '300750.SZ',
@@ -362,14 +364,14 @@ describe('InteractiveReplayController', () => {
     expect(controller.getState().playing).toBe(true);
     expect(controller.getState().marketState?.watchlist.map((w) => w.symbol)).toEqual(['600519.SH']);
 
-    const paused = controller.pause();
+    const paused = await controller.pause();
     expect(paused.playing).toBe(false);
     expect(paused.marketState?.watchlist.map((w) => w.symbol)).toEqual(['600519.SH', '300750.SZ']);
 
     controller.dispose();
   });
 
-  it('recomputes replay under avg_5d baselineMode and writes baselineMode back when applied to live', () => {
+  it('recomputes replay under avg_5d baselineMode and writes baselineMode back when applied to live', async () => {
     const db = createMemoryDb();
     db.upsertTradingDays([
       { date: '2026-11-20', isOpen: true },
@@ -390,12 +392,12 @@ describe('InteractiveReplayController', () => {
       getLiveMonitorConfig: () => liveConfig,
     });
 
-    const initial = controller.loadDate('2026-11-25');
+    const initial = await controller.loadDate('2026-11-25');
     expect(initial.params.baselineMode).toBe('prev_day');
     expect(initial.isCustomParams).toBe(false);
     expect(initial.marketState?.marketTotal.baselineMeta?.effectiveMode).toBe('prev_day');
 
-    const switched = controller.updateParams({ baselineMode: 'avg_5d' });
+    const switched = await controller.updateParams({ baselineMode: 'avg_5d' });
     expect(switched.isCustomParams).toBe(true);
     expect(switched.params.baselineMode).toBe('avg_5d');
     expect(switched.marketState?.marketTotal.baselineMeta?.effectiveMode).toBe('avg_5d');
@@ -406,7 +408,7 @@ describe('InteractiveReplayController', () => {
     // 模拟点击「应用为实盘配置」
     liveConfig = { ...liveConfig, ...controller.getEffectiveParams() };
     expect(liveConfig.baselineMode).toBe('avg_5d');
-    const applied = controller.markAppliedToLive(liveConfig);
+    const applied = await controller.markAppliedToLive(liveConfig);
     expect(applied.isCustomParams).toBe(false);
     expect(applied.params.baselineMode).toBe('avg_5d');
 

@@ -3,10 +3,16 @@ import {
   ALLOWED_BASELINE_MODES,
   ALLOWED_SLOPE_WINDOWS,
   MARKET_TOTAL_SYMBOL,
+  PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL,
   REPLAY_SPEED_MULTIPLIERS,
   areReplayParamsEqual,
   type ReplaySpeedMultiplier,
 } from '../../../shared/constants';
+import type {
+  PluginConfigValues,
+  PluginSemanticTone,
+  ReplayPluginUpdatePatch,
+} from '../../../shared/pluginTypes';
 import type {
   AlertDirection,
   AlertDispatchPayload,
@@ -207,6 +213,7 @@ export interface ReplayConsoleContentProps {
   onAlertSymbolFilterChange: (filter: 'ALL' | 'SELECTED') => void;
   onAlertDirectionFilterChange: (filter: 'ALL' | AlertDirection) => void;
   onClickAlertItem: (item: AlertDispatchPayload) => void;
+  onUpdateReplayPlugins?: (patch: ReplayPluginUpdatePatch) => void;
 }
 
 export function ReplayConsoleContent({
@@ -239,8 +246,11 @@ export function ReplayConsoleContent({
   onAlertSymbolFilterChange,
   onAlertDirectionFilterChange,
   onClickAlertItem,
+  onUpdateReplayPlugins,
 }: ReplayConsoleContentProps) {
+  const [pluginsPanelOpen, setPluginsPanelOpen] = useState<boolean>(false);
   const market = replayState?.marketState ?? null;
+  const replayPlugins = replayState?.replayPlugins ?? null;
   const availableDates = replayState?.availableDates ?? [];
   const totalSteps = replayState?.totalSteps ?? 0;
   const stepIndex = replayState?.stepIndex ?? 0;
@@ -819,6 +829,26 @@ export function ReplayConsoleContent({
                   </span>
                 </span>
               )}
+              {(replayPlugins?.badgesBySymbol?.[selectedSymbol] ?? [])
+                .slice(0, PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL)
+                .map((pb, idx) => {
+                  const toneClass: Record<PluginSemanticTone, string> = {
+                    up: 'badge-up',
+                    down: 'badge-down',
+                    warn: 'badge-warn',
+                    accent: 'badge-unread',
+                    neutral: 'badge-flat',
+                  };
+                  return (
+                    <span
+                      key={`${pb.pluginId}-${idx}`}
+                      className={`badge badge-compact ${toneClass[pb.tone]}`}
+                      title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}`}
+                    >
+                      {pb.text}
+                    </span>
+                  );
+                })}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               {baselineCopy.badgeLabel && (
@@ -895,6 +925,229 @@ export function ReplayConsoleContent({
         </section>
       )}
 
+      {/* 可折叠「插件回放」面板（分钟级近似回测 + 临时非敏感调参 + 触发统计） */}
+      {replayPlugins &&
+        (replayPlugins.availablePlugins.length > 0 || replayPlugins.error) && (
+          <section className="panel-card compact-card">
+            <div className="panel-title" style={{ marginBottom: pluginsPanelOpen ? '8px' : 0 }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <strong>插件回放</strong>
+                <span className="badge badge-compact badge-flat">
+                  已选 {replayPlugins.enabledPluginIds.length} / {replayPlugins.availablePlugins.length}
+                </span>
+                {replayPlugins.isCustomConfig && (
+                  <span className="badge badge-compact badge-warn">已调参（可应用到实盘）</span>
+                )}
+              </span>
+              <div style={{ display: 'flex', gap: '6px' }}>
+                {replayPlugins.isCustomConfig && onUpdateReplayPlugins && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => onUpdateReplayPlugins({ resetConfigOverrides: true })}
+                  >
+                    重置插件参数
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setPluginsPanelOpen((v) => !v)}
+                >
+                  {pluginsPanelOpen ? '收起插件回放 ▲' : '展开插件回放 ▼'}
+                </button>
+              </div>
+            </div>
+
+            {replayPlugins.error && (
+              <div className="hud-conflict-banner" style={{ marginTop: '6px', cursor: 'default' }}>
+                插件回放异常（基础 241 帧回放已自动降级照常运行）：{replayPlugins.error}
+              </div>
+            )}
+
+            {pluginsPanelOpen && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                  提示：复盘回放为同一份 <code>evaluate</code> 代码的<strong>分钟级近似回测</strong>
+                  （取每分钟收盘价，不执行 <code>onSchedule</code> / <code>onAlert</code> 且不注入密钥，严格防前视）。
+                </div>
+                {replayPlugins.availablePlugins.map((plugin) => {
+                  const checked = replayPlugins.enabledPluginIds.includes(plugin.id);
+                  const stat = replayPlugins.stats.find((s) => s.pluginId === plugin.id);
+                  const currentCfg: PluginConfigValues =
+                    replayPlugins.configOverrides[plugin.id] ?? plugin.defaultConfig;
+                  const globalFields = (plugin.configSchema?.global ?? []).filter(
+                    (f) => f.type !== 'secret'
+                  );
+
+                  const togglePlugin = (nextChecked: boolean) => {
+                    if (!onUpdateReplayPlugins) return;
+                    const nextIds = nextChecked
+                      ? Array.from(new Set([...replayPlugins.enabledPluginIds, plugin.id]))
+                      : replayPlugins.enabledPluginIds.filter((id) => id !== plugin.id);
+                    onUpdateReplayPlugins({ enabledPluginIds: nextIds });
+                  };
+
+                  const updateGlobalField = (key: string, value: number | boolean | string | null) => {
+                    if (!onUpdateReplayPlugins) return;
+                    onUpdateReplayPlugins({
+                      configOverrides: {
+                        [plugin.id]: {
+                          global: { ...currentCfg.global, [key]: value },
+                          perSymbol: currentCfg.perSymbol,
+                        },
+                      },
+                    });
+                  };
+
+                  return (
+                    <div
+                      key={plugin.id}
+                      style={{
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: '6px',
+                        padding: '8px 10px',
+                        background: 'rgba(255,255,255,0.02)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '8px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={busy}
+                            onChange={(e) => togglePlugin(e.target.checked)}
+                          />
+                          <strong>{plugin.name}</strong>
+                          <span className="muted-mono">v{plugin.version}</span>
+                        </label>
+                        {stat && (
+                          <div style={{ display: 'flex', gap: '8px', fontSize: '11px', color: 'var(--text-secondary)' }}>
+                            <span>触发 {stat.triggerCount} 次</span>
+                            <span>均耗 {stat.avgEvalMs.toFixed(2)}ms</span>
+                            {stat.error && <span className="tone-down">报错：{stat.error}</span>}
+                          </div>
+                        )}
+                      </div>
+
+                      {checked && globalFields.length > 0 && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: '10px',
+                            marginTop: '8px',
+                            paddingTop: '8px',
+                            borderTop: '1px dashed var(--border-subtle)',
+                          }}
+                        >
+                          {globalFields.map((field) => {
+                            const val = currentCfg.global[field.key] ?? field.default;
+                            if (field.type === 'boolean') {
+                              return (
+                                <label
+                                  key={field.key}
+                                  style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(val)}
+                                    disabled={busy}
+                                    onChange={(e) => updateGlobalField(field.key, e.target.checked)}
+                                  />
+                                  <span>{field.label}</span>
+                                </label>
+                              );
+                            }
+                            if (field.type === 'select') {
+                              return (
+                                <label
+                                  key={field.key}
+                                  style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                                >
+                                  <span>{field.label}</span>
+                                  <select
+                                    className="input-sm"
+                                    value={String(val ?? field.default)}
+                                    disabled={busy}
+                                    onChange={(e) => updateGlobalField(field.key, e.target.value)}
+                                  >
+                                    {field.options.map((o) => (
+                                      <option key={o.value} value={o.value}>
+                                        {o.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              );
+                            }
+                            if (field.type === 'number') {
+                              return (
+                                <label
+                                  key={field.key}
+                                  style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                                >
+                                  <span>{field.label}</span>
+                                  <input
+                                    type="number"
+                                    className="input-sm"
+                                    style={{ width: '76px' }}
+                                    value={val === null ? '' : String(val)}
+                                    min={field.min}
+                                    max={field.max}
+                                    step={field.step ?? 'any'}
+                                    disabled={busy}
+                                    onChange={(e) => {
+                                      const raw = e.target.value.trim();
+                                      if (!raw) {
+                                        if (field.nullable) updateGlobalField(field.key, null);
+                                        return;
+                                      }
+                                      const parsed = Number(raw);
+                                      if (Number.isFinite(parsed)) {
+                                        updateGlobalField(field.key, parsed);
+                                      }
+                                    }}
+                                  />
+                                </label>
+                              );
+                            }
+                            return (
+                              <label
+                                key={field.key}
+                                style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                              >
+                                <span>{field.label}</span>
+                                <input
+                                  type="text"
+                                  className="input-sm"
+                                  style={{ width: '120px' }}
+                                  value={String(val ?? '')}
+                                  disabled={busy}
+                                  onChange={(e) => updateGlobalField(field.key, e.target.value)}
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
       {/* ECharts 双图联动（与实盘同源绘制，三角完全由回放推演告警驱动） */}
       {market && (
         <section className="panel-card chart-panel-card">
@@ -902,6 +1155,7 @@ export function ReplayConsoleContent({
             market={market}
             symbol={selectedSymbol}
             alerts={alerts}
+            pluginOverlay={replayPlugins?.overlaysBySymbol?.[selectedSymbol] ?? null}
             slopeWindow={metrics?.slopeWindow ?? params?.slopeWindow ?? 5}
             expandThresholdPct={params?.expandThresholdPct}
             shrinkThresholdPct={params?.shrinkThresholdPct}
@@ -992,6 +1246,38 @@ export function ReplayConsoleContent({
           ) : (
             <div className="alert-list replay-alert-list">
               {filteredAlerts.map((ev) => {
+                if (ev.eventType === 'PLUGIN_SIGNAL') {
+                  const pMeta = ev.pluginMeta;
+                  const tone = pMeta?.tone ?? 'neutral';
+                  const rowCls =
+                    tone === 'up' ? 'threshold-up' : tone === 'down' ? 'threshold-down' : '';
+                  const badgeCls =
+                    tone === 'up' ? 'badge-up' : tone === 'down' ? 'badge-down' : 'badge-flat';
+                  return (
+                    <div
+                      key={ev.id}
+                      className={`alert-row clickable ${rowCls}`}
+                      title={`点击定位到 ${ev.name} 的该插件信号分钟`}
+                      onClick={() => onClickAlertItem(ev)}
+                    >
+                      <div className="alert-row-head">
+                        <span className="alert-row-title">
+                          <strong>{ev.name}</strong>{' '}
+                          <span className="muted-mono">{ev.symbol}</span> ·{' '}
+                          <span className={`badge ${badgeCls}`}>{pMeta?.tag ?? '插件信号'}</span>{' '}
+                          <span className="badge badge-compact badge-muted">
+                            [{pMeta?.pluginName ?? '插件'}]
+                          </span>
+                        </span>
+                        <span className="alert-row-meta">
+                          {ev.tradeDate} {ev.minuteIndex === -1 ? '09:25' : formatClockTime(ev.createdAt)}
+                        </span>
+                      </div>
+                      <div className="alert-row-message">{ev.message}</div>
+                    </div>
+                  );
+                }
+
                 const isSurge = ev.direction === 'SURGE';
                 const evBaselineTag = extractAlertBaselineTag(ev.message);
                 return (
@@ -1438,6 +1724,14 @@ export function ReplayConsolePanel({
       onAlertSymbolFilterChange={setAlertSymbolFilter}
       onAlertDirectionFilterChange={setAlertDirectionFilter}
       onClickAlertItem={handleClickAlertItem}
+      onUpdateReplayPlugins={(patch) => {
+        setBusy(true);
+        void window.api
+          .updateReplayPlugins?.(patch)
+          .then((next) => applyIncomingState(next, false))
+          .catch(() => {})
+          .finally(() => setBusy(false));
+      }}
     />
   );
 }

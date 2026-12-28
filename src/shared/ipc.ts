@@ -2,6 +2,7 @@ import type { ReplaySpeedMultiplier } from './constants';
 import type {
   LivePluginBadgesPayload,
   LivePluginOverlaysPayload,
+  ReplayPluginUpdatePatch,
 } from './pluginTypes';
 import type {
   AlertDirection,
@@ -95,6 +96,7 @@ export const IPC_CHANNELS = {
   REPLAY_SET_SPEED: 'replay:set-speed',
   REPLAY_UPDATE_PARAMS: 'replay:update-params',
   REPLAY_RESET_PARAMS: 'replay:reset-params',
+  REPLAY_UPDATE_PLUGINS: 'replay:update-plugins',
   REPLAY_APPLY_PARAMS_TO_LIVE: 'replay:apply-params-to-live',
   REPLAY_STATE_UPDATED: 'replay:state-updated',
   UPDATE_GET_STATE: 'update:get-state',
@@ -173,6 +175,7 @@ export interface PreloadApi {
   setReplaySpeed(speed: ReplaySpeedMultiplier): Promise<ReplaySessionState>;
   updateReplayParams(patch: Partial<ReplayMonitorParams>): Promise<ReplaySessionState>;
   resetReplayParams(): Promise<ReplaySessionState>;
+  updateReplayPlugins(patch: ReplayPluginUpdatePatch): Promise<ReplaySessionState>;
   applyReplayParamsToLive(): Promise<ReplayApplyParamsResult>;
   getUpdateState(): Promise<UpdateState>;
   checkForUpdates(): Promise<UpdateState>;

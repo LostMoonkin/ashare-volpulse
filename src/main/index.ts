@@ -180,7 +180,7 @@ async function initServices(): Promise<void> {
       }
     },
     onDetailHidden: () => {
-      runtime.interactiveReplayController?.pause();
+      void runtime.interactiveReplayController?.pause().catch(() => {});
     },
     onWindowReady: (win) => {
       if (win.isDestroyed()) return;
@@ -379,6 +379,7 @@ async function initServices(): Promise<void> {
   runtime.interactiveReplayController = new InteractiveReplayController({
     database,
     getLiveMonitorConfig: () => runtime.monitorSettingsStore!.load(),
+    pluginHost,
     onStateUpdate: (state) => {
       runtime.windowManager?.sendToDetail(IPC_CHANNELS.REPLAY_STATE_UPDATED, state);
     },
