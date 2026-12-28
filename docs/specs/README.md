@@ -30,4 +30,4 @@
 | v0.3 阈值提醒 | [阈值提醒：两市成交额里程碑与个股价格/涨跌幅提醒](threshold-alerts.md) | 已确认 |
 | 设置页面子页面拆分 | [设置页面子页面拆分](settings-subpages.md) | 已确认 |
 | 自定义 HTTP 数据源 | [自定义 HTTP 数据源](custom-http-provider.md)（[接入文档](../CUSTOM_PROVIDER.md) · [实施计划](custom-http-provider-plan.md)） | 已实现 |
-| 单文件 JS 插件系统 | [单文件 JS 插件系统](plugin-system.md)（[开发指南](../PLUGIN_GUIDE.md) · [实施计划](plugin-system-plan.md)） | 设计定稿（待实施） |
+| 单文件 JS 插件系统 | [单文件 JS 插件系统](plugin-system.md)（[协议类型](../plugin-sdk/volpulse-plugin.d.ts) · [开发指南](../PLUGIN_GUIDE.md) · [实施计划](plugin-system-plan.md)） | 评审中 |
