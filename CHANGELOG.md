@@ -2,6 +2,33 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **自定义 HTTP 数据源（Custom HTTP Provider v1）**：
+  - 支持通过标准 HTTP JSON 协议（`/v1/health`、`/v1/snapshots`、`/v1/intraday`、`/v1/calendar`、`/v1/search`）按能力接入用户自建行情桥接或外部行情服务，默认关闭且未启用时零网络请求。
+  - 支持在「设置 → 数据与系统 → 自定义 HTTP 数据源」配置服务地址、超时时间、分能力接管开关及 `Authorization: Bearer` 认证令牌（经系统 `safeStorage` 独立加密保存），支持一键连接测试、保存即热生效、超时/限流自动平滑回退内置公开源与定时恢复探测。
+  - 支持 `399006.SZ` 口径组声明（默认独立组 `custom`，防止自定义源与内置公开源跨源混算制造假放缩量），并配套本地 Mock HTTP 端到端测试。
+- **单文件 JS 插件系统（Plugin System v1）**：
+  - **单文件即插即用与声明式配置表单**：支持直接导入单个 `.js` / `.mjs` / `.cjs` 插件（ESM 与 CommonJS 双格式），通过 `configSchema` 声明 `global` 全局参数与 `perSymbol` 单标的覆写参数（支持 `number / boolean / string / select / secret`），自动在设置页与复盘控制台生成表单并校验持久化；覆盖更新同 ID 插件时自动迁移配置并继承已保存密钥。
+  - **两阶段安全导入与子进程物理隔离**：导入时先纯文本静态预览元信息、SHA-256 指纹与完整源码（防 TOCTOU，动态构造 `id`/`version` 自动拦截二次确认），用户信任后再经一次性校验进程原子落盘；托管文件被外部编辑时自动标记「本地已修改（待确认）」并暂停加载；实盘常驻 `liveWorker` 与复盘按需 `--replay-worker` 物理隔离，配合独立看门狗防止插件崩溃或卡死影响主看盘界面；`secret` 凭据经 `safeStorage` 加密存于 `plugin-secrets.enc`，不传入 `evaluate` 与回放并在日志中自动脱敏为 `[REDACTED]`。
+  - **实盘非阻塞调度、可视化扩展与多态告警**：支持在 `market_total` / `indices` / `watchlist` 范围执行同步评估与 `onAlert` / `onSchedule` 实盘异步钩子；插件输出统一接入 HUD 徽章与呼吸高亮、ECharts 分时双图稀疏叠加线与标记点、系统原生通知、提示音与异动事件流（`PLUGIN_SIGNAL`），并在 SQLite 新增 `installed_plugins` 表与 `alert_events.plugin_meta_json` 列。
+  - **防未来函数复盘回放与插件管理中心**：在「复盘回放控制台」支持勾选参与回放的插件、实时查看触发次数与单帧均耗、临时试调非敏感全局/单标的覆写参数并一键「应用插件参数到实盘」；设置页新增「插件扩展」子页（导入、实盘/回放双开关、参数配置、脱敏日志、打开目录、确认重载、重启插件进程、卸载），全量卸载清理同步覆盖 `plugins/`、`plugin-data/` 与 `plugin-secrets.enc`。
+  - **官方开箱示例插件**：内置 4 个完整示例（[`examples/plugins/`](examples/plugins/README.md)）：`vwap-t-trade.js`（均价线做T偏离与支撑压力叠加）、`market-auction-pulse.js`（大盘/指数集合竞价动量脉冲）、`feishu-webhook-forwarder.js`（飞书 Webhook 实盘告警转发）与 `lifecycle-schedule-report.cjs`（CommonJS 生命周期与定时简报）。
+
+### Changed
+- **CI 工作流加固**：升级 GitHub Actions 相关 Action 至 Node.js 24 兼容版本，并将每日定时 POSIX 门禁从 `macos-latest` 调整为 `ubuntu-latest`，消除定时任务超时波动。
+
+### 升级与回退说明
+- **升级（从 `v0.3.0` 及更早版本升级）**：支持平滑无损原地升级。首次启动会自动幂等创建 `installed_plugins` 表并为 `alert_events` 补充 `plugin_meta_json` 列（旧版 `v0.2.2` 及更早版本同时执行 `alert_events` 迁移），完整保留历史分时、告警记录、自选股、配置与加密 API Key；自定义数据源与插件默认均为空/关闭状态。
+- **回退至 `v0.3.0`**：可原地换回 `v0.3.0` 而无需删除数据库（新增的 `installed_plugins` 表与 `plugin_meta_json` 列不会被旧版查询触碰）；但若 `v0.4.0` 曾写入过插件告警（`PLUGIN_SIGNAL`），在 `v0.3.0` 异动事件流中会因无法识别该类型而降级展示为普通条目，且已导入插件与自定义源配置在旧版中不会生效。
+- **回退至 `v0.2.2` 及更早版本**：仍存在 `alert_events` 可空列降级不兼容，请按下方 `v0.3.0` 的回退步骤彻底退出应用后清理本地 SQLite 文件（`ashare-volpulse.sqlite` 及 `-wal` / `-shm`）。
+
+### Docs & Specs
+- 新增终端用户使用指南 [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)，精简并刷新 [`README.md`](README.md) 及界面截图。
+- 新增自定义 HTTP 数据源接入文档 [`docs/CUSTOM_PROVIDER.md`](docs/CUSTOM_PROVIDER.md)、规格 [`docs/specs/custom-http-provider.md`](docs/specs/custom-http-provider.md) 与实施计划 [`docs/specs/custom-http-provider-plan.md`](docs/specs/custom-http-provider-plan.md)。
+- 新增单文件 JS 插件使用与开发手册 [`docs/PLUGIN_GUIDE.md`](docs/PLUGIN_GUIDE.md)、唯一权威 TypeScript SDK 类型 [`docs/plugin-sdk/volpulse-plugin.d.ts`](docs/plugin-sdk/volpulse-plugin.d.ts)、规格 [`docs/specs/plugin-system.md`](docs/specs/plugin-system.md) 与实施计划 [`docs/specs/plugin-system-plan.md`](docs/specs/plugin-system-plan.md)，并统一登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
