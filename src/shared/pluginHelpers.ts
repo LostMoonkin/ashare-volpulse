@@ -99,7 +99,7 @@ export function pluginSlotIndexToLabel(slotIndex: number): string {
 }
 
 /**
- * 按量级格式化人民币成交额（如 "1.28万亿"、"864.5亿"、"3.42亿"、"5,820万"）
+ * 按量级格式化人民币成交额（如 "1.28万亿"、"864.5亿"、"3.4亿"、"5,820万"）
  */
 export function pluginFormatTurnover(cny: number | null | undefined): string {
   if (cny === null || cny === undefined || !Number.isFinite(cny)) {

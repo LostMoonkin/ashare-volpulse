@@ -464,8 +464,10 @@ export function PluginConfigForm({
                     setSecretBusyKey(field.key);
                     try {
                       await onSaveSecret(field.key, plain);
-                      // 保存后立即清空明文输入框
+                      // 保存成功后立即清空明文输入框；失败时保留输入由父级展示错误
                       setSecretInputs((prev) => ({ ...prev, [field.key]: '' }));
+                    } catch {
+                      // 错误已由父组件 bannerError 提示，避免未捕获 Promise 拒绝
                     } finally {
                       setSecretBusyKey(null);
                     }
@@ -483,6 +485,8 @@ export function PluginConfigForm({
                       try {
                         await onClearSecret(field.key);
                         setSecretInputs((prev) => ({ ...prev, [field.key]: '' }));
+                      } catch {
+                        // 错误已由父组件 bannerError 提示，避免未捕获 Promise 拒绝
                       } finally {
                         setSecretBusyKey(null);
                       }

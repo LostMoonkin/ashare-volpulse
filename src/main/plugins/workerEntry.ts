@@ -1226,31 +1226,7 @@ async function handleRunReplayDay(
     }
   }
 
-  // 回放结束收尾：按规范尝试触发已初始化回放插件的 onDispose(REPLAY)
-  for (const entry of replayPlugins) {
-    if (entry.error || typeof entry.plugin.onDispose !== 'function') continue;
-    emitEvalEnter(entry.id, payload.generation, 'replay');
-    try {
-      await entry.plugin.onDispose({
-        pluginId: entry.id,
-        mode: 'REPLAY',
-        isReplay: true,
-        config: deepFreeze(structuredClone(entry.config)),
-        secrets: emptySecrets,
-        tradeDate: payload.tradeDate,
-        state: entry.state,
-        store: entry.store,
-        dataDir: entry.dataDir,
-        helpers,
-        log: createScopedLogger(entry.id, emptySecrets, 'REPLAY'),
-      });
-    } catch {
-      // 回放收尾异常不影响已完成的回放结果
-    } finally {
-      emitEvalLeave(entry.id, payload.generation);
-    }
-  }
-
+  // 按规格约定：onDispose 仅实盘触发，回放运行在一次性 --replay-worker 中结束即回收
   const bySymbol: Record<string, SparseReplaySymbolData> = {};
   for (const [symbol, builder] of symbolSparseBuilders.entries()) {
     const lines: SparseReplayOverlayLine[] = [];
@@ -1333,11 +1309,12 @@ async function handleMessage(raw: unknown): Promise<void> {
         const data = await handleLoadPlugins(msg.reqId, msg.plugins);
         sendToHost({ type: 'response', reqId: msg.reqId, ok: true, data });
       } catch (err: unknown) {
+        const rawErr = err instanceof Error ? err.message : String(err);
         sendToHost({
           type: 'response',
           reqId: msg.reqId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: redactSecretValues(rawErr, collectAllLoadedSecretValues()),
         });
       }
       break;
@@ -1348,11 +1325,12 @@ async function handleMessage(raw: unknown): Promise<void> {
         await handleRunDayStart(msg.reqId, msg.tradeDate, msg.prevTradeDate, msg.activePluginIds);
         sendToHost({ type: 'response', reqId: msg.reqId, ok: true, data: {} });
       } catch (err: unknown) {
+        const rawErr = err instanceof Error ? err.message : String(err);
         sendToHost({
           type: 'response',
           reqId: msg.reqId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: redactSecretValues(rawErr, collectAllLoadedSecretValues()),
         });
       }
       break;
@@ -1363,11 +1341,12 @@ async function handleMessage(raw: unknown): Promise<void> {
         await disposeLoadedPlugin(msg.pluginId, msg.reqId);
         sendToHost({ type: 'response', reqId: msg.reqId, ok: true, data: {} });
       } catch (err: unknown) {
+        const rawErr = err instanceof Error ? err.message : String(err);
         sendToHost({
           type: 'response',
           reqId: msg.reqId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: redactSecretValues(rawErr, collectAllLoadedSecretValues()),
         });
       }
       break;
@@ -1388,11 +1367,12 @@ async function handleMessage(raw: unknown): Promise<void> {
         const data = await handleEvaluateLiveFrame(msg.seq, msg.frame, msg.activePluginIds);
         sendToHost({ type: 'response', reqId: msg.reqId, ok: true, data });
       } catch (err: unknown) {
+        const rawErr = err instanceof Error ? err.message : String(err);
         sendToHost({
           type: 'response',
           reqId: msg.reqId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: redactSecretValues(rawErr, collectAllLoadedSecretValues()),
         });
       }
       break;
@@ -1428,14 +1408,34 @@ async function handleMessage(raw: unknown): Promise<void> {
   }
 }
 
+// 控制/评估 RPC 严格串行化，防止 await 期间多个并发控制消息交错覆写 currentEnteredPluginId / 宿主 lastEntered；
+// dispatch-live-alert 走独立微任务队列，避免与控制通道互锁。
+let controlMessageQueue: Promise<void> = Promise.resolve();
+
+function dispatchIncomingMessage(raw: unknown): void {
+  if (!raw || typeof raw !== 'object') return;
+  const msg = raw as HostToWorkerMessage;
+  if (msg.type === 'dispatch-live-alert') {
+    if (!IS_VALIDATE_ONLY_MODE) {
+      handleDispatchLiveAlert(msg.event);
+    }
+    return;
+  }
+  controlMessageQueue = controlMessageQueue
+    .then(() => handleMessage(msg))
+    .catch(() => {
+      // 单条消息已自带错误响应，防止队列毒化
+    });
+}
+
 if (parentPort) {
   parentPort.on('message', (event) => {
-    void handleMessage(event.data);
+    dispatchIncomingMessage(event.data);
   });
   parentPort.start?.();
 } else {
   process.on('message', (msg) => {
-    void handleMessage(msg);
+    dispatchIncomingMessage(msg);
   });
 }
 

@@ -109,7 +109,7 @@ describe('Official example plugins E2E (including feishu onAlert webhook & compi
       perSymbol: { '600519.SH': { enabled: true, costPrice: 1520 } },
     });
     await host.savePluginConfig('community.feishu-webhook', {
-      global: { writeLocalLog: true, includeSimulated: false, titlePrefix: '[测试转发]' },
+      global: { writeLocalLog: true, onlyPluginSignals: false },
       perSymbol: {},
     });
     await host.savePluginSecret('community.feishu-webhook', 'webhookUrl', mockWebhookUrl);

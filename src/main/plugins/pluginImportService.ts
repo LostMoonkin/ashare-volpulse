@@ -205,6 +205,8 @@ export class PluginImportService {
     ) {
       throw new Error(`非法插件托管文件名：${String(fileName)}`);
     }
+    const baseName = fileName.slice(0, -4);
+    assertValidPluginId(baseName);
     return resolveSafeChildPath(this.pluginsDir, fileName, '插件托管文件');
   }
 
@@ -540,7 +542,17 @@ export class PluginImportService {
   verifyInstalledHashes(): PluginHashCheckEntry[] {
     const records = this.database.getInstalledPlugins();
     return records.map((record) => {
-      const filePath = this.getManagedFilePath(record.fileName);
+      let filePath: string;
+      try {
+        filePath = this.getManagedFilePath(record.fileName);
+      } catch {
+        return {
+          record,
+          filePath: path.join(this.pluginsDir, String(record.fileName ?? '')),
+          diskSha256: null,
+          hashMatches: false,
+        };
+      }
       if (!fs.existsSync(filePath)) {
         return { record, filePath, diskSha256: null, hashMatches: false };
       }

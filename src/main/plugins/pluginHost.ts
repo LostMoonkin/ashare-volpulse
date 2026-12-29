@@ -200,11 +200,11 @@ export class PluginHost {
   }
 
   private collectAllInstalledSecretValues(): string[] {
-    const values: string[] = [];
-    for (const rec of this.database.getInstalledPlugins()) {
-      values.push(...this.secretStore.getAllPlainSecretValues(rec.id));
+    try {
+      return this.secretStore.getAllPlainSecretValues();
+    } catch {
+      return [];
     }
-    return values;
   }
 
   private resetLiveDayStartMarkers(): void {
@@ -359,9 +359,6 @@ export class PluginHost {
         rt.lastError = diskSha256
           ? '检测到本地插件文件已被修改（SHA-256 变更），已暂停加载，请确认后重新加载。'
           : '插件托管文件缺失，请重新导入或卸载该插件。';
-        if (this.worker && this.workerReady) {
-          void this.unloadPluginFromLiveWorker(record.id);
-        }
       }
 
       const configValues = parseAndSanitizeConfigJson(record.configJson, rt.manifest?.configSchema);
@@ -435,7 +432,7 @@ export class PluginHost {
           readySettled = true;
           this.intentionalRestart = true;
           transport.kill();
-          this.cleanupWorkerRefs();
+          this.cleanupWorkerRefs(transport);
           reject(new Error('插件子进程启动超时'));
         }
       }, 5000);
@@ -775,6 +772,7 @@ export class PluginHost {
       for (const item of res.loaded) {
         const rt = this.getOrCreateRuntime(item.id);
         if (item.ok && item.manifest) {
+          const hadNoManifestBefore = rt.manifest === null;
           rt.manifest = item.manifest;
           rt.status = 'ACTIVE';
           rt.lastError = null;
@@ -783,6 +781,14 @@ export class PluginHost {
           const nextManifestJson = JSON.stringify(item.manifest);
           if (rec && rec.manifestJson !== nextManifestJson) {
             this.database.updateInstalledPlugin(item.id, { manifestJson: nextManifestJson });
+          }
+          // 旧库升级首次自愈回填 manifest 后，若该插件声明并保存了密钥，再触发一次同步下发密钥
+          if (
+            hadNoManifestBefore &&
+            extractSecretFieldKeys(item.manifest.configSchema).length > 0 &&
+            this.secretStore.getSecretCount(item.id) > 0
+          ) {
+            this.syncPending = true;
           }
         } else {
           rt.status = 'FAULTED';
@@ -918,7 +924,10 @@ export class PluginHost {
             if (rt) rt.lastLiveDayStartTradeDate = frame.tradeDate;
           }
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = redactSecretValues(
+            err instanceof Error ? err.message : String(err),
+            this.collectAllInstalledSecretValues()
+          );
           return {
             timedOut: msg.includes('看门狗超时'),
             stale: true,
@@ -1046,7 +1055,10 @@ export class PluginHost {
         warnings,
       };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactSecretValues(
+        err instanceof Error ? err.message : String(err),
+        this.collectAllInstalledSecretValues()
+      );
       return {
         timedOut: msg.includes('看门狗超时'),
         stale: true,
@@ -1074,7 +1086,17 @@ export class PluginHost {
       };
     }
 
-    // 取消仍在运行的旧世代回放子进程
+    // 拒绝已过期世代请求，并取消仍在运行的旧世代回放子进程
+    if (request.generation < this.latestReplayGeneration) {
+      return {
+        generation: request.generation,
+        tradeDate: request.tradeDate,
+        bySymbol: {},
+        signals: [],
+        stats: [],
+        error: null,
+      };
+    }
     if (request.generation > this.latestReplayGeneration) {
       this.latestReplayGeneration = request.generation;
       for (const staleWorker of [...this.activeReplayWorkers]) {
@@ -1207,8 +1229,8 @@ export class PluginHost {
       });
     } finally {
       for (const fn of unsubs) fn();
+      await this.terminateTransportAndWait(replayTransport, false);
       this.activeReplayWorkers.delete(replayTransport);
-      replayTransport.kill();
     }
   }
 
@@ -1416,7 +1438,7 @@ export class PluginHost {
       const currentWorker = this.worker;
       this.intentionalRestart = true;
       await this.terminateTransportAndWait(currentWorker, true);
-      this.cleanupWorkerRefs();
+      this.cleanupWorkerRefs(currentWorker);
     }
 
     await this.ensureWorkerAndSyncPlugins().catch(() => {});
@@ -1434,7 +1456,10 @@ export class PluginHost {
     return snap;
   }
 
-  private cleanupWorkerRefs(): void {
+  private cleanupWorkerRefs(expectedTransport?: PluginWorkerTransport): void {
+    if (expectedTransport && this.worker !== expectedTransport) {
+      return;
+    }
     this.unsubWorkerMsg?.();
     this.unsubWorkerExit?.();
     this.unsubWorkerStderr?.();
@@ -1470,7 +1495,7 @@ export class PluginHost {
       const currentWorker = this.worker;
       this.intentionalRestart = true;
       await this.terminateTransportAndWait(currentWorker, true);
-      this.cleanupWorkerRefs();
+      this.cleanupWorkerRefs(currentWorker);
     }
     await Promise.all(replayStops);
   }

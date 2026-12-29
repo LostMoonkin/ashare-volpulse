@@ -232,6 +232,33 @@ export default {
     const pluginAlerts = alerts.filter((a) => a.eventType === 'PLUGIN_SIGNAL');
     expect(pluginAlerts.map((a) => a.symbol).sort()).toEqual(['600519.SH', 'MARKET_TOTAL']);
 
+    // R-P1-1：同一 60 秒窗口连发超 5 条信号时，宿主必须将 rate_limit_window 拦截记录为中文警告日志
+    vi.spyOn(host, 'evaluateLiveFrame').mockResolvedValueOnce({
+      timedOut: false,
+      stale: false,
+      overlaysBySymbol: {},
+      badgesBySymbol: {},
+      warnings: [],
+      signals: Array.from({ length: 6 }, (_, i) => ({
+        pluginId: 'test.live-sched',
+        pluginName: '实盘调度测试插件',
+        symbol: '600519.SH',
+        signalKey: `BURST_${i}`,
+        tone: 'up' as const,
+        tag: '高频测试',
+        message: `爆发信号 ${i}`,
+        cooldownMinutes: 0,
+        oncePerDay: false,
+        chartMarker: null,
+      })),
+    });
+    const prevBadgeCount = badgesReceived.length;
+    await scheduler.tickOnce();
+    await waitFor(() => badgesReceived.length > prevBadgeCount);
+    expect(
+      host.getLogs('test.live-sched').some((l) => l.message.includes('触发 60 秒窗口限流上限'))
+    ).toBe(true);
+
     scheduler.stop();
   });
 });

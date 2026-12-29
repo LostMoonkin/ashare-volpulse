@@ -634,11 +634,37 @@ export class PollingScheduler {
       this.stateBuilder.resetAlertContextForDate(displayDate);
     }
 
-    // 跨日或基线日切换时重置插件分时同步状态与旧日叠加层/胶囊缓存
+    // 跨日或基线日切换时重置插件分时同步状态、丢弃前日待评估帧并清空前端残留叠加层/胶囊
+    const hadPluginUi = Boolean(
+      (this.latestPluginOverlays &&
+        (Object.keys(this.latestPluginOverlays.bySymbol).length > 0 ||
+          this.latestPluginOverlays.stale)) ||
+        (this.latestPluginBadges &&
+          (Object.keys(this.latestPluginBadges.bySymbol).length > 0 ||
+            this.latestPluginBadges.stale))
+    );
+    this.pendingPluginEval = null;
     this.lastPluginBarsSyncedDate = null;
     this.lastPluginSyncedSymbolsSignature = '';
     this.latestPluginOverlays = null;
     this.latestPluginBadges = null;
+    if (hadPluginUi && !this.stopped) {
+      const ts = this.nowFn();
+      const emptyOverlays: LivePluginOverlaysPayload = {
+        tradeDate: displayDate,
+        asOfTimestampMs: ts,
+        stale: false,
+        bySymbol: {},
+      };
+      const emptyBadges: LivePluginBadgesPayload = {
+        tradeDate: displayDate,
+        asOfTimestampMs: ts,
+        stale: false,
+        bySymbol: {},
+      };
+      this.onPluginOverlaysUpdated?.(emptyOverlays);
+      this.onPluginBadgesUpdated?.(emptyBadges);
+    }
   }
 
   private buildStoppedFallbackState(): MarketDashboardState {
@@ -1049,12 +1075,16 @@ export class PollingScheduler {
         const gateDecision = this.pluginHost.signalGate.evaluate(sig, nowMs);
         if (!gateDecision.allowed) {
           if (
-            gateDecision.reason &&
-            (gateDecision.reason.includes('限流') || gateDecision.reason.includes('上限'))
+            gateDecision.reason === 'rate_limit_window' ||
+            gateDecision.reason === 'rate_limit_day'
           ) {
+            const reasonLabel =
+              gateDecision.reason === 'rate_limit_window'
+                ? '触发 60 秒窗口限流上限'
+                : '触发单日告警总数上限';
             this.pluginHost.recordHostWarning(
               sig.pluginId,
-              `信号 ${sig.symbol}/${sig.signalKey} 被宿主门控拦截：${gateDecision.reason}`,
+              `信号 ${sig.symbol}/${sig.signalKey} 被宿主门控拦截：${reasonLabel}`,
               'LIVE'
             );
           }

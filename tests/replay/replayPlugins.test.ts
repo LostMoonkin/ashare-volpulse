@@ -498,7 +498,7 @@ export default {
     const at20 = await controller.seek(20);
     expect(at20.replayPlugins?.overlaysBySymbol['600519.SH']?.lines ?? []).toHaveLength(0);
 
-    // 3. 并发 play() 尚未完成首次加载时立刻 pause() -> 不得幽灵启动播放定时器
+    // 3. 并发 play() 尚未完成首次加载时立刻 pause() 或 updateParams() -> 均不得幽灵启动播放定时器
     const freshController = new InteractiveReplayController({
       database: db,
       getLiveMonitorConfig: () => ({ ...DEFAULT_MONITOR_CONFIG }),
@@ -509,7 +509,18 @@ export default {
     await Promise.all([playPromise, pausePromise]);
     expect(freshController.getState().playing).toBe(false);
 
+    const freshController2 = new InteractiveReplayController({
+      database: db,
+      getLiveMonitorConfig: () => ({ ...DEFAULT_MONITOR_CONFIG }),
+      pluginHost: host,
+    });
+    const play2 = freshController2.play();
+    const paramEdit = freshController2.updateParams({ slopeWindow: 3 });
+    await Promise.all([play2, paramEdit]);
+    expect(freshController2.getState().playing).toBe(false);
+
     controller.dispose();
     freshController.dispose();
+    freshController2.dispose();
   });
 });

@@ -211,7 +211,7 @@ export interface ReplayConsoleContentProps {
   applyTip: string | null;
   busy: boolean;
   alertSymbolFilter: 'ALL' | 'SELECTED';
-  alertDirectionFilter: 'ALL' | AlertDirection;
+  alertDirectionFilter: 'ALL' | AlertDirection | 'PLUGIN';
   onSelectSymbol: (symbol: string) => void;
   onSelectDate: (tradeDate: string) => void;
   onRefreshDates: () => void;
@@ -228,7 +228,7 @@ export interface ReplayConsoleContentProps {
   onSeek: (stepIndex: number) => void;
   onSetSpeed: (speed: ReplaySpeedMultiplier) => void;
   onAlertSymbolFilterChange: (filter: 'ALL' | 'SELECTED') => void;
-  onAlertDirectionFilterChange: (filter: 'ALL' | AlertDirection) => void;
+  onAlertDirectionFilterChange: (filter: 'ALL' | AlertDirection | 'PLUGIN') => void;
   onClickAlertItem: (item: AlertDispatchPayload) => void;
   onUpdateReplayPlugins?: (patch: ReplayPluginUpdatePatch) => void;
 }
@@ -331,14 +331,23 @@ export function ReplayConsoleContent({
       ? null
       : resolveSymbolStatusBadge(selectedSnapshot, { stale: Boolean(market?.status.stale) });
   const pulseClass = flashAlert
-    ? flashAlert.direction === 'SURGE'
-      ? 'replay-pulse-surge'
-      : 'replay-pulse-shrink'
+    ? flashAlert.eventType === 'PLUGIN_SIGNAL'
+      ? flashAlert.pluginMeta?.tone === 'down'
+        ? 'replay-pulse-shrink'
+        : flashAlert.pluginMeta?.tone === 'up'
+          ? 'replay-pulse-surge'
+          : 'pulse-plugin-neutral'
+      : flashAlert.direction === 'SURGE'
+        ? 'replay-pulse-surge'
+        : 'replay-pulse-shrink'
     : '';
 
   const filteredAlerts = useMemo(() => {
     return alerts.filter((ev) => {
       if (alertSymbolFilter === 'SELECTED' && ev.symbol !== selectedSymbol) return false;
+      if (alertDirectionFilter === 'PLUGIN') {
+        return ev.eventType === 'PLUGIN_SIGNAL';
+      }
       if (alertDirectionFilter !== 'ALL' && ev.direction !== alertDirectionFilter) return false;
       return true;
     });
@@ -1387,6 +1396,13 @@ export function ReplayConsoleContent({
                 >
                   急缩
                 </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${alertDirectionFilter === 'PLUGIN' ? 'active' : ''}`}
+                  onClick={() => onAlertDirectionFilterChange('PLUGIN')}
+                >
+                  插件
+                </button>
               </div>
             </div>
           </div>
@@ -1510,7 +1526,9 @@ export function ReplayConsolePanel({
   const [applyTip, setApplyTip] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [alertSymbolFilter, setAlertSymbolFilter] = useState<'ALL' | 'SELECTED'>('ALL');
-  const [alertDirectionFilter, setAlertDirectionFilter] = useState<'ALL' | AlertDirection>('ALL');
+  const [alertDirectionFilter, setAlertDirectionFilter] = useState<
+    'ALL' | AlertDirection | 'PLUGIN'
+  >('ALL');
 
   const selectedSymbolRef = useRef(selectedSymbol);
   const replayMutedRef = useRef(replayMuted);

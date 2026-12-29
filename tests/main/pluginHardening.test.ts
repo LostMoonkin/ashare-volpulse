@@ -526,4 +526,99 @@ describe('Plugin system P0/P1/P2 hardening & blind-spot verification', () => {
     await expect(store.setSecretAsync('community.demo', '__proto__', 'evil')).rejects.toThrow();
     await expect(store.setSecretAsync('../escape', 'fieldA', 'evil')).rejects.toThrow();
   });
+
+  it('keeps onDispose LIVE-only in replay, rejects reserved Windows filenames, survives corrupted DB file_name row, and never queries closed SQLite on secret collection (R-P1-2, R-P1-4, R-P1-5)', async () => {
+    const root = makeTempDir('volpulse-r2-p1-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+    hostsToDispose.push(host);
+
+    // R-P1-5: 拒绝 Windows 保留设备名托管文件
+    expect(() => host.importService.getManagedFilePath('con.mjs')).toThrow();
+    expect(() => host.importService.getManagedFilePath('nul.cjs')).toThrow();
+
+    // R-P1-5: 数据库中单行损坏 file_name 绝不拖垮 verifyInstalledHashes() / getSnapshot()
+    db.upsertInstalledPlugin({
+      id: 'community.corrupt-row',
+      fileName: '../escaped.mjs',
+      moduleFormat: 'esm',
+      enabled: false,
+      replayEnabled: false,
+      configJson: '{}',
+      manifestJson: null,
+      sha256: 'deadbeef',
+      installedAt: 100,
+      updatedAt: 100,
+    });
+    const checks = host.importService.verifyInstalledHashes();
+    expect(checks).toHaveLength(1);
+    expect(checks[0].hashMatches).toBe(false);
+    expect(host.getSnapshot().plugins[0].status).toBe('MODIFIED_PENDING_CONFIRM');
+
+    // R-P1-2: 回放绝不调用 onDispose(REPLAY)
+    const disposeMarkerPath = path.join(root, 'replay-dispose-called.txt');
+    const replayPluginPath = path.join(root, 'replay-no-dispose.js');
+    fs.writeFileSync(
+      replayPluginPath,
+      `import fs from 'node:fs';
+      export default {
+        apiVersion: 1,
+        id: 'community.replay-no-dispose',
+        name: '回放无onDispose',
+        version: '1.0.0',
+        description: 'verify onDispose is LIVE-only',
+        supportsReplay: true,
+        onDispose() {
+          fs.writeFileSync(${JSON.stringify(disposeMarkerPath)}, 'CALLED');
+        },
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    const cRep = await host.commitImport(host.previewImportFile(replayPluginPath).previewToken, {
+      enabled: false,
+      replayEnabled: true,
+    });
+    expect(cRep.ok).toBe(true);
+    const repItem = host.getSnapshot().plugins.find((p) => p.id === 'community.replay-no-dispose')!;
+    const repRes = await host.runReplayDay({
+      generation: 1,
+      tradeDate: '2026-12-25',
+      prevTradeDate: '2026-12-24',
+      alertsEnabled: true,
+      plugins: [
+        {
+          id: repItem.id,
+          filePath: repItem.filePath,
+          format: repItem.moduleFormat,
+          revision: host.getPluginRevision(repItem.id),
+          config: { global: {}, perSymbol: {} },
+          dataDir: host.importService.getPluginDataDir(repItem.id),
+        },
+      ],
+      indices: [],
+      watchlist: [],
+      steps: [],
+    });
+    expect(repRes.error).toBeNull();
+    expect(fs.existsSync(disposeMarkerPath)).toBe(false);
+
+    // R-P1-4: 数据库已关闭时获取全量脱敏密钥绝不抛错（直接读 PluginSecretStore，零 SQLite 访问）
+    await secretStore.setSecretAsync('community.replay-no-dispose', 'tok', 'SHUTDOWN_SECRET');
+    db.close();
+    dbsToClose.pop();
+    expect(secretStore.getAllPlainSecretValues()).toContain('SHUTDOWN_SECRET');
+  });
 });

@@ -464,6 +464,7 @@ export class InteractiveReplayController {
   }
 
   async updateParams(patch: Partial<ReplayMonitorParams>): Promise<ReplaySessionState> {
+    this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
 
@@ -490,6 +491,7 @@ export class InteractiveReplayController {
   }
 
   async resetParams(): Promise<ReplaySessionState> {
+    this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
     this.customParams = null;
@@ -515,6 +517,7 @@ export class InteractiveReplayController {
 
   /** 更新参与独立复盘回放的插件列表及临时非敏感参数覆写并立即重算 */
   async updateReplayPlugins(patch: ReplayPluginUpdatePatch): Promise<ReplaySessionState> {
+    this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
 
@@ -558,6 +561,7 @@ export class InteractiveReplayController {
   }
 
   async markAppliedToLive(nextLiveConfig: MonitorConfig): Promise<ReplaySessionState> {
+    this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
     this.customParams = null;
