@@ -326,6 +326,24 @@ export class PluginHost {
     return [...(this.runtimeMap.get(pluginId)?.logs ?? [])];
   }
 
+  /** 记录宿主级策略警告到指定插件日志（如限流/冷却拦截） */
+  recordHostWarning(pluginId: string, message: string, mode: 'LIVE' | 'REPLAY' = 'LIVE'): void {
+    if (!this.runtimeMap.has(pluginId)) return;
+    this.appendHostLog(pluginId, 'warn', message, mode);
+  }
+
+  /** 记录跨插件截断告警（12 条曲线 / 3 个胶囊全局上限）到当前活跃实盘插件日志 */
+  recordCrossPluginWarnings(warnings: readonly string[]): void {
+    if (warnings.length === 0) return;
+    const activeIds = this.getActiveLivePluginIds();
+    if (activeIds.length === 0) return;
+    for (const warn of warnings) {
+      for (const id of activeIds) {
+        this.appendHostLog(id, 'warn', warn, 'LIVE');
+      }
+    }
+  }
+
   getSnapshot(): PluginManagerSnapshot {
     const checks = this.importService.verifyInstalledHashes();
     const dailyCounts = this.signalGate.getAllDailyCounts();

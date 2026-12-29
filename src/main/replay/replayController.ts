@@ -216,6 +216,7 @@ export class InteractiveReplayController {
   private readonly timerApi: ReplayTimerApi;
 
   private computeGeneration = 0;
+  private controlActionSeq = 0;
   private loadedTradeDate: string | null = null;
   private loadedPrevTradeDate: string | null = null;
   private customParams: ReplayMonitorParams | null = null;
@@ -299,6 +300,7 @@ export class InteractiveReplayController {
   }
 
   async loadDate(requestedDate?: string | null): Promise<ReplaySessionState> {
+    this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
     this.pendingRefresh = false;
@@ -342,11 +344,18 @@ export class InteractiveReplayController {
   }
 
   async play(): Promise<ReplaySessionState> {
+    const actionSeq = ++this.controlActionSeq;
     if (this.cachedFrames.length === 0) {
       const loaded = await this.loadDate();
+      // 注意：loadDate 会自增 controlActionSeq，若期间又发生了 pause/切日等其他控制指令，放弃启动定时器
+      if (this.controlActionSeq !== actionSeq + 1) {
+        return this.buildSessionState('play', []);
+      }
       if (this.cachedFrames.length === 0) {
         return loaded;
       }
+    } else if (this.controlActionSeq !== actionSeq) {
+      return this.buildSessionState('play', []);
     }
 
     if (this.currentStepIndex >= this.cachedFrames.length - 1) {
@@ -360,10 +369,14 @@ export class InteractiveReplayController {
   }
 
   async pause(): Promise<ReplaySessionState> {
+    const actionSeq = ++this.controlActionSeq;
     const wasPlaying = this.playing;
     this.stopTimer();
     this.playing = false;
     const flushed = await this.flushPendingRefreshAsync();
+    if (this.controlActionSeq !== actionSeq) {
+      return this.buildSessionState('seek', []);
+    }
     if (!wasPlaying && !flushed) {
       return this.buildSessionState('seek', []);
     }
@@ -371,15 +384,24 @@ export class InteractiveReplayController {
   }
 
   async restart(): Promise<ReplaySessionState> {
+    const actionSeq = ++this.controlActionSeq;
     if (this.cachedFrames.length === 0) {
       const loaded = await this.loadDate();
+      if (this.controlActionSeq !== actionSeq + 1) {
+        return this.buildSessionState('play', []);
+      }
       if (this.cachedFrames.length === 0) {
         return loaded;
       }
     }
 
+    const expectedAfterLoad = this.controlActionSeq;
     this.stopTimer();
     await this.flushPendingRefreshAsync();
+    if (this.controlActionSeq !== expectedAfterLoad) {
+      return this.buildSessionState('play', []);
+    }
+
     this.currentStepIndex = 0;
     this.playing = true;
     this.startTimer();
@@ -387,9 +409,13 @@ export class InteractiveReplayController {
   }
 
   async seek(targetStepIndex: number): Promise<ReplaySessionState> {
+    const actionSeq = ++this.controlActionSeq;
     this.stopTimer();
     this.playing = false;
     await this.flushPendingRefreshAsync();
+    if (this.controlActionSeq !== actionSeq) {
+      return this.buildSessionState('seek', []);
+    }
 
     if (this.cachedFrames.length === 0) {
       return this.buildSessionState('seek', []);
@@ -406,9 +432,13 @@ export class InteractiveReplayController {
   }
 
   async step(delta: number): Promise<ReplaySessionState> {
+    const actionSeq = ++this.controlActionSeq;
     this.stopTimer();
     this.playing = false;
     await this.flushPendingRefreshAsync();
+    if (this.controlActionSeq !== actionSeq) {
+      return this.buildSessionState('step', []);
+    }
 
     if (this.cachedFrames.length === 0) {
       return this.buildSessionState('step', []);
@@ -553,16 +583,41 @@ export class InteractiveReplayController {
 
   syncLiveMonitorConfig(nextLiveConfig: MonitorConfig): void {
     if (!this.loadedTradeDate) return;
-    const effectiveParams = this.customParams ?? extractReplayParams(nextLiveConfig);
     if (
       this.customParams &&
       areReplayParamsEqual(this.customParams, extractReplayParams(nextLiveConfig))
     ) {
       this.customParams = null;
     }
+    if (this.playing) {
+      this.pendingRefresh = true;
+      return;
+    }
+    const effectiveParams = this.customParams ?? extractReplayParams(nextLiveConfig);
     const tradeDate = this.loadedTradeDate;
     const gen = ++this.computeGeneration;
     void this.safeRecomputeCurrentDateAsync(tradeDate, effectiveParams, nextLiveConfig, gen, false)
+      .then((applied) => {
+        if (applied) {
+          this.emitState('recompute', []);
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** 插件安装、启停、配置或重载变更后通知复盘会话刷新（播放中延后至暂停时生效） */
+  syncPluginsChanged(): void {
+    if (!this.loadedTradeDate) return;
+    if (this.playing) {
+      this.pendingRefresh = true;
+      return;
+    }
+    this.pendingRefresh = false;
+    const tradeDate = this.loadedTradeDate;
+    const liveConfig = this.getLiveMonitorConfig();
+    const effectiveParams = this.getEffectiveParams();
+    const gen = ++this.computeGeneration;
+    void this.safeRecomputeCurrentDateAsync(tradeDate, effectiveParams, liveConfig, gen, false)
       .then((applied) => {
         if (applied) {
           this.emitState('recompute', []);
@@ -616,6 +671,7 @@ export class InteractiveReplayController {
   }
 
   dispose(): void {
+    this.controlActionSeq += 1;
     this.computeGeneration += 1;
     this.stopTimer();
     this.playing = false;

@@ -81,8 +81,13 @@ export function resolveHudAlertPresentation(
     const pluginName = activeAlert.pluginMeta?.pluginName?.trim() || '插件扩展';
     return {
       pulseClass:
-        tone === 'up' ? 'pulse-threshold-up' : tone === 'down' ? 'pulse-threshold-down' : 'pulse-threshold-up',
-      bannerClass: tone === 'down' ? 'threshold-down' : 'threshold-up',
+        tone === 'up'
+          ? 'pulse-threshold-up'
+          : tone === 'down'
+            ? 'pulse-threshold-down'
+            : 'pulse-plugin-neutral',
+      bannerClass:
+        tone === 'up' ? 'threshold-up' : tone === 'down' ? 'threshold-down' : 'plugin-neutral',
       summaryText: `${prefix}[${pluginName}] ${tag} · ${activeAlert.message}`,
     };
   }
@@ -312,6 +317,16 @@ export function HudContent({
                 <span className={`badge badge-compact badge-${volBadge.tone}`}>
                   {volBadge.label}
                 </span>
+                {selectHudPluginBadges(pluginBadges, MARKET_TOTAL_SYMBOL).map((pb, idx) => (
+                  <span
+                    key={`mt-min-${pb.pluginId}-${idx}`}
+                    className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                    style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                    title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                  >
+                    {pb.text}
+                  </span>
+                ))}
               </div>
             </div>
 
@@ -544,6 +559,16 @@ export function HudContent({
                 </span>
               )}
               <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
+              {selectHudPluginBadges(pluginBadges, MARKET_TOTAL_SYMBOL).map((pb, idx) => (
+                <span
+                  key={`mt-std-${pb.pluginId}-${idx}`}
+                  className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                  style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                  title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                >
+                  {pb.text}
+                </span>
+              ))}
             </div>
           </div>
 
@@ -604,6 +629,16 @@ export function HudContent({
                     >
                       {statusBadge.label}
                     </span>
+                    {selectHudPluginBadges(pluginBadges, item.symbol).map((pb, idx) => (
+                      <span
+                        key={`idx-${pb.pluginId}-${idx}`}
+                        className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                        style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                        title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                      >
+                        {pb.text}
+                      </span>
+                    ))}
                   </div>
                 );
               })}

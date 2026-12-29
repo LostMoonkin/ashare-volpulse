@@ -57,6 +57,7 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
       const res = await host.commitImport(previewToken, options);
       if (res.ok) {
         void runtime.scheduler?.refreshNow().catch(() => {});
+        runtime.interactiveReplayController?.syncPluginsChanged();
       }
       return res;
     }
@@ -69,6 +70,7 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
       const host = requireHost();
       const snap = await host.setPluginEnabled(safeId, Boolean(enabled));
       void runtime.scheduler?.refreshNow().catch(() => {});
+      runtime.interactiveReplayController?.syncPluginsChanged();
       return snap;
     }
   );
@@ -77,7 +79,9 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
     IPC_CHANNELS.PLUGIN_SET_REPLAY_ENABLED,
     (_event, pluginId: string, replayEnabled: boolean): PluginManagerSnapshot => {
       const safeId = assertValidPluginId(pluginId);
-      return requireHost().setPluginReplayEnabled(safeId, Boolean(replayEnabled));
+      const snap = requireHost().setPluginReplayEnabled(safeId, Boolean(replayEnabled));
+      runtime.interactiveReplayController?.syncPluginsChanged();
+      return snap;
     }
   );
 
@@ -88,6 +92,7 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
       const host = requireHost();
       const snap = await host.savePluginConfig(safeId, config);
       void runtime.scheduler?.refreshNow().catch(() => {});
+      runtime.interactiveReplayController?.syncPluginsChanged();
       return snap;
     }
   );
@@ -122,6 +127,7 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
       const host = requireHost();
       const snap = await host.reloadPlugin(safeId);
       void runtime.scheduler?.refreshNow().catch(() => {});
+      runtime.interactiveReplayController?.syncPluginsChanged();
       return snap;
     }
   );
@@ -140,6 +146,7 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
       const host = requireHost();
       const snap = await host.uninstallPlugin(safeId, Boolean(removeDataDir));
       void runtime.scheduler?.refreshNow().catch(() => {});
+      runtime.interactiveReplayController?.syncPluginsChanged();
       return snap;
     }
   );

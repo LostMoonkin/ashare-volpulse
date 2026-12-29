@@ -99,11 +99,21 @@ export function buildThresholdRuleKey(
   return `${normalizedSymbol}:${ruleType}:${formatRuleKeyNumber(thresholdDisplayValue, maxDecimals)}`;
 }
 
-/** 判断告警事件是否属于阈值提醒 */
+const THRESHOLD_ALERT_EVENT_TYPES = new Set<ThresholdAlertRuleType>([
+  'MARKET_MILESTONE',
+  'MARKET_PREDICT_ABOVE',
+  'MARKET_PREDICT_BELOW',
+  'PRICE_ABOVE',
+  'PRICE_BELOW',
+  'CHANGE_PCT_ABOVE',
+  'CHANGE_PCT_BELOW',
+]);
+
+/** 判断告警事件是否属于阈值提醒（显式白名单，确保 PLUGIN_SIGNAL / VOLUME_SLOPE 均返回 false） */
 export function isThresholdAlertEventType(
   eventType: AlertEventType | null | undefined
 ): eventType is ThresholdAlertRuleType {
-  return Boolean(eventType && eventType !== 'VOLUME_SLOPE');
+  return Boolean(eventType && THRESHOLD_ALERT_EVENT_TYPES.has(eventType as ThresholdAlertRuleType));
 }
 
 /** 解析任意告警事件的视觉方向（用于 HUD 呼吸高亮与徽章色调） */

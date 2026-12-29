@@ -24,7 +24,7 @@ import type {
   ReplaySessionState,
   SlopeWindowOption,
 } from '../../../shared/types';
-import { playAlertSound } from '../audio/alertSound';
+import { playAlertSound, type AlertSoundTarget } from '../audio/alertSound';
 import {
   extractAlertBaselineTag,
   formatBaselineCopy,
@@ -70,6 +70,23 @@ function parseFiniteOrFallback(raw: string, fallback: number): number {
   if (!trimmed) return fallback;
   const num = Number(trimmed);
   return Number.isFinite(num) ? num : fallback;
+}
+
+/** 仅在「动态播放推进」且未开启回放静音、且该帧新触发告警时解析发声目标（兼容急缩放与 PLUGIN_SIGNAL） */
+export function resolveReplaySoundTarget(
+  state: Pick<ReplaySessionState, 'triggerReason' | 'newlyTriggeredAlerts'>,
+  selectedSymbol: string,
+  replayMuted: boolean
+): AlertSoundTarget | null {
+  if (replayMuted) return null;
+  if (state.triggerReason !== 'play') return null;
+  if (state.newlyTriggeredAlerts.length === 0) return null;
+  const preferred = state.newlyTriggeredAlerts.find((ev) => ev.symbol === selectedSymbol);
+  const chosen = preferred ?? state.newlyTriggeredAlerts[0];
+  if (chosen.eventType === 'PLUGIN_SIGNAL') {
+    return chosen;
+  }
+  return chosen.direction ?? null;
 }
 
 /** 仅在「动态播放推进」且未开启回放静音、且该帧新触发告警时发声；全天直达/Seek/单步均不发声 */
@@ -249,6 +266,7 @@ export function ReplayConsoleContent({
   onUpdateReplayPlugins,
 }: ReplayConsoleContentProps) {
   const [pluginsPanelOpen, setPluginsPanelOpen] = useState<boolean>(false);
+  const [pluginInputDrafts, setPluginInputDrafts] = useState<Record<string, string>>({});
   const market = replayState?.marketState ?? null;
   const replayPlugins = replayState?.replayPlugins ?? null;
   const availableDates = replayState?.availableDates ?? [];
@@ -424,17 +442,36 @@ export function ReplayConsoleContent({
 
         {flashAlert && (
           <div
-            className={`replay-flash-banner ${flashAlert.direction === 'SURGE' ? 'surge' : 'shrink'}`}
+            className={`replay-flash-banner ${
+              flashAlert.eventType === 'PLUGIN_SIGNAL'
+                ? flashAlert.pluginMeta?.tone === 'down'
+                  ? 'threshold-down'
+                  : flashAlert.pluginMeta?.tone === 'up'
+                    ? 'threshold-up'
+                    : 'plugin-neutral'
+                : flashAlert.direction === 'SURGE'
+                  ? 'surge'
+                  : 'shrink'
+            }`}
           >
-            <span>
-              <strong>{flashAlert.name}</strong> ({formatClockTime(flashAlert.createdAt)} ·{' '}
-              {flashAlert.direction === 'SURGE' ? '急放量' : '急缩量'}
-              {flashBaselineTag ? ` · ${flashBaselineTag}` : ''})
-              {typeof flashAlert.windowMultiple === 'number' &&
-              typeof flashAlert.slope === 'number'
-                ? ` ${flashAlert.windowMultiple.toFixed(2)}x · 斜率 ${formatSignedPct(flashAlert.slope, 2)}/分`
-                : ` ${flashAlert.message}`}
-            </span>
+            {flashAlert.eventType === 'PLUGIN_SIGNAL' ? (
+              <span>
+                <strong>{flashAlert.name}</strong> (
+                {flashAlert.minuteIndex === -1 ? '09:25' : formatClockTime(flashAlert.createdAt)} ·{' '}
+                [{flashAlert.pluginMeta?.pluginName ?? '插件'}]{' '}
+                {flashAlert.pluginMeta?.tag ?? '插件信号'}) {flashAlert.message}
+              </span>
+            ) : (
+              <span>
+                <strong>{flashAlert.name}</strong> ({formatClockTime(flashAlert.createdAt)} ·{' '}
+                {flashAlert.direction === 'SURGE' ? '急放量' : '急缩量'}
+                {flashBaselineTag ? ` · ${flashBaselineTag}` : ''})
+                {typeof flashAlert.windowMultiple === 'number' &&
+                typeof flashAlert.slope === 'number'
+                  ? ` ${flashAlert.windowMultiple.toFixed(2)}x · 斜率 ${formatSignedPct(flashAlert.slope, 2)}/分`
+                  : ` ${flashAlert.message}`}
+              </span>
+            )}
           </div>
         )}
 
@@ -939,16 +976,29 @@ export function ReplayConsoleContent({
                   <span className="badge badge-compact badge-warn">已调参（可应用到实盘）</span>
                 )}
               </span>
-              <div style={{ display: 'flex', gap: '6px' }}>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                 {replayPlugins.isCustomConfig && onUpdateReplayPlugins && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busy}
-                    onClick={() => onUpdateReplayPlugins({ resetConfigOverrides: true })}
-                  >
-                    重置插件参数
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => {
+                        setPluginInputDrafts({});
+                        onUpdateReplayPlugins({ resetConfigOverrides: true });
+                      }}
+                    >
+                      重置插件参数
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-accent"
+                      disabled={busy}
+                      onClick={onApplyParamsToLive}
+                    >
+                      应用插件参数到实盘
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -980,6 +1030,13 @@ export function ReplayConsoleContent({
                   const globalFields = (plugin.configSchema?.global ?? []).filter(
                     (f) => f.type !== 'secret'
                   );
+                  const perSymbolFields = (plugin.configSchema?.perSymbol ?? []).filter(
+                    (f) => f.type !== 'secret'
+                  );
+                  const currentSymbolCfg =
+                    selectedSymbol !== MARKET_TOTAL_SYMBOL
+                      ? (currentCfg.perSymbol[selectedSymbol] ?? {})
+                      : {};
 
                   const togglePlugin = (nextChecked: boolean) => {
                     if (!onUpdateReplayPlugins) return;
@@ -999,6 +1056,155 @@ export function ReplayConsoleContent({
                         },
                       },
                     });
+                  };
+
+                  const updatePerSymbolField = (
+                    sym: string,
+                    key: string,
+                    value: number | boolean | string | null
+                  ) => {
+                    if (!onUpdateReplayPlugins) return;
+                    onUpdateReplayPlugins({
+                      configOverrides: {
+                        [plugin.id]: {
+                          global: currentCfg.global,
+                          perSymbol: {
+                            ...currentCfg.perSymbol,
+                            [sym]: {
+                              ...(currentCfg.perSymbol[sym] ?? {}),
+                              [key]: value,
+                            },
+                          },
+                        },
+                      },
+                    });
+                  };
+
+                  const renderReplayField = (
+                    field: (typeof globalFields)[number],
+                    draftKey: string,
+                    val: number | boolean | string | null | undefined,
+                    onCommit: (nextVal: number | boolean | string | null) => void
+                  ) => {
+                    if (field.type === 'boolean') {
+                      return (
+                        <label
+                          key={draftKey}
+                          style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(val)}
+                            disabled={busy}
+                            onChange={(e) => onCommit(e.target.checked)}
+                          />
+                          <span>{field.label}</span>
+                        </label>
+                      );
+                    }
+                    if (field.type === 'select') {
+                      return (
+                        <label
+                          key={draftKey}
+                          style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                        >
+                          <span>{field.label}</span>
+                          <select
+                            className="input-sm"
+                            value={String(val ?? field.default)}
+                            disabled={busy}
+                            onChange={(e) => onCommit(e.target.value)}
+                          >
+                            {field.options.map((o) => (
+                              <option key={o.value} value={o.value}>
+                                {o.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      );
+                    }
+                    if (field.type === 'number') {
+                      const shown =
+                        draftKey in pluginInputDrafts
+                          ? pluginInputDrafts[draftKey]
+                          : val === null || val === undefined
+                            ? ''
+                            : String(val);
+                      const commitNumeric = () => {
+                        const raw = (pluginInputDrafts[draftKey] ?? shown).trim();
+                        setPluginInputDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next[draftKey];
+                          return next;
+                        });
+                        if (!raw) {
+                          if (field.nullable) onCommit(null);
+                          return;
+                        }
+                        const parsed = Number(raw);
+                        if (Number.isFinite(parsed) && parsed !== val) {
+                          onCommit(parsed);
+                        }
+                      };
+                      return (
+                        <label
+                          key={draftKey}
+                          style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                        >
+                          <span>{field.label}</span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            className="input-sm"
+                            style={{ width: '76px' }}
+                            value={shown}
+                            placeholder={field.nullable ? '留空' : undefined}
+                            onChange={(e) =>
+                              setPluginInputDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                            }
+                            onBlur={commitNumeric}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') commitNumeric();
+                            }}
+                          />
+                        </label>
+                      );
+                    }
+                    const shownText =
+                      draftKey in pluginInputDrafts ? pluginInputDrafts[draftKey] : String(val ?? '');
+                    const commitText = () => {
+                      const nextText = pluginInputDrafts[draftKey] ?? shownText;
+                      setPluginInputDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next[draftKey];
+                        return next;
+                      });
+                      if (nextText !== String(val ?? '')) {
+                        onCommit(nextText);
+                      }
+                    };
+                    return (
+                      <label
+                        key={draftKey}
+                        style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
+                      >
+                        <span>{field.label}</span>
+                        <input
+                          type="text"
+                          className="input-sm"
+                          style={{ width: '120px' }}
+                          value={shownText}
+                          onChange={(e) =>
+                            setPluginInputDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                          }
+                          onBlur={commitText}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitText();
+                          }}
+                        />
+                      </label>
+                    );
                   };
 
                   return (
@@ -1050,96 +1256,44 @@ export function ReplayConsoleContent({
                             borderTop: '1px dashed var(--border-subtle)',
                           }}
                         >
-                          {globalFields.map((field) => {
-                            const val = currentCfg.global[field.key] ?? field.default;
-                            if (field.type === 'boolean') {
-                              return (
-                                <label
-                                  key={field.key}
-                                  style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(val)}
-                                    disabled={busy}
-                                    onChange={(e) => updateGlobalField(field.key, e.target.checked)}
-                                  />
-                                  <span>{field.label}</span>
-                                </label>
-                              );
-                            }
-                            if (field.type === 'select') {
-                              return (
-                                <label
-                                  key={field.key}
-                                  style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
-                                >
-                                  <span>{field.label}</span>
-                                  <select
-                                    className="input-sm"
-                                    value={String(val ?? field.default)}
-                                    disabled={busy}
-                                    onChange={(e) => updateGlobalField(field.key, e.target.value)}
-                                  >
-                                    {field.options.map((o) => (
-                                      <option key={o.value} value={o.value}>
-                                        {o.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
-                              );
-                            }
-                            if (field.type === 'number') {
-                              return (
-                                <label
-                                  key={field.key}
-                                  style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
-                                >
-                                  <span>{field.label}</span>
-                                  <input
-                                    type="number"
-                                    className="input-sm"
-                                    style={{ width: '76px' }}
-                                    value={val === null ? '' : String(val)}
-                                    min={field.min}
-                                    max={field.max}
-                                    step={field.step ?? 'any'}
-                                    disabled={busy}
-                                    onChange={(e) => {
-                                      const raw = e.target.value.trim();
-                                      if (!raw) {
-                                        if (field.nullable) updateGlobalField(field.key, null);
-                                        return;
-                                      }
-                                      const parsed = Number(raw);
-                                      if (Number.isFinite(parsed)) {
-                                        updateGlobalField(field.key, parsed);
-                                      }
-                                    }}
-                                  />
-                                </label>
-                              );
-                            }
-                            return (
-                              <label
-                                key={field.key}
-                                style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}
-                              >
-                                <span>{field.label}</span>
-                                <input
-                                  type="text"
-                                  className="input-sm"
-                                  style={{ width: '120px' }}
-                                  value={String(val ?? '')}
-                                  disabled={busy}
-                                  onChange={(e) => updateGlobalField(field.key, e.target.value)}
-                                />
-                              </label>
-                            );
-                          })}
+                          {globalFields.map((field) =>
+                            renderReplayField(
+                              field,
+                              `${plugin.id}:global:${field.key}`,
+                              currentCfg.global[field.key] ?? field.default,
+                              (nextVal) => updateGlobalField(field.key, nextVal)
+                            )
+                          )}
                         </div>
                       )}
+
+                      {checked &&
+                        perSymbolFields.length > 0 &&
+                        selectedSymbol !== MARKET_TOTAL_SYMBOL && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              alignItems: 'center',
+                              gap: '10px',
+                              marginTop: '8px',
+                              paddingTop: '8px',
+                              borderTop: '1px dashed var(--border-subtle)',
+                            }}
+                          >
+                            <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                              当前标的（{displayName}）：
+                            </span>
+                            {perSymbolFields.map((field) =>
+                              renderReplayField(
+                                field,
+                                `${plugin.id}:sym:${selectedSymbol}:${field.key}`,
+                                currentSymbolCfg[field.key] ?? field.default,
+                                (nextVal) => updatePerSymbolField(selectedSymbol, field.key, nextVal)
+                              )
+                            )}
+                          </div>
+                        )}
                     </div>
                   );
                 })}
@@ -1391,13 +1545,13 @@ export function ReplayConsolePanel({
         return;
       }
 
-      const soundDir = resolveReplaySoundDirection(
+      const soundTarget = resolveReplaySoundTarget(
         next,
         selectedSymbolRef.current,
         replayMutedRef.current
       );
-      if (soundDir) {
-        void playAlertSound(soundDir, false);
+      if (soundTarget) {
+        void playAlertSound(soundTarget, false);
       }
 
       if (next.newlyTriggeredAlerts.length > 0) {

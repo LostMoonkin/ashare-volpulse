@@ -133,6 +133,7 @@ export class PollingScheduler {
     barsDirty: boolean;
   } | null = null;
   private lastPluginBarsSyncedDate: string | null = null;
+  private lastPluginSyncedSymbolsSignature = '';
   private latestPluginOverlays: LivePluginOverlaysPayload | null = null;
   private latestPluginBadges: LivePluginBadgesPayload | null = null;
 
@@ -632,6 +633,12 @@ export class PollingScheduler {
     if (displayDateChanged) {
       this.stateBuilder.resetAlertContextForDate(displayDate);
     }
+
+    // 跨日或基线日切换时重置插件分时同步状态与旧日叠加层/胶囊缓存
+    this.lastPluginBarsSyncedDate = null;
+    this.lastPluginSyncedSymbolsSignature = '';
+    this.latestPluginOverlays = null;
+    this.latestPluginBadges = null;
   }
 
   private buildStoppedFallbackState(): MarketDashboardState {
@@ -762,10 +769,17 @@ export class PollingScheduler {
   ): void {
     if (!this.pluginHost || this.stopped) return;
     if (this.pluginHost.getActiveLivePluginIds().length === 0) {
-      if (
+      const hasCachedOverlays = Boolean(
         this.latestPluginOverlays &&
-        Object.keys(this.latestPluginOverlays.bySymbol).length > 0
-      ) {
+          (Object.keys(this.latestPluginOverlays.bySymbol).length > 0 ||
+            this.latestPluginOverlays.stale)
+      );
+      const hasCachedBadges = Boolean(
+        this.latestPluginBadges &&
+          (Object.keys(this.latestPluginBadges.bySymbol).length > 0 ||
+            this.latestPluginBadges.stale)
+      );
+      if (hasCachedOverlays || hasCachedBadges) {
         const emptyOverlays: LivePluginOverlaysPayload = {
           tradeDate: state.status.tradeDate,
           asOfTimestampMs: nowMs,
@@ -798,14 +812,18 @@ export class PollingScheduler {
     }
 
     this.pluginEvalInFlight = true;
-    void this.runPluginEvalFrame(state, watchlistItems, nowMs, barsDirty).finally(() => {
-      this.pluginEvalInFlight = false;
-      if (this.pendingPluginEval && !this.stopped) {
-        const next = this.pendingPluginEval;
-        this.pendingPluginEval = null;
-        this.enqueueNonBlockingPluginEval(next.state, next.watchlistItems, next.nowMs, next.barsDirty);
-      }
-    });
+    void this.runPluginEvalFrame(state, watchlistItems, nowMs, barsDirty)
+      .catch(() => {
+        // 防御性吞掉意外未捕获异常，绝不影响主看盘定时轮询
+      })
+      .finally(() => {
+        this.pluginEvalInFlight = false;
+        if (this.pendingPluginEval && !this.stopped) {
+          const next = this.pendingPluginEval;
+          this.pendingPluginEval = null;
+          this.enqueueNonBlockingPluginEval(next.state, next.watchlistItems, next.nowMs, next.barsDirty);
+        }
+      });
   }
 
   private buildPluginSyncBarsPayload(state: MarketDashboardState): WorkerSyncBarsPayload {
@@ -919,15 +937,35 @@ export class PollingScheduler {
     if (!this.pluginHost || this.stopped) return;
 
     const tradeDate = state.status.tradeDate;
-    if (barsDirty || this.lastPluginBarsSyncedDate !== tradeDate) {
+    const symbolsSig = [
+      `MT:${state.marketTotal.todaySeries.length}:${state.marketTotal.prevSeries.length}`,
+      ...state.indices.map((i) => `${i.symbol}:${i.todaySeries.length}:${i.prevSeries.length}`),
+      ...state.watchlist.map((w) => `${w.symbol}:${w.todaySeries.length}:${w.prevSeries.length}`),
+    ].join('|');
+    if (
+      barsDirty ||
+      this.lastPluginBarsSyncedDate !== tradeDate ||
+      symbolsSig !== this.lastPluginSyncedSymbolsSignature
+    ) {
       this.pluginHost.syncBars(this.buildPluginSyncBarsPayload(state));
       this.lastPluginBarsSyncedDate = tradeDate;
+      this.lastPluginSyncedSymbolsSignature = symbolsSig;
     }
     this.pluginHost.updateMarketSummary(mapDashboardToPluginMarketSummary(state));
 
     const frame = this.buildWorkerLiveFrame(state, nowMs);
     const evalRes = await this.pluginHost.evaluateLiveFrame(frame);
     if (this.stopped) return;
+
+    // 将跨插件全局截断告警（12 条曲线 / 3 个胶囊）写入插件日志避免静默丢失
+    if (evalRes.warnings.length > 0) {
+      const globalTruncationWarnings = evalRes.warnings.filter(
+        (w) => w.includes('全局上限') || w.includes('跨插件')
+      );
+      if (globalTruncationWarnings.length > 0) {
+        this.pluginHost.recordCrossPluginWarnings(globalTruncationWarnings);
+      }
+    }
 
     // 超时或子进程重启期间：保留上一帧叠加层与胶囊，显式标为 stale: true
     if (evalRes.timedOut || evalRes.stale) {
@@ -1010,6 +1048,16 @@ export class PollingScheduler {
 
         const gateDecision = this.pluginHost.signalGate.evaluate(sig, nowMs);
         if (!gateDecision.allowed) {
+          if (
+            gateDecision.reason &&
+            (gateDecision.reason.includes('限流') || gateDecision.reason.includes('上限'))
+          ) {
+            this.pluginHost.recordHostWarning(
+              sig.pluginId,
+              `信号 ${sig.symbol}/${sig.signalKey} 被宿主门控拦截：${gateDecision.reason}`,
+              'LIVE'
+            );
+          }
           continue;
         }
 
