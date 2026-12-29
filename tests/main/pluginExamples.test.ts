@@ -251,4 +251,203 @@ describe('Official example plugins E2E (including feishu onAlert webhook & compi
     // 日志与快照中绝不泄露明文 Webhook URL
     expect(JSON.stringify(host.getLogs('community.feishu-webhook'))).not.toContain('secret-token-xyz');
   });
+
+  it('imports and executes market-auction-pulse.js (09:25 auction + marginal MA + index quadrant) and lifecycle-schedule-report.cjs (CJS lifecycle)', async () => {
+    const root = makeTempDir('volpulse-examples-extra-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const workerEntry = fs.existsSync(COMPILED_WORKER_ENTRY)
+      ? COMPILED_WORKER_ENTRY
+      : SOURCE_WORKER_ENTRY;
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: workerEntry,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+    hostsToDispose.push(host);
+
+    const auctionFile = path.resolve(process.cwd(), 'examples/plugins/market-auction-pulse.js');
+    const cjsReportFile = path.resolve(
+      process.cwd(),
+      'examples/plugins/lifecycle-schedule-report.cjs'
+    );
+
+    const p3 = host.previewImportFile(auctionFile);
+    expect(p3.staticMeta.id).toBe('community.market-auction-pulse');
+    const c3 = await host.commitImport(p3.previewToken);
+    expect(c3.ok).toBe(true);
+
+    const p4 = host.previewImportFile(cjsReportFile);
+    expect(p4.staticMeta.id).toBe('community.lifecycle-schedule-report');
+    expect(p4.staticMeta.detectedFormat).toBe('cjs');
+    const c4 = await host.commitImport(p4.previewToken);
+    expect(c4.ok).toBe(true);
+    expect(c4.plugin?.moduleFormat).toBe('cjs');
+
+    // 1. 09:25 集合竞价帧：两市与上证均达到 1.5x >= 1.3x -> 触发 oncePerDay 竞价信号与两市胶囊
+    const auctionEval = await host.evaluateLiveFrame({
+      phase: 'OPEN_AUCTION',
+      isContinuousTrading: false,
+      stale: false,
+      tradeDate: '2026-12-25',
+      prevTradeDate: '2026-12-24',
+      minuteIndex: null,
+      slotIndex: 0,
+      elapsedSeconds: 60,
+      timestampMs: 1798161900000,
+      marketTotal: {
+        name: '沪深两市',
+        cumTurnoverCny: 150e8,
+        shTurnoverCny: 70e8,
+        szTurnoverCny: 80e8,
+        auctionTurnoverCny: 150e8,
+        prevAuctionTurnoverCny: 100e8,
+        prevFullDayTurnoverCny: 12000e8,
+        metrics: null,
+        degraded: false,
+      },
+      indices: [
+        {
+          symbol: '000001.SH',
+          name: '上证指数',
+          isIndex: true,
+          quote: {
+            price: 3420,
+            prevClose: 3400,
+            open: 3420,
+            high: 3420,
+            low: 3420,
+            changeAmt: 20,
+            changePct: 0.59,
+            volumeShares: 1000,
+            turnoverCny: 70e8,
+            tradeDate: '2026-12-25',
+            timestampMs: 1798161900000,
+          },
+          metrics: null,
+          degraded: false,
+          auctionTurnoverCny: 70e8,
+          prevAuctionTurnoverCny: 45e8,
+          prevFullDayTurnoverCny: 5000e8,
+        },
+      ],
+      watchlist: [],
+    });
+
+    expect(auctionEval.timedOut).toBe(false);
+    expect(auctionEval.signals.some((s) => s.symbol === 'MARKET_TOTAL' && s.oncePerDay)).toBe(true);
+    const shSig = auctionEval.signals.find((s) => s.symbol === '000001.SH');
+    expect(shSig?.chartMarker?.price).toBe(3420);
+    expect(auctionEval.badgesBySymbol.MARKET_TOTAL?.[0]?.text).toContain('1.50x');
+
+    // 2. 连续交易帧：验证副图两市边际量比均线叠加与指数四象限胶囊
+    const todayMtBars = Array.from({ length: 6 }, (_, i) => ({
+      minuteIndex: i,
+      minuteLabel: `09:${30 + i}`,
+      cumTurnoverCny: (i + 1) * 150e8,
+      barTurnoverCny: 150e8,
+    }));
+    const prevMtBars = Array.from({ length: 6 }, (_, i) => ({
+      minuteIndex: i,
+      minuteLabel: `09:${30 + i}`,
+      cumTurnoverCny: (i + 1) * 100e8,
+      barTurnoverCny: 100e8,
+    }));
+    host.syncBars({
+      tradeDate: '2026-12-25',
+      prevTradeDate: '2026-12-24',
+      bySymbol: {},
+      marketTotal: {
+        todaySeries: todayMtBars,
+        prevSeries: prevMtBars,
+        auctionTurnoverCny: 150e8,
+        prevAuctionTurnoverCny: 100e8,
+        prevFullDayTurnoverCny: 12000e8,
+      },
+    });
+    const intradayEval = await host.evaluateLiveFrame({
+      phase: 'MORNING_SESSION',
+      isContinuousTrading: true,
+      stale: false,
+      tradeDate: '2026-12-25',
+      prevTradeDate: '2026-12-24',
+      minuteIndex: 5,
+      slotIndex: 6,
+      elapsedSeconds: 30,
+      timestampMs: 1798162530000,
+      marketTotal: {
+        name: '沪深两市',
+        cumTurnoverCny: 900e8,
+        shTurnoverCny: 420e8,
+        szTurnoverCny: 480e8,
+        auctionTurnoverCny: 150e8,
+        prevAuctionTurnoverCny: 100e8,
+        prevFullDayTurnoverCny: 12000e8,
+        metrics: null,
+        degraded: false,
+      },
+      indices: [
+        {
+          symbol: '000001.SH',
+          name: '上证指数',
+          isIndex: true,
+          quote: {
+            price: 3450,
+            prevClose: 3400,
+            open: 3420,
+            high: 3455,
+            low: 3418,
+            changeAmt: 50,
+            changePct: 1.47,
+            volumeShares: 10000,
+            turnoverCny: 420e8,
+            tradeDate: '2026-12-25',
+            timestampMs: 1798162530000,
+          },
+          metrics: {
+            minuteIndex: 5,
+            elapsedSeconds: 30,
+            todayCumTurnoverCny: 420e8,
+            baselineAlignedCumTurnoverCny: 300e8,
+            cumDiffCny: 120e8,
+            cumRatio: 1.4,
+            cumRatioPct: 40,
+            predictedFullDayTurnoverCny: 6000e8,
+            volumeState: 'EXPANDING',
+            slope: 4.2,
+            windowMultiple: 1.6,
+            windowDeviationPct: 60,
+            slopeWindow: 5,
+          },
+          degraded: false,
+          auctionTurnoverCny: 70e8,
+          prevAuctionTurnoverCny: 45e8,
+          prevFullDayTurnoverCny: 5000e8,
+        },
+      ],
+      watchlist: [],
+    });
+
+    expect(intradayEval.overlaysBySymbol.MARKET_TOTAL?.lines[0]?.id).toBe('mt_marginal_ma');
+    expect(intradayEval.badgesBySymbol['000001.SH']?.[0]?.text).toBe('放量涨');
+
+    // 3. 验证 CJS 插件生命周期日志（onInit / onDayStart / onConfigChange / onDispose）
+    await host.savePluginConfig('community.lifecycle-schedule-report', {
+      global: { reportPrefix: 'daily', writeJsonl: true, onlyContinuousTrading: true },
+      perSymbol: {},
+    });
+    await host.setPluginEnabled('community.lifecycle-schedule-report', false);
+    const cjsLogs = host.getLogs('community.lifecycle-schedule-report').map((l) => l.message);
+    expect(cjsLogs.some((m) => m.includes('定时简报插件已初始化'))).toBe(true);
+    expect(cjsLogs.some((m) => m.includes('进入交易日 2026-12-25'))).toBe(true);
+    expect(cjsLogs.some((m) => m.includes('配置已热更新'))).toBe(true);
+    expect(cjsLogs.some((m) => m.includes('定时简报插件已停用'))).toBe(true);
+  });
 });
