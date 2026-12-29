@@ -222,7 +222,14 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
     symbol: string;
     symbolRotate?: number;
     itemStyle: { color: string; borderColor: string; borderWidth: number };
-    label: { show: boolean; formatter: string; position: string; color: string; fontSize: number; fontWeight: number };
+    label: {
+      show: boolean;
+      formatter: () => string;
+      position: string;
+      color: string;
+      fontSize: number;
+      fontWeight: number;
+    };
     meta: ChartPluginMarker;
   }> = [];
   const marginalPluginMarkers: typeof pricePluginMarkers = [];
@@ -238,6 +245,7 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
       continue;
     }
     const symInfo = mapMarkerSymbol(marker.shape);
+    const labelText = marker.label;
     const point = {
       value: [marker.slotIndex, resolvedVal] as [number, number],
       symbol: symInfo.symbol,
@@ -245,7 +253,7 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
       itemStyle: { color: marker.color, borderColor: '#ffffff', borderWidth: 1 },
       label: {
         show: true,
-        formatter: marker.label,
+        formatter: () => labelText,
         position: marker.shape === 'triangleDown' ? 'bottom' : 'top',
         color: marker.color,
         fontSize: 10,
@@ -262,33 +270,39 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
 
   const priceAxisPluginMarkLines = activePluginPriceLines
     .filter((pl) => pl.axis === 'price')
-    .map((pl) => ({
-      yAxis: pl.value,
-      name: pl.label,
-      lineStyle: { color: pl.color, type: mapLineStyle(pl.style), width: 1 },
-      label: {
-        show: true,
-        position: 'insideEndTop' as const,
-        formatter: `${pl.label}`,
-        color: pl.color,
-        fontSize: 10,
-      },
-    }));
+    .map((pl) => {
+      const labelText = pl.label;
+      return {
+        yAxis: pl.value,
+        name: pl.label,
+        lineStyle: { color: pl.color, type: mapLineStyle(pl.style), width: 1 },
+        label: {
+          show: true,
+          position: 'insideEndTop' as const,
+          formatter: () => labelText,
+          color: pl.color,
+          fontSize: 10,
+        },
+      };
+    });
 
   const marginalAxisPluginMarkLines = activePluginPriceLines
     .filter((pl) => pl.axis === 'marginal')
-    .map((pl) => ({
-      yAxis: pl.value,
-      name: pl.label,
-      lineStyle: { color: pl.color, type: mapLineStyle(pl.style), width: 1 },
-      label: {
-        show: true,
-        position: 'insideEndTop' as const,
-        formatter: `${pl.label}`,
-        color: pl.color,
-        fontSize: 10,
-      },
-    }));
+    .map((pl) => {
+      const labelText = pl.label;
+      return {
+        yAxis: pl.value,
+        name: pl.label,
+        lineStyle: { color: pl.color, type: mapLineStyle(pl.style), width: 1 },
+        label: {
+          show: true,
+          position: 'insideEndTop' as const,
+          formatter: () => labelText,
+          color: pl.color,
+          fontSize: 10,
+        },
+      };
+    });
 
   // 关键 X 轴刻度：均匀 5 节点（09:30、10:30、11:30/13:00、14:00、15:00），避免 09:25 与 09:30 紧邻重叠
   const keyTickIndices = new Set([1, 61, LUNCH_DIVIDER_SLOT, 181, 240]);

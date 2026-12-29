@@ -804,5 +804,25 @@ describe('buildEnergyChartDataset', () => {
     expect(dataset.pluginMarkers).toHaveLength(1);
     expect(dataset.pluginMarkers[0].slotIndex).toBe(0);
     expect(dataset.pluginMarkers[0].label).toBe('竞买');
+
+    // 持久化脏库若含非法 CSS 注入色值，必须二次校验并回退安全色板
+    const unsafeDataset = buildEnergyChartDataset({
+      market,
+      symbol: '000001.SH',
+      alerts: [
+        {
+          ...alerts[0],
+          id: 902,
+          pluginMeta: {
+            ...alerts[0].pluginMeta!,
+            chartMarker: {
+              label: '测试',
+              color: 'red;background:url(javascript:alert(1))',
+            },
+          },
+        },
+      ],
+    });
+    expect(unsafeDataset.pluginMarkers[0].color).toBe('#f85149');
   });
 });

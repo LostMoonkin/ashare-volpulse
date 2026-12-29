@@ -290,6 +290,13 @@ export default {
       { date: '2026-11-24', isOpen: true },
       { date: '2026-11-25', isOpen: true },
     ]);
+    db.upsertWatchlistItem({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: null,
+    });
     seedReplayDay(db, '2026-11-24', false);
     seedReplayDay(db, '2026-11-25', false);
 
@@ -381,5 +388,128 @@ export default {
 
     spy.mockRestore();
     controller.dispose();
+  });
+
+  it('prevents duplicate error entries on replay onInit throw, clears disappeared repaintable lines on Seek, and prevents ghost play timer on concurrent pause (P0-5, P1-11)', async () => {
+    const root = makeTempDir('volpulse-replay-p05-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+
+    db.upsertTradingDays([
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    db.upsertWatchlistItem({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: null,
+    });
+    seedReplayDay(db, '2026-11-24', false);
+    seedReplayDay(db, '2026-11-25', true);
+
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+    hostsToDispose.push(host);
+
+    // 1. 回放 onInit 抛错：必须仅产出 1 条报错 stats 且 0 次 evaluate
+    const failInitPath = path.join(root, 'fail-init.js');
+    fs.writeFileSync(
+      failInitPath,
+      `export default {
+        apiVersion: 1,
+        id: 'test.fail-init',
+        name: '初始化异常插件',
+        version: '1.0.0',
+        description: 'fail in replay onInit',
+        supportsReplay: true,
+        onInit(ctx) {
+          if (ctx.isReplay) throw new Error('boom-in-replay-init');
+        },
+        evaluate() {
+          throw new Error('SHOULD_NEVER_RUN_241_FRAMES');
+        }
+      };`,
+      'utf8'
+    );
+    await host.commitImport(host.previewImportFile(failInitPath).previewToken, {
+      enabled: false,
+      replayEnabled: true,
+    });
+
+    // 2. repaintable 曲线在前 10 槽存在，之后停止输出 -> Seek 到槽位 20 时必须清空残留旧线
+    const repaintPath = path.join(root, 'repaint-disappear.js');
+    fs.writeFileSync(
+      repaintPath,
+      `export default {
+        apiVersion: 1,
+        id: 'test.repaint-vanish',
+        name: '动态消失重绘线',
+        version: '1.0.0',
+        description: 'repaint vanish',
+        supportsReplay: true,
+        evaluate(ctx) {
+          if (ctx.slotIndex <= 10) {
+            const arr = new Array(241).fill(null);
+            for (let i = 1; i <= ctx.slotIndex; i++) arr[i] = 1500 + i;
+            return {
+              overlays: {
+                '600519.SH': {
+                  lines: [{ id: 'dyn', name: '动态线', axis: 'price', color: '#f59e0b', repaintable: true, data: arr }]
+                }
+              }
+            };
+          }
+          return { overlays: {} };
+        }
+      };`,
+      'utf8'
+    );
+    await host.commitImport(host.previewImportFile(repaintPath).previewToken, {
+      enabled: false,
+      replayEnabled: true,
+    });
+
+    const controller = new InteractiveReplayController({
+      database: db,
+      getLiveMonitorConfig: () => ({ ...DEFAULT_MONITOR_CONFIG }),
+      pluginHost: host,
+    });
+
+    const loaded = await controller.loadDate('2026-11-25');
+    const failStats = loaded.replayPlugins?.stats.filter((s) => s.pluginId === 'test.fail-init') ?? [];
+    expect(failStats).toHaveLength(1);
+    expect(failStats[0].error).toContain('boom-in-replay-init');
+    expect(failStats[0].triggerCount).toBe(0);
+
+    const at5 = await controller.seek(5);
+    expect(at5.replayPlugins?.overlaysBySymbol['600519.SH']?.lines.some((l) => l.id === 'dyn')).toBe(true);
+    const at20 = await controller.seek(20);
+    expect(at20.replayPlugins?.overlaysBySymbol['600519.SH']?.lines ?? []).toHaveLength(0);
+
+    // 3. 并发 play() 尚未完成首次加载时立刻 pause() -> 不得幽灵启动播放定时器
+    const freshController = new InteractiveReplayController({
+      database: db,
+      getLiveMonitorConfig: () => ({ ...DEFAULT_MONITOR_CONFIG }),
+      pluginHost: host,
+    });
+    const playPromise = freshController.play();
+    const pausePromise = freshController.pause();
+    await Promise.all([playPromise, pausePromise]);
+    expect(freshController.getState().playing).toBe(false);
+
+    controller.dispose();
+    freshController.dispose();
   });
 });

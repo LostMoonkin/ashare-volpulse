@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { PLUGIN_GUIDE_DOC_URL } from '../../../../shared/constants';
 import type {
   PluginConfigValues,
@@ -85,6 +85,7 @@ export function PluginsSection({
   const [expandedConfigIds, setExpandedConfigIds] = useState<Record<string, boolean>>({});
   const [logsOpenPluginId, setLogsOpenPluginId] = useState<string | null>(null);
   const [logs, setLogs] = useState<PluginLogEntry[]>([]);
+  const logsFetchSeqRef = useRef<number>(0);
 
   useEffect(() => {
     onModalOpenChange?.(importPreview !== null);
@@ -129,6 +130,9 @@ export function PluginsSection({
       }
       setImportPreview(null);
       setImportMismatch(null);
+      if (res.plugin?.id) {
+        onConfigDraftReset(res.plugin.id);
+      }
       const nextSnap = await window.api.getPluginsSnapshot();
       onSnapshotUpdated(nextSnap);
       showTip(`插件 ${res.plugin?.manifest?.name ?? res.plugin?.id ?? ''} 已安装并生效`);
@@ -153,18 +157,29 @@ export function PluginsSection({
     }
   };
 
+  const fetchPluginLogsSafely = async (pluginId: string) => {
+    const seq = ++logsFetchSeqRef.current;
+    try {
+      const entries = await window.api.getPluginLogs(pluginId);
+      if (logsFetchSeqRef.current === seq) {
+        setLogs(entries);
+      }
+    } catch {
+      if (logsFetchSeqRef.current === seq) {
+        setLogs([]);
+      }
+    }
+  };
+
   const handleOpenLogs = async (pluginId: string) => {
     if (logsOpenPluginId === pluginId) {
+      logsFetchSeqRef.current += 1;
       setLogsOpenPluginId(null);
       return;
     }
     setLogsOpenPluginId(pluginId);
-    try {
-      const entries = await window.api.getPluginLogs(pluginId);
-      setLogs(entries);
-    } catch {
-      setLogs([]);
-    }
+    setLogs([]);
+    await fetchPluginLogsSafely(pluginId);
   };
 
   const plugins = snapshot?.plugins ?? [];
@@ -186,7 +201,11 @@ export function PluginsSection({
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => void window.api.openPluginsDir?.()}
+            onClick={() =>
+              void window.api.openPluginsDir?.().catch((err: unknown) => {
+                setBannerError(err instanceof Error ? err.message : String(err));
+              })
+            }
           >
             打开插件目录
           </button>
@@ -353,12 +372,15 @@ export function PluginsSection({
                           disabled={busy}
                           onChange={async (e) => {
                             setBusyPluginId(plugin.id);
+                            setBannerError(null);
                             try {
                               const next = await window.api.setPluginReplayEnabled(
                                 plugin.id,
                                 e.target.checked
                               );
                               onSnapshotUpdated(next);
+                            } catch (err: unknown) {
+                              setBannerError(err instanceof Error ? err.message : String(err));
                             } finally {
                               setBusyPluginId(null);
                             }
@@ -399,6 +421,7 @@ export function PluginsSection({
                         try {
                           const next = await window.api.reloadPlugin(plugin.id);
                           onSnapshotUpdated(next);
+                          onConfigDraftReset(plugin.id);
                           showTip(`插件 ${plugin.id} 已确认并重新加载`);
                         } catch (err: unknown) {
                           setBannerError(err instanceof Error ? err.message : String(err));
@@ -497,14 +520,26 @@ export function PluginsSection({
                       }
                     }}
                     onSaveSecret={async (fieldKey, plainVal) => {
-                      const next = await window.api.savePluginSecret(plugin.id, fieldKey, plainVal);
-                      onSnapshotUpdated(next);
-                      showTip(`已加密保存密钥 ${fieldKey}`);
+                      setBannerError(null);
+                      try {
+                        const next = await window.api.savePluginSecret(plugin.id, fieldKey, plainVal);
+                        onSnapshotUpdated(next);
+                        showTip(`已加密保存密钥 ${fieldKey}`);
+                      } catch (err: unknown) {
+                        setBannerError(err instanceof Error ? err.message : String(err));
+                        throw err;
+                      }
                     }}
                     onClearSecret={async (fieldKey) => {
-                      const next = await window.api.clearPluginSecret(plugin.id, fieldKey);
-                      onSnapshotUpdated(next);
-                      showTip(`已清除密钥 ${fieldKey}`);
+                      setBannerError(null);
+                      try {
+                        const next = await window.api.clearPluginSecret(plugin.id, fieldKey);
+                        onSnapshotUpdated(next);
+                        showTip(`已清除密钥 ${fieldKey}`);
+                      } catch (err: unknown) {
+                        setBannerError(err instanceof Error ? err.message : String(err));
+                        throw err;
+                      }
                     }}
                   />
                 )}
@@ -534,10 +569,7 @@ export function PluginsSection({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={async () => {
-                          const fresh = await window.api.getPluginLogs(plugin.id);
-                          setLogs(fresh);
-                        }}
+                        onClick={() => void fetchPluginLogsSafely(plugin.id)}
                       >
                         刷新日志
                       </button>

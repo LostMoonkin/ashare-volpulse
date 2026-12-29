@@ -377,5 +377,14 @@ describe('chartOption', () => {
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
     expect(html).not.toContain('<script>');
     expect(html).not.toContain('<img');
+
+    // 验证插件标注与参考线的 label.formatter 为函数，避免 {a}/{b}/{c} 被 ECharts 模板误展开
+    const markerSeries = withPriceOpt.series.find(
+      (s) => s.id === 'plugin:__markers__:price'
+    ) as unknown as {
+      data: Array<{ label: { formatter: () => string } }>;
+    };
+    expect(typeof markerSeries.data[0].label.formatter).toBe('function');
+    expect(markerSeries.data[0].label.formatter()).toBe('T买');
   });
 });

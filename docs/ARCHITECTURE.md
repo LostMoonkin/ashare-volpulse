@@ -120,11 +120,15 @@ ashare-volpulse/
 ├── docs/
 │   ├── USER_GUIDE.md             # 面向终端用户的完整功能使用说明
 │   ├── CUSTOM_PROVIDER.md        # 自定义 HTTP 数据源（v1）开发者接入文档
+│   ├── PLUGIN_GUIDE.md           # 单文件 JS 插件系统（v1）开发者指南与示例
+│   ├── plugin-sdk/               # 零依赖插件 TypeScript 类型定义（volpulse-plugin.d.ts）
 │   ├── ARCHITECTURE.md           # 本文档（技术栈、算法口径、数据源与开发指南）
 │   ├── PLAN.md                   # 权威实施计划、领域规范与数学公式
 │   ├── DATA_SOURCES.md           # 数据源实测调研、口径核验与限流预算
 │   ├── images/                   # 功能界面截图
 │   └── specs/                    # 分阶段 Spec 与独立 Feature Spec
+├── examples/
+│   └── plugins/                  # 官方单文件 JS 示例插件（VWAP 做T、飞书告警转发）
 ├── scripts/
 │   ├── ensure-electron.mjs       # 启动前自动校验并经镜像补全 Electron 二进制（防 Error: Electron uninstall）
 │   ├── spike-data-sources.mjs    # 数据源可用性与限流探针脚本
@@ -132,20 +136,21 @@ ashare-volpulse/
 │   ├── package-app.mjs           # Windows / macOS 双端打包脚本
 │   └── extract-changelog.mjs     # 从 CHANGELOG.md 提取 Release 说明脚本
 ├── src/
-│   ├── shared/                   # 共享类型、IPC 契约、常量、图表数据构建、序列守卫
+│   ├── shared/                   # 共享类型、IPC 契约、常量、图表数据构建、序列守卫、插件协议/净化器/数学 helpers
 │   ├── core/                     # 纯 TypeScript 领域引擎（时钟、聚合、量能预测、告警）
 │   ├── main/                     # Electron 主进程
 │   │   ├── providers/            # 腾讯 / 新浪 / 东财 / 同花顺 / 自定义 HTTP 适配器
-│   │   ├── scheduler/            # 自适应分层轮询与容错调度器
+│   │   ├── plugins/              # 独立插件子进程（实盘常驻 + 回放按需）、防 TOCTOU 导入、信号门控与看门狗宿主
+│   │   ├── scheduler/            # 自适应分层轮询与非阻塞单飞插件调度器
 │   │   ├── replay/               # 全天回放引擎（--replay）与独立回放控制器（InteractiveReplayController）
-│   │   ├── storage/              # node:sqlite 持久层、配置/自选股服务、异步 safeStorage 密钥库
+│   │   ├── storage/              # node:sqlite 持久层、配置/自选股服务、异步 safeStorage 密钥库与插件密钥库
 │   │   ├── windows/              # HUD / 详情浮层几何定位与双态窗口管理
 │   │   ├── tray/                 # 动态系统托盘（含容错重试）与全局老板键管理
-│   │   ├── alerts/               # 多通道告警派发器（落库 + 系统通知 + IPC）
-│   │   └── cleanup/              # 跨平台应用内全量卸载清理（快捷方式、注册表、SQLite 与 userData）
+│   │   ├── alerts/               # 多通道告警派发器（落库 + 系统通知 + IPC + 插件 onAlert 转发）
+│   │   └── cleanup/              # 跨平台应用内全量卸载清理（快捷方式、注册表、SQLite、插件目录与 userData）
 │   ├── preload/                  # contextBridge 类型安全桥接
-│   └── renderer/                 # React + ECharts 渲染进程（HUD、详情双图、回放控制台、提示音）
-├── tests/                        # Vitest 单元测试（core / providers / scheduler / storage / shell / replay / renderer / scripts）
+│   └── renderer/                 # React + ECharts 渲染进程（HUD、详情双图、回放控制台、插件设置页、提示音）
+├── tests/                        # Vitest 单元测试（core / providers / scheduler / storage / shell / replay / main / shared / renderer / scripts）
 ├── electron-builder.yml          # Windows / macOS 打包配置
 └── package.json
 ```

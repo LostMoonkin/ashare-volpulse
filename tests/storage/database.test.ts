@@ -914,4 +914,42 @@ describe('AppDatabase', () => {
     expect(db.getInstalledPlugins()).toHaveLength(0);
     db.close();
   });
+
+  it('migrates legacy installed_plugins without manifest_json idempotently across repeated opens', () => {
+    const dbPath = createTempDbPath();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE installed_plugins (
+        id TEXT PRIMARY KEY,
+        file_name TEXT NOT NULL,
+        module_format TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        replay_enabled INTEGER NOT NULL DEFAULT 1,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        sha256 TEXT NOT NULL,
+        installed_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO installed_plugins (
+        id, file_name, module_format, enabled, replay_enabled, config_json, sha256, installed_at, updated_at
+      ) VALUES (
+        'community.legacy', 'community.legacy.mjs', 'esm', 0, 1, '{"global":{"x":1},"perSymbol":{}}', 'abc', 100, 100
+      );
+    `);
+    raw.close();
+
+    const db1 = new AppDatabase(dbPath);
+    const loaded1 = db1.getInstalledPlugin('community.legacy');
+    expect(loaded1?.manifestJson).toBeNull();
+    db1.updateInstalledPlugin('community.legacy', {
+      manifestJson: JSON.stringify({ apiVersion: 1, id: 'community.legacy', version: '1.0.0' }),
+    });
+    db1.close();
+
+    // 二次打开旧库迁移保持幂等并保留已写回的 manifest_json
+    const db2 = new AppDatabase(dbPath);
+    const loaded2 = db2.getInstalledPlugin('community.legacy');
+    expect(loaded2?.manifestJson).toContain('"version":"1.0.0"');
+    db2.close();
+  });
 });

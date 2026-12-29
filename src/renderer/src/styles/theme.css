@@ -2279,3 +2279,16 @@ body,
     align-items: flex-start;
   }
 }
+
+/* 插件中性信号（tone: 'neutral'）使用冷静蓝灰色，与红涨/绿跌区分 */
+.hud-shell.pulse-plugin-neutral {
+  border-color: rgba(88, 166, 255, 0.72);
+  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.35), 0 0 18px rgba(88, 166, 255, 0.22);
+}
+
+.hud-alert-banner.plugin-neutral,
+.replay-flash-banner.plugin-neutral {
+  background: rgba(88, 166, 255, 0.14);
+  border-color: rgba(88, 166, 255, 0.45);
+  color: #a5d6ff;
+}

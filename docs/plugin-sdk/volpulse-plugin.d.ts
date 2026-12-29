@@ -310,7 +310,7 @@ export interface PluginHelpers {
    * 将图表槽位 slotIndex ∈ [0, 240] 映射为时间标签（0 → "09:25"，1 → "09:30"，240 → "15:00"；越界返回 ""）
    */
   slotIndexToLabel(slotIndex: number): string;
-  /** 按量级格式化人民币成交额（如 "1.28万亿"、"864.5亿"、"3.42亿"、"5,820万"） */
+  /** 按量级格式化人民币成交额（如 "1.28万亿"、"864.5亿"、"3.4亿"、"5,820万"） */
   formatTurnover(cny: number | null): string;
   /** 计算单标的当前量价四象限（大盘、降级、平量或平盘时返回 null） */
   calcVolumePriceQuadrant(symbolView: PluginSymbolView): PluginVolumePriceQuadrant | null;
@@ -444,7 +444,10 @@ export interface PluginChartMarker {
   readonly shape?: PluginMarkerShape;
   /** 合法颜色值（#RGB / #RRGGBB / rgba(...)） */
   readonly color?: string;
-  /** 可选指定价格纵坐标；缺省自动锚定该槽位分时价（MARKET_TOTAL 锚定上证点位右轴） */
+  /**
+   * 可选指定价格纵坐标；缺省自动锚定该槽位分时价（MARKET_TOTAL 锚定上证点位右轴）。
+   * 注意：09:25 集合竞价槽位（slotIndex = 0）的连续分时价恒为 null，若要在 09:25 竞价信号上绘图请显式传入 price（如开盘价）。
+   */
   readonly price?: number;
 }
 

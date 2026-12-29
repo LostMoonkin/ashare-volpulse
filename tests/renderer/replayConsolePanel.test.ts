@@ -6,6 +6,7 @@ import {
   resolveReplayKeyboardAction,
   resolveReplayLaunchBehavior,
   resolveReplaySoundDirection,
+  resolveReplaySoundTarget,
   shouldShowPostCloseReplayGuide,
   shouldSyncReplayParamDraft,
   type ReplayConsoleContentProps,
@@ -576,5 +577,43 @@ describe('ReplayConsolePanel helpers and UI', () => {
     });
     const fbHtml = renderConsole({ replayState: fbState });
     expect(fbHtml).toContain('基线回退：上一交易日');
+  });
+
+  it('resolves sound target and flash banner properly for PLUGIN_SIGNAL without mislabeling as shrink', () => {
+    const pluginSig = makeReplayAlert({
+      id: -99,
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      minuteIndex: -1,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      pluginMeta: {
+        pluginId: 'community.vwap',
+        pluginName: '均价做T',
+        tag: '做T低吸',
+        tone: 'up',
+        chartMarker: null,
+      },
+      message: '[回放] 触发低吸点',
+    });
+
+    // 非静音播放态对 PLUGIN_SIGNAL 返回事件本身供 playAlertSound 播放对应提示音
+    expect(
+      resolveReplaySoundTarget(
+        { triggerReason: 'play', newlyTriggeredAlerts: [pluginSig] },
+        '600519.SH',
+        false
+      )
+    ).toBe(pluginSig);
+
+    // flashAlert 横幅正确渲染插件名与标签，不再误标「急缩量」
+    const flashHtml = renderConsole({ flashAlert: pluginSig });
+    expect(flashHtml).toContain('均价做T');
+    expect(flashHtml).toContain('做T低吸');
+    expect(flashHtml).toContain('09:25');
+    expect(flashHtml).not.toContain('急缩量');
   });
 });

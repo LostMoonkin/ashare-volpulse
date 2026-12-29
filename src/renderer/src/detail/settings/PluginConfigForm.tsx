@@ -49,13 +49,26 @@ export function PluginConfigForm({
   onSaveSecret,
   onClearSecret,
 }: PluginConfigFormProps) {
-  // 密钥明文输入框严格仅存组件内部态，不提升至父草稿，切页/卸载立即清空
+  // 密钥明文输入框严格仅存组件内部态，不提升至父草稿，切页/卸载/隐藏窗口立即清空
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
+  const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({});
   const [secretBusyKey, setSecretBusyKey] = useState<string | null>(null);
   const [selectedAddSymbol, setSelectedAddSymbol] = useState<string>('');
 
   useEffect(() => {
+    setNumericDrafts({});
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        setSecretInputs({});
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       setSecretInputs({});
     };
   }, [pluginId]);
@@ -129,6 +142,7 @@ export function PluginConfigForm({
   };
 
   const renderFieldInput = (
+    draftKey: string,
     field: Exclude<PluginConfigField, { type: 'secret' }>,
     value: PluginConfigPrimitive,
     onChange: (val: PluginConfigPrimitive) => void
@@ -160,27 +174,44 @@ export function PluginConfigForm({
       );
     }
     if (field.type === 'number') {
+      const displayValue =
+        draftKey in numericDrafts
+          ? numericDrafts[draftKey]
+          : value === null || value === undefined
+            ? ''
+            : String(value);
       return (
         <input
-          type="number"
+          type="text"
+          inputMode="decimal"
           className="input-sm"
           style={{ width: '110px' }}
-          value={value === null || value === undefined ? '' : String(value)}
-          min={field.min}
-          max={field.max}
-          step={field.step ?? 'any'}
+          value={displayValue}
           placeholder={field.nullable ? '留空表示不设' : undefined}
           disabled={saving}
           onChange={(e) => {
-            const raw = e.target.value.trim();
-            if (!raw) {
+            const raw = e.target.value;
+            setNumericDrafts((prev) => ({ ...prev, [draftKey]: raw }));
+            const trimmed = raw.trim();
+            if (!trimmed) {
               if (field.nullable) onChange(null);
               return;
             }
-            const parsed = Number(raw);
+            // 允许输入 "-" / "-." 等中间态而不强制回弹
+            if (trimmed === '-' || trimmed === '.' || trimmed === '-.') {
+              return;
+            }
+            const parsed = Number(trimmed);
             if (Number.isFinite(parsed)) {
               onChange(parsed);
             }
+          }}
+          onBlur={() => {
+            setNumericDrafts((prev) => {
+              const next = { ...prev };
+              delete next[draftKey];
+              return next;
+            });
           }}
         />
       );
@@ -236,7 +267,9 @@ export function PluginConfigForm({
                   title={field.description}
                 >
                   <span>{field.label}</span>
-                  {renderFieldInput(field, val, (nextVal) => updateGlobalField(field.key, nextVal))}
+                  {renderFieldInput(`global:${field.key}`, field, val, (nextVal) =>
+                    updateGlobalField(field.key, nextVal)
+                  )}
                 </label>
               );
             })}
@@ -339,7 +372,7 @@ export function PluginConfigForm({
                             style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px' }}
                           >
                             <span>{field.label}</span>
-                            {renderFieldInput(field, val, (nextVal) =>
+                            {renderFieldInput(`sym:${sym}:${field.key}`, field, val, (nextVal) =>
                               updateSymbolField(sym, field.key, nextVal)
                             )}
                           </label>

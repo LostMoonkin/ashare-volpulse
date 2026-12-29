@@ -8,6 +8,7 @@ import {
   REPLAY_ALERT_PREFIX,
   SIMULATED_ALERT_PREFIX,
 } from './constants';
+import { isSafeColor } from './pluginSanitizers';
 import type {
   PluginMarkerShape,
   SanitizedPluginOverlayLine,
@@ -574,12 +575,13 @@ export function buildEnergyChartDataset(params: {
           detail: ev.message,
           shape: marker.shape ?? (ev.pluginMeta?.tone === 'down' ? 'triangleDown' : 'triangleUp'),
           color:
-            marker.color ??
-            (ev.pluginMeta?.tone === 'down'
-              ? '#3fb950'
-              : ev.pluginMeta?.tone === 'up'
-                ? '#f85149'
-                : '#58a6ff'),
+            isSafeColor(marker.color)
+              ? marker.color.trim()
+              : ev.pluginMeta?.tone === 'down'
+                ? '#3fb950'
+                : ev.pluginMeta?.tone === 'up'
+                  ? '#f85149'
+                  : '#58a6ff',
           fromSignal: true,
         });
       }

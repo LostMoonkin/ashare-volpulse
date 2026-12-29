@@ -158,7 +158,7 @@
 保存为 `vwap-t-trade.js`，可直接导入并分享：
 
 ```js
-/** @type {import('../docs/plugin-sdk/volpulse-plugin').VolpulsePluginV1} */
+/** @type {import('../../docs/plugin-sdk/volpulse-plugin').VolpulsePluginV1} */
 export default {
   apiVersion: 1,
   id: 'community.vwap-t-trade',
@@ -288,7 +288,7 @@ export default {
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-/** @type {import('../docs/plugin-sdk/volpulse-plugin').VolpulsePluginV1} */
+/** @type {import('../../docs/plugin-sdk/volpulse-plugin').VolpulsePluginV1} */
 export default {
   apiVersion: 1,
   id: 'community.feishu-webhook',

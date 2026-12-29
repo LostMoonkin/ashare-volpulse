@@ -11,6 +11,9 @@ files:
 asar: true
 asarUnpack:
   - assets/icons/icon.ico
+extraResources:
+  - from: examples/plugins
+    to: examples/plugins
 compression: normal
 electronLanguages:
   - zh-CN

@@ -144,5 +144,13 @@ describe('Main IPC domain registration', () => {
     };
     expect(cleanupRes.ok).toBe(false);
     expect(cleanupRes.errors[0]).toContain('卸载清理正在执行中');
+
+    // 5. 插件 IPC 入口严格拦截路径穿越 pluginId 与原型污染 fieldKey
+    await expect(
+      handlers.get(IPC_CHANNELS.PLUGIN_SET_ENABLED)!({}, '../escape', true)
+    ).rejects.toThrow();
+    await expect(
+      handlers.get(IPC_CHANNELS.PLUGIN_SAVE_SECRET)!({}, 'community.demo', '__proto__', 'val')
+    ).rejects.toThrow();
   });
 });
