@@ -76,6 +76,77 @@ const parentPort = (
   process as unknown as { parentPort?: ElectronParentPortLike }
 ).parentPort;
 
+const IS_VALIDATE_ONLY_MODE = process.argv.includes('--validate-only');
+let currentEnteredPluginId: string | null = null;
+
+function collectAllLoadedSecretValues(): string[] {
+  const values: string[] = [];
+  for (const rt of loadedPlugins.values()) {
+    for (const val of Object.values(rt.spec.secrets)) {
+      if (typeof val === 'string' && val.length > 0) {
+        values.push(val);
+      }
+    }
+  }
+  return values;
+}
+
+function emitEvalEnter(
+  pluginId: string,
+  seq: number,
+  kind: 'live' | 'replay' | 'lifecycle'
+): void {
+  currentEnteredPluginId = pluginId;
+  sendToHost({ type: 'eval-enter', pluginId, seq, kind });
+}
+
+function emitEvalLeave(pluginId: string, seq: number): void {
+  if (currentEnteredPluginId === pluginId) {
+    currentEnteredPluginId = null;
+  }
+  sendToHost({ type: 'eval-leave', pluginId, seq });
+}
+
+process.on('unhandledRejection', (reason: unknown) => {
+  const raw = reason instanceof Error ? reason.stack || reason.message : String(reason);
+  const safe = redactSecretValues(raw, collectAllLoadedSecretValues()).slice(0, 1000);
+  const targetId = currentEnteredPluginId ?? '__worker__';
+  const targetRt = loadedPlugins.get(targetId);
+  const entry: PluginLogEntry = {
+    timestampMs: Date.now(),
+    level: 'error',
+    message: `未捕获异步拒绝 (unhandledRejection): ${safe}`,
+    mode: 'LIVE',
+  };
+  if (targetRt) {
+    targetRt.logs.push(entry);
+    if (targetRt.logs.length > PLUGIN_MAX_LOGS_PER_PLUGIN) {
+      targetRt.logs.shift();
+    }
+  }
+  sendToHost({ type: 'log', pluginId: targetId, entry });
+});
+
+process.on('uncaughtException', (err: Error) => {
+  const raw = err?.stack || err?.message || String(err);
+  const safe = redactSecretValues(raw, collectAllLoadedSecretValues()).slice(0, 1000);
+  const targetId = currentEnteredPluginId ?? '__worker__';
+  const targetRt = loadedPlugins.get(targetId);
+  const entry: PluginLogEntry = {
+    timestampMs: Date.now(),
+    level: 'error',
+    message: `未捕获异常 (uncaughtException): ${safe}`,
+    mode: 'LIVE',
+  };
+  if (targetRt) {
+    targetRt.logs.push(entry);
+    if (targetRt.logs.length > PLUGIN_MAX_LOGS_PER_PLUGIN) {
+      targetRt.logs.shift();
+    }
+  }
+  sendToHost({ type: 'log', pluginId: targetId, entry });
+});
+
 function sendToHost(msg: WorkerToHostMessage): void {
   if (parentPort) {
     parentPort.postMessage(msg);
@@ -275,7 +346,7 @@ function setupPluginSchedule(rt: LoadedPluginRuntime): void {
   }, intervalSec * 1000);
 }
 
-async function disposeLoadedPlugin(pluginId: string): Promise<void> {
+async function disposeLoadedPlugin(pluginId: string, seq = 0): Promise<void> {
   const existing = loadedPlugins.get(pluginId);
   if (!existing) return;
   clearPluginSchedule(existing);
@@ -283,7 +354,7 @@ async function disposeLoadedPlugin(pluginId: string): Promise<void> {
   loadedPlugins.delete(pluginId);
   if (typeof existing.plugin.onDispose === 'function') {
     try {
-      sendToHost({ type: 'eval-enter', pluginId, seq: 0, kind: 'lifecycle' });
+      emitEvalEnter(pluginId, seq, 'lifecycle');
       await existing.plugin.onDispose(
         buildLiveLifecycleContext(existing, existing.lastLiveTradeDate)
       );
@@ -298,18 +369,19 @@ async function disposeLoadedPlugin(pluginId: string): Promise<void> {
         existing.logs
       );
     } finally {
-      sendToHost({ type: 'eval-leave', pluginId, seq: 0 });
+      emitEvalLeave(pluginId, seq);
     }
   }
 }
 
 async function handleLoadPlugins(
+  reqId: number,
   specs: readonly WorkerLoadPluginSpec[]
 ): Promise<WorkerLoadPluginsResponse> {
   const desiredIds = new Set(specs.map((s) => s.id));
   for (const id of [...loadedPlugins.keys()]) {
     if (!desiredIds.has(id)) {
-      await disposeLoadedPlugin(id);
+      await disposeLoadedPlugin(id, reqId);
     }
   }
 
@@ -329,7 +401,7 @@ async function handleLoadPlugins(
       setupPluginSchedule(prev);
       if (configChanged && typeof prev.plugin.onConfigChange === 'function') {
         try {
-          sendToHost({ type: 'eval-enter', pluginId: spec.id, seq: 0, kind: 'lifecycle' });
+          emitEvalEnter(spec.id, reqId, 'lifecycle');
           await prev.plugin.onConfigChange(buildLiveLifecycleContext(prev, prev.lastLiveTradeDate));
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -342,7 +414,7 @@ async function handleLoadPlugins(
             prev.logs
           );
         } finally {
-          sendToHost({ type: 'eval-leave', pluginId: spec.id, seq: 0 });
+          emitEvalLeave(spec.id, reqId);
         }
       }
       loaded.push({ id: spec.id, ok: true, manifest: prev.manifest });
@@ -350,7 +422,7 @@ async function handleLoadPlugins(
     }
 
     if (prev) {
-      await disposeLoadedPlugin(spec.id);
+      await disposeLoadedPlugin(spec.id, reqId);
     }
 
     try {
@@ -373,22 +445,25 @@ async function handleLoadPlugins(
         scheduleTimer: null,
         scheduleInFlight: false,
       };
-      loadedPlugins.set(spec.id, rt);
 
+      // 先执行 onInit，成功后再挂载进 loadedPlugins 并启动定时器，避免半初始化残留
       if (spec.enabled && typeof plugin.onInit === 'function') {
-        sendToHost({ type: 'eval-enter', pluginId: spec.id, seq: 0, kind: 'lifecycle' });
+        emitEvalEnter(spec.id, reqId, 'lifecycle');
         try {
           await plugin.onInit(buildLiveLifecycleContext(rt, syncedBars.tradeDate));
         } finally {
-          sendToHost({ type: 'eval-leave', pluginId: spec.id, seq: 0 });
+          emitEvalLeave(spec.id, reqId);
         }
       }
 
+      loadedPlugins.set(spec.id, rt);
       setupPluginSchedule(rt);
       loaded.push({ id: spec.id, ok: true, manifest });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      loaded.push({ id: spec.id, ok: false, error: msg });
+      loadedPlugins.delete(spec.id);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = redactSecretValues(rawMsg, spec.secrets);
+      loaded.push({ id: spec.id, ok: false, error: safeMsg });
     }
   }
 
@@ -456,6 +531,54 @@ function buildFrozenLiveViews(frame: WorkerLiveFrameInput): {
   };
 }
 
+async function handleRunDayStart(
+  reqId: number,
+  tradeDate: string,
+  prevTradeDate: string | null,
+  activePluginIds: readonly string[]
+): Promise<void> {
+  for (const pluginId of activePluginIds) {
+    const rt = loadedPlugins.get(pluginId);
+    if (!rt || !rt.spec.enabled) continue;
+    if (rt.lastLiveTradeDate === tradeDate) continue;
+
+    rt.liveState = {};
+    rt.lastLiveTradeDate = tradeDate;
+    if (typeof rt.plugin.onDayStart === 'function') {
+      const dayStartCtx: PluginDayStartContext = {
+        pluginId: rt.manifest.id,
+        mode: 'LIVE',
+        isReplay: false,
+        tradeDate,
+        prevTradeDate,
+        config: deepFreeze(structuredClone(rt.spec.config)),
+        secrets: Object.freeze({ ...rt.spec.secrets }),
+        state: rt.liveState,
+        store: rt.liveStore,
+        dataDir: rt.spec.dataDir,
+        helpers,
+        log: createScopedLogger(rt.manifest.id, rt.spec.secrets, 'LIVE', rt.logs),
+      };
+      emitEvalEnter(pluginId, reqId, 'lifecycle');
+      try {
+        await rt.plugin.onDayStart(dayStartCtx);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        appendAndEmitLog(
+          pluginId,
+          rt.spec.secrets,
+          'error',
+          `onDayStart 执行异常: ${msg}`,
+          'LIVE',
+          rt.logs
+        );
+      } finally {
+        emitEvalLeave(pluginId, reqId);
+      }
+    }
+  }
+}
+
 async function handleEvaluateLiveFrame(
   seq: number,
   frame: WorkerLiveFrameInput,
@@ -468,7 +591,7 @@ async function handleEvaluateLiveFrame(
     const rt = loadedPlugins.get(pluginId);
     if (!rt || !rt.spec.enabled) continue;
 
-    // 实盘首个有效交易日帧及跨交易日时重置当日 state 并触发 onDayStart
+    // 兜底：若未经独立 run-day-start RPC 直接收到跨日帧，同步清空当日 state 并以非阻塞方式触发 onDayStart，绝不阻塞 500ms 同步帧看门狗
     if (frame.tradeDate && rt.lastLiveTradeDate !== frame.tradeDate) {
       rt.liveState = {};
       rt.lastLiveTradeDate = frame.tradeDate;
@@ -487,22 +610,20 @@ async function handleEvaluateLiveFrame(
           helpers,
           log: createScopedLogger(rt.manifest.id, rt.spec.secrets, 'LIVE', rt.logs),
         };
-        sendToHost({ type: 'eval-enter', pluginId, seq, kind: 'lifecycle' });
-        try {
-          await rt.plugin.onDayStart(dayStartCtx);
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          appendAndEmitLog(
-            pluginId,
-            rt.spec.secrets,
-            'error',
-            `onDayStart 执行异常: ${msg}`,
-            'LIVE',
-            rt.logs
-          );
-        } finally {
-          sendToHost({ type: 'eval-leave', pluginId, seq });
-        }
+        const dayStartFn = rt.plugin.onDayStart;
+        void Promise.resolve()
+          .then(() => dayStartFn(dayStartCtx))
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            appendAndEmitLog(
+              pluginId,
+              rt.spec.secrets,
+              'error',
+              `onDayStart 执行异常: ${msg}`,
+              'LIVE',
+              rt.logs
+            );
+          });
       }
     }
 
@@ -534,7 +655,7 @@ async function handleEvaluateLiveFrame(
       watchlist,
     });
 
-    sendToHost({ type: 'eval-enter', pluginId, seq, kind: 'live' });
+    emitEvalEnter(pluginId, seq, 'live');
     const t0 = performance.now();
     try {
       const rawResult = rt.plugin.evaluate(evalCtx);
@@ -580,7 +701,7 @@ async function handleEvaluateLiveFrame(
         result: null,
       });
     } finally {
-      sendToHost({ type: 'eval-leave', pluginId, seq });
+      emitEvalLeave(pluginId, seq);
     }
   }
 
@@ -687,10 +808,10 @@ async function handleRunReplayDay(
   }> = [];
 
   for (const spec of payload.plugins) {
+    let loadedMod: { plugin: VolpulsePluginV1; manifest: PluginManifestSummary } | null = null;
     try {
       fs.mkdirSync(spec.dataDir, { recursive: true });
       const cached = loadedPlugins.get(spec.id);
-      let loadedMod: { plugin: VolpulsePluginV1; manifest: PluginManifestSummary };
       if (
         cached &&
         cached.spec.filePath === spec.filePath &&
@@ -719,11 +840,11 @@ async function handleRunReplayDay(
         evalCount: 0,
         error: null as string | null,
       };
-      replayPlugins.push(entry);
 
       // 回放生命周期：onInit(REPLAY, secrets={}) -> onDayStart(REPLAY, secrets={})
+      // 必须先完成初始化再入队，杜绝异常后重复入队并继续跑完 241 帧
       if (typeof entry.plugin.onInit === 'function') {
-        sendToHost({ type: 'eval-enter', pluginId: entry.id, seq: payload.generation, kind: 'replay' });
+        emitEvalEnter(entry.id, payload.generation, 'replay');
         try {
           await entry.plugin.onInit({
             pluginId: entry.id,
@@ -739,12 +860,12 @@ async function handleRunReplayDay(
             log: createScopedLogger(entry.id, emptySecrets, 'REPLAY'),
           });
         } finally {
-          sendToHost({ type: 'eval-leave', pluginId: entry.id, seq: payload.generation });
+          emitEvalLeave(entry.id, payload.generation);
         }
       }
 
       if (typeof entry.plugin.onDayStart === 'function') {
-        sendToHost({ type: 'eval-enter', pluginId: entry.id, seq: payload.generation, kind: 'replay' });
+        emitEvalEnter(entry.id, payload.generation, 'replay');
         try {
           await entry.plugin.onDayStart({
             pluginId: entry.id,
@@ -761,15 +882,17 @@ async function handleRunReplayDay(
             log: createScopedLogger(entry.id, emptySecrets, 'REPLAY'),
           });
         } finally {
-          sendToHost({ type: 'eval-leave', pluginId: entry.id, seq: payload.generation });
+          emitEvalLeave(entry.id, payload.generation);
         }
       }
+
+      replayPlugins.push(entry);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       replayPlugins.push({
         id: spec.id,
         plugin: {} as VolpulsePluginV1,
-        manifest: {
+        manifest: loadedMod?.manifest ?? {
           apiVersion: 1,
           id: spec.id,
           name: spec.id,
@@ -941,7 +1064,7 @@ async function handleRunReplayDay(
         watchlist: frozenWatchlist,
       });
 
-      sendToHost({ type: 'eval-enter', pluginId: entry.id, seq: payload.generation, kind: 'replay' });
+      emitEvalEnter(entry.id, payload.generation, 'replay');
       const t0 = performance.now();
       try {
         const raw = entry.plugin.evaluate(evalCtx);
@@ -1017,7 +1140,7 @@ async function handleRunReplayDay(
       } catch (err: unknown) {
         entry.error = err instanceof Error ? err.message : String(err);
       } finally {
-        sendToHost({ type: 'eval-leave', pluginId: entry.id, seq: payload.generation });
+        emitEvalLeave(entry.id, payload.generation);
       }
     }
 
@@ -1035,6 +1158,7 @@ async function handleRunReplayDay(
       const builder = getOrCreateBuilder(symbol);
       const ov = mergedOverlays[symbol];
       const badges = mergedBadges[symbol] ?? [];
+      const seenRepaintableKeys = new Set<string>();
 
       if (ov) {
         for (const line of ov.lines) {
@@ -1051,6 +1175,7 @@ async function handleRunReplayDay(
           }
 
           if (line.repaintable) {
+            seenRepaintableKeys.add(line.seriesKey);
             const ser = JSON.stringify(line.data);
             if (ser !== lineRec.lastSerialized) {
               lineRec.frames.push({ stepIndex: step.stepIndex, data: [...line.data] });
@@ -1064,6 +1189,18 @@ async function handleRunReplayDay(
               }
             }
           }
+        }
+      }
+
+      // 若重绘曲线在本帧停止输出，写入空差分帧确保后续 Seek 清除残留旧线
+      for (const [seriesKey, lineRec] of builder.lines.entries()) {
+        if (
+          lineRec.meta.repaintable &&
+          !seenRepaintableKeys.has(seriesKey) &&
+          lineRec.lastSerialized !== '[]'
+        ) {
+          lineRec.frames.push({ stepIndex: step.stepIndex, data: [] });
+          lineRec.lastSerialized = '[]';
         }
       }
 
@@ -1086,6 +1223,31 @@ async function handleRunReplayDay(
         builder.badgeFrames.push({ stepIndex: step.stepIndex, items: badges });
         builder.lastBadgesJson = bgJson;
       }
+    }
+  }
+
+  // 回放结束收尾：按规范尝试触发已初始化回放插件的 onDispose(REPLAY)
+  for (const entry of replayPlugins) {
+    if (entry.error || typeof entry.plugin.onDispose !== 'function') continue;
+    emitEvalEnter(entry.id, payload.generation, 'replay');
+    try {
+      await entry.plugin.onDispose({
+        pluginId: entry.id,
+        mode: 'REPLAY',
+        isReplay: true,
+        config: deepFreeze(structuredClone(entry.config)),
+        secrets: emptySecrets,
+        tradeDate: payload.tradeDate,
+        state: entry.state,
+        store: entry.store,
+        dataDir: entry.dataDir,
+        helpers,
+        log: createScopedLogger(entry.id, emptySecrets, 'REPLAY'),
+      });
+    } catch {
+      // 回放收尾异常不影响已完成的回放结果
+    } finally {
+      emitEvalLeave(entry.id, payload.generation);
     }
   }
 
@@ -1138,6 +1300,18 @@ async function handleMessage(raw: unknown): Promise<void> {
   if (!raw || typeof raw !== 'object') return;
   const msg = raw as HostToWorkerMessage;
 
+  if (IS_VALIDATE_ONLY_MODE && msg.type !== 'validate-module' && msg.type !== 'shutdown') {
+    if ('reqId' in msg && typeof msg.reqId === 'number') {
+      sendToHost({
+        type: 'response',
+        reqId: msg.reqId,
+        ok: false,
+        error: '当前进程处于 --validate-only 一次性校验模式，拒绝执行非校验指令',
+      });
+    }
+    return;
+  }
+
   switch (msg.type) {
     case 'validate-module': {
       try {
@@ -1156,7 +1330,7 @@ async function handleMessage(raw: unknown): Promise<void> {
 
     case 'load-plugins': {
       try {
-        const data = await handleLoadPlugins(msg.plugins);
+        const data = await handleLoadPlugins(msg.reqId, msg.plugins);
         sendToHost({ type: 'response', reqId: msg.reqId, ok: true, data });
       } catch (err: unknown) {
         sendToHost({
@@ -1169,20 +1343,9 @@ async function handleMessage(raw: unknown): Promise<void> {
       break;
     }
 
-    case 'update-plugin-config': {
+    case 'run-day-start': {
       try {
-        const rt = loadedPlugins.get(msg.pluginId);
-        if (rt) {
-          rt.spec = { ...rt.spec, config: msg.config, secrets: msg.secrets };
-          if (typeof rt.plugin.onConfigChange === 'function') {
-            sendToHost({ type: 'eval-enter', pluginId: msg.pluginId, seq: 0, kind: 'lifecycle' });
-            try {
-              await rt.plugin.onConfigChange(buildLiveLifecycleContext(rt, rt.lastLiveTradeDate));
-            } finally {
-              sendToHost({ type: 'eval-leave', pluginId: msg.pluginId, seq: 0 });
-            }
-          }
-        }
+        await handleRunDayStart(msg.reqId, msg.tradeDate, msg.prevTradeDate, msg.activePluginIds);
         sendToHost({ type: 'response', reqId: msg.reqId, ok: true, data: {} });
       } catch (err: unknown) {
         sendToHost({
@@ -1197,7 +1360,7 @@ async function handleMessage(raw: unknown): Promise<void> {
 
     case 'unload-plugin': {
       try {
-        await disposeLoadedPlugin(msg.pluginId);
+        await disposeLoadedPlugin(msg.pluginId, msg.reqId);
         sendToHost({ type: 'response', reqId: msg.reqId, ok: true, data: {} });
       } catch (err: unknown) {
         sendToHost({

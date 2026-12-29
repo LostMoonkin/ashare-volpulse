@@ -892,7 +892,7 @@ export class InteractiveReplayController {
         id: item.id,
         filePath: item.filePath,
         format: item.moduleFormat,
-        revision: 1,
+        revision: this.pluginHost!.getPluginRevision(item.id),
         config: effectiveCfg,
         dataDir: this.pluginHost!.importService.getPluginDataDir(item.id),
       });

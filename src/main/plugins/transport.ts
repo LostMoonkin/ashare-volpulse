@@ -21,6 +21,7 @@ export interface PluginWorkerTransport {
   postMessage(message: unknown): void;
   onMessage(handler: (message: unknown) => void): () => void;
   onExit(handler: (code: number | null) => void): () => void;
+  onStderr?(handler: (chunk: string) => void): () => void;
   kill(): void;
 }
 
@@ -48,6 +49,8 @@ export function createSanitizedWorkerEnv(
 
 export interface ElectronUtilityProcessLike {
   readonly pid?: number;
+  readonly stdout?: NodeJS.ReadableStream | null;
+  readonly stderr?: NodeJS.ReadableStream | null;
   postMessage(message: unknown): void;
   on(event: 'message', listener: (message: unknown) => void): this;
   on(event: 'exit', listener: (code: number) => void): this;
@@ -78,14 +81,21 @@ export function createElectronUtilityProcessTransportFactory(
     const proc = utilityProcessModule.fork(options.modulePath, [...(options.args ?? [])], {
       env: createSanitizedWorkerEnv(options.env),
       serviceName: options.serviceName ?? 'ashare-volpulse-plugin-worker',
+      stdio: 'pipe',
     });
+    // 消费 stdout 防止 pipe 缓冲区阻塞子进程
+    proc.stdout?.resume();
 
     return {
       get pid() {
         return typeof proc.pid === 'number' ? proc.pid : null;
       },
       postMessage(message: unknown) {
-        proc.postMessage(message);
+        try {
+          proc.postMessage(message);
+        } catch {
+          // 忽略进程已退出时的发送异常
+        }
       },
       onMessage(handler: (message: unknown) => void) {
         proc.on('message', handler);
@@ -100,6 +110,18 @@ export function createElectronUtilityProcessTransportFactory(
         return () => {
           proc.off?.('exit', wrapped as (...args: unknown[]) => void);
           proc.removeListener?.('exit', wrapped as (...args: unknown[]) => void);
+        };
+      },
+      onStderr(handler: (chunk: string) => void) {
+        const stream = proc.stderr;
+        if (!stream) return () => {};
+        const wrapped = (data: Buffer | string) => {
+          handler(typeof data === 'string' ? data : data.toString('utf8'));
+        };
+        stream.on('data', wrapped);
+        return () => {
+          stream.off?.('data', wrapped);
+          stream.removeListener?.('data', wrapped);
         };
       },
       kill() {
@@ -177,6 +199,7 @@ export function createNodeChildProcessTransportFactory(
     );
     // 防止看门狗强杀瞬间 IPC 管道触发未捕获的 EPIPE / ERR_IPC_CHANNEL_CLOSED
     child.on('error', () => {});
+    child.stdout?.resume();
 
     return {
       get pid() {
@@ -204,6 +227,17 @@ export function createNodeChildProcessTransportFactory(
         child.on('exit', wrapped);
         return () => {
           child.off('exit', wrapped);
+        };
+      },
+      onStderr(handler: (chunk: string) => void) {
+        const stream = child.stderr;
+        if (!stream) return () => {};
+        const wrapped = (data: Buffer | string) => {
+          handler(typeof data === 'string' ? data : data.toString('utf8'));
+        };
+        stream.on('data', wrapped);
+        return () => {
+          stream.off('data', wrapped);
         };
       },
       kill() {

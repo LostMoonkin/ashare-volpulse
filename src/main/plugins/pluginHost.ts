@@ -60,6 +60,7 @@ export interface PluginHostOptions {
   readonly workerEntryPath: string;
   readonly transportFactory: PluginWorkerTransportFactory;
   readonly liveWatchdogMs?: number;
+  readonly lifecycleWatchdogMs?: number;
   readonly replayWatchdogMs?: number;
   readonly evalSoftWarnMs?: number;
   readonly evalBudgetMs?: number;
@@ -82,6 +83,7 @@ interface PluginRuntimeState {
   manifest: PluginManifestSummary | null;
   revision: number;
   diskSha256: string | null;
+  lastLiveDayStartTradeDate: string | null;
   consecutiveFaults: number;
   lastError: string | null;
   lastEvalMs: number | null;
@@ -93,7 +95,14 @@ interface PendingRpc {
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout> | null;
-  kind: 'generic' | 'live' | 'replay';
+  kind: 'generic' | 'live' | 'lifecycle';
+  expectedSeq?: number;
+}
+
+interface EnteredPluginTrace {
+  readonly pluginId: string;
+  readonly seq: number;
+  readonly kind: 'live' | 'replay' | 'lifecycle';
 }
 
 /**
@@ -108,6 +117,7 @@ export class PluginHost {
   private readonly workerEntryPath: string;
   private readonly transportFactory: PluginWorkerTransportFactory;
   private readonly liveWatchdogMs: number;
+  private readonly lifecycleWatchdogMs: number;
   private readonly replayWatchdogMs: number;
   private readonly evalSoftWarnMs: number;
   private readonly evalBudgetMs: number;
@@ -119,14 +129,20 @@ export class PluginHost {
   private worker: PluginWorkerTransport | null = null;
   private workerReady = false;
   private workerReadyPromise: Promise<void> | null = null;
-  private syncPluginsPromise: Promise<void> | null = null;
+  private syncInFlight: Promise<void> | null = null;
+  private syncPending = false;
   private unsubWorkerMsg: (() => void) | null = null;
   private unsubWorkerExit: (() => void) | null = null;
+  private unsubWorkerStderr: (() => void) | null = null;
+  private recentWorkerStderr: string[] = [];
+
+  private readonly activeReplayWorkers = new Set<PluginWorkerTransport>();
+  private latestReplayGeneration = 0;
 
   private nextReqId = 1;
   private nextEvalSeq = 1;
   private readonly pendingRpcs = new Map<number, PendingRpc>();
-  private lastEnteredPluginId: string | null = null;
+  private lastEntered: EnteredPluginTrace | null = null;
   private killingForWatchdog = false;
   private disposing = false;
   private intentionalRestart = false;
@@ -145,6 +161,7 @@ export class PluginHost {
     this.workerEntryPath = options.workerEntryPath;
     this.transportFactory = options.transportFactory;
     this.liveWatchdogMs = options.liveWatchdogMs ?? PLUGIN_LIVE_FRAME_WATCHDOG_MS;
+    this.lifecycleWatchdogMs = options.lifecycleWatchdogMs ?? 8000;
     this.replayWatchdogMs = options.replayWatchdogMs ?? PLUGIN_REPLAY_BATCH_WATCHDOG_MS;
     this.evalSoftWarnMs = options.evalSoftWarnMs ?? PLUGIN_EVAL_SOFT_WARN_MS;
     this.evalBudgetMs = options.evalBudgetMs ?? PLUGIN_EVAL_BUDGET_MS;
@@ -170,6 +187,7 @@ export class PluginHost {
         manifest: null,
         revision: 1,
         diskSha256: null,
+        lastLiveDayStartTradeDate: null,
         consecutiveFaults: 0,
         lastError: null,
         lastEvalMs: null,
@@ -179,6 +197,20 @@ export class PluginHost {
       this.runtimeMap.set(id, rt);
     }
     return rt;
+  }
+
+  private collectAllInstalledSecretValues(): string[] {
+    const values: string[] = [];
+    for (const rec of this.database.getInstalledPlugins()) {
+      values.push(...this.secretStore.getAllPlainSecretValues(rec.id));
+    }
+    return values;
+  }
+
+  private resetLiveDayStartMarkers(): void {
+    for (const rt of this.runtimeMap.values()) {
+      rt.lastLiveDayStartTradeDate = null;
+    }
   }
 
   private appendHostLog(
@@ -272,6 +304,10 @@ export class PluginHost {
     return this.runtimeMap.get(pluginId)?.manifest ?? null;
   }
 
+  getPluginRevision(pluginId: string): number {
+    return this.runtimeMap.get(pluginId)?.revision ?? 1;
+  }
+
   getLogs(pluginId: string): PluginLogEntry[] {
     return [...(this.runtimeMap.get(pluginId)?.logs ?? [])];
   }
@@ -290,6 +326,9 @@ export class PluginHost {
         rt.lastError = diskSha256
           ? '检测到本地插件文件已被修改（SHA-256 变更），已暂停加载，请确认后重新加载。'
           : '插件托管文件缺失，请重新导入或卸载该插件。';
+        if (this.worker && this.workerReady) {
+          void this.unloadPluginFromLiveWorker(record.id);
+        }
       }
 
       let configValues: PluginConfigValues = { global: {}, perSymbol: {} };
@@ -361,16 +400,37 @@ export class PluginHost {
     });
     this.worker = transport;
     this.workerReady = false;
-    this.lastEnteredPluginId = null;
+    this.lastEntered = null;
+    this.recentWorkerStderr = [];
 
     this.workerReadyPromise = new Promise<void>((resolve, reject) => {
       let readySettled = false;
       const readyTimer = setTimeout(() => {
         if (!readySettled) {
           readySettled = true;
+          this.intentionalRestart = true;
+          transport.kill();
+          this.cleanupWorkerRefs();
           reject(new Error('插件子进程启动超时'));
         }
       }, 5000);
+
+      this.unsubWorkerStderr =
+        transport.onStderr?.((chunk) => {
+          const text = redactSecretValues(chunk, this.collectAllInstalledSecretValues()).trim();
+          if (!text) return;
+          for (const line of text.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            this.recentWorkerStderr.push(trimmed.slice(0, 400));
+            if (this.recentWorkerStderr.length > 8) {
+              this.recentWorkerStderr.shift();
+            }
+          }
+          if (this.lastEntered && this.runtimeMap.has(this.lastEntered.pluginId)) {
+            this.appendHostLog(this.lastEntered.pluginId, 'error', `stderr: ${text.slice(0, 500)}`);
+          }
+        }) ?? null;
 
       this.unsubWorkerMsg = transport.onMessage((raw) => {
         if (!raw || typeof raw !== 'object') return;
@@ -385,16 +445,33 @@ export class PluginHost {
           return;
         }
         if (msg.type === 'eval-enter') {
-          this.lastEnteredPluginId = msg.pluginId;
+          if (msg.kind === 'live' || msg.kind === 'lifecycle') {
+            this.lastEntered = { pluginId: msg.pluginId, seq: msg.seq, kind: msg.kind };
+          }
           return;
         }
         if (msg.type === 'eval-leave') {
-          if (this.lastEnteredPluginId === msg.pluginId) {
-            this.lastEnteredPluginId = null;
+          if (
+            this.lastEntered &&
+            this.lastEntered.pluginId === msg.pluginId &&
+            this.lastEntered.seq === msg.seq
+          ) {
+            this.lastEntered = null;
           }
           return;
         }
         if (msg.type === 'log') {
+          if (msg.pluginId === '__worker__') {
+            const safeMsg = redactSecretValues(
+              msg.entry.message,
+              this.collectAllInstalledSecretValues()
+            );
+            this.recentWorkerStderr.push(safeMsg.slice(0, 400));
+            if (this.recentWorkerStderr.length > 8) {
+              this.recentWorkerStderr.shift();
+            }
+            return;
+          }
           const rt = this.getOrCreateRuntime(msg.pluginId);
           const safeEntry: PluginLogEntry = {
             ...msg.entry,
@@ -426,7 +503,11 @@ export class PluginHost {
         if (!readySettled) {
           readySettled = true;
           clearTimeout(readyTimer);
-          reject(new Error(`插件子进程在就绪前退出（code=${String(code)}）`));
+          const stderrDetail =
+            this.recentWorkerStderr.length > 0
+              ? ` | stderr: ${this.recentWorkerStderr.slice(-3).join(' ; ')}`
+              : '';
+          reject(new Error(`插件子进程在就绪前退出（code=${String(code)}${stderrDetail}）`));
         }
         this.handleWorkerExit(transport, code);
       });
@@ -440,12 +521,15 @@ export class PluginHost {
 
     this.unsubWorkerMsg?.();
     this.unsubWorkerExit?.();
+    this.unsubWorkerStderr?.();
     this.unsubWorkerMsg = null;
     this.unsubWorkerExit = null;
+    this.unsubWorkerStderr = null;
     this.worker = null;
     this.workerReady = false;
     this.workerReadyPromise = null;
-    this.lastEnteredPluginId = null;
+    this.lastEntered = null;
+    this.resetLiveDayStartMarkers();
 
     // 拒绝所有挂起中的 RPC
     for (const [reqId, pending] of this.pendingRpcs.entries()) {
@@ -477,7 +561,11 @@ export class PluginHost {
 
     // 非看门狗导致的意外崩溃：有界退避自动重启最多 3 次
     this.crashRestartCount += 1;
-    this.lastCrashError = `插件子进程意外退出（code=${String(code)}）`;
+    const stderrHint =
+      this.recentWorkerStderr.length > 0
+        ? ` | ${this.recentWorkerStderr.slice(-2).join(' ; ')}`
+        : '';
+    this.lastCrashError = `插件子进程意外退出（code=${String(code)}${stderrHint}）`;
     if (this.crashRestartCount > this.maxCrashRestarts) {
       this.crashLimitReached = true;
       this.emitStateChanged();
@@ -500,21 +588,23 @@ export class PluginHost {
   private sendRpc<T>(
     messageFactory: (reqId: number) => HostToWorkerMessage,
     timeoutMs: number,
-    kind: PendingRpc['kind']
+    kind: PendingRpc['kind'],
+    expectedSeq?: number
   ): Promise<T> {
     if (!this.worker) {
       return Promise.reject(new Error('插件子进程未启动'));
     }
     const reqId = this.nextReqId++;
     const message = messageFactory(reqId);
+    const traceSeq = expectedSeq ?? (kind === 'lifecycle' ? reqId : undefined);
 
     return new Promise<T>((resolve, reject) => {
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
               this.pendingRpcs.delete(reqId);
-              if (kind === 'live' || kind === 'replay') {
-                this.triggerWatchdogKill(kind, timeoutMs);
+              if (kind === 'live' || kind === 'lifecycle') {
+                this.triggerWatchdogKill(kind, timeoutMs, traceSeq);
               }
               reject(new Error(`插件子进程 ${kind} 看门狗超时（> ${timeoutMs}ms）`));
             }, timeoutMs)
@@ -525,20 +615,33 @@ export class PluginHost {
         reject,
         timer,
         kind,
+        expectedSeq: traceSeq,
       });
 
       this.worker?.postMessage(message);
     });
   }
 
-  private triggerWatchdogKill(kind: 'live' | 'replay', timeoutMs: number): void {
-    const culpritId = this.lastEnteredPluginId;
+  private triggerWatchdogKill(
+    kind: 'live' | 'lifecycle',
+    timeoutMs: number,
+    expectedSeq?: number
+  ): void {
+    const trace = this.lastEntered;
+    const culpritId =
+      trace &&
+      trace.kind === kind &&
+      (expectedSeq === undefined || trace.seq === expectedSeq || trace.seq === 0)
+        ? trace.pluginId
+        : null;
+
     if (culpritId) {
       const rt = this.getOrCreateRuntime(culpritId);
       rt.status = 'FAULTED';
       rt.consecutiveFaults = this.maxConsecutiveFaults;
-      rt.lastError = `插件执行超时触发${kind === 'live' ? '实盘' : '回放'}看门狗熔断（> ${timeoutMs}ms），已跳过加载`;
-      this.appendHostLog(culpritId, 'error', rt.lastError, kind === 'live' ? 'LIVE' : 'REPLAY');
+      const label = kind === 'live' ? '实盘评估' : '生命周期钩子';
+      rt.lastError = `插件${label}超时触发看门狗熔断（> ${timeoutMs}ms），已跳过加载`;
+      this.appendHostLog(culpritId, 'error', rt.lastError, 'LIVE');
     }
 
     this.killingForWatchdog = true;
@@ -548,6 +651,15 @@ export class PluginHost {
       target.kill();
     }
     this.emitStateChanged();
+  }
+
+  private async unloadPluginFromLiveWorker(pluginId: string): Promise<void> {
+    if (!this.worker || !this.workerReady) return;
+    await this.sendRpc(
+      (reqId) => ({ type: 'unload-plugin', reqId, pluginId }),
+      Math.min(this.lifecycleWatchdogMs, 3000),
+      'lifecycle'
+    ).catch(() => {});
   }
 
   private buildLoadSpecsForRecords(records: readonly InstalledPluginRecord[]): WorkerLoadPluginSpec[] {
@@ -589,10 +701,16 @@ export class PluginHost {
   }
 
   /**
-   * 同步已启用且未熔断的插件到常驻子进程（懒启动；若无已启用插件且无回放需求，不启动子进程）。
+   * 同步已启用且未熔断的插件到常驻实盘子进程（单飞串行队列 + 懒启动；若无已启用插件则不启动子进程）。
    */
   async ensureWorkerAndSyncPlugins(): Promise<void> {
-    const run = async (): Promise<void> => {
+    if (this.syncInFlight) {
+      this.syncPending = true;
+      await this.syncInFlight;
+      return;
+    }
+
+    const runOnce = async (): Promise<void> => {
       const checks = this.importService.verifyInstalledHashes();
       const validEnabledRecords: InstalledPluginRecord[] = [];
 
@@ -617,8 +735,8 @@ export class PluginHost {
         if (this.worker && this.workerReady) {
           await this.sendRpc(
             (reqId) => ({ type: 'load-plugins', reqId, plugins: [] }),
-            5000,
-            'generic'
+            Math.min(this.lifecycleWatchdogMs, 5000),
+            'lifecycle'
           ).catch(() => {});
         }
         this.emitStateChanged();
@@ -633,8 +751,8 @@ export class PluginHost {
       const specs = this.buildLoadSpecsForRecords(validEnabledRecords);
       const res = await this.sendRpc<WorkerLoadPluginsResponse>(
         (reqId) => ({ type: 'load-plugins', reqId, plugins: specs }),
-        8000,
-        'generic'
+        this.lifecycleWatchdogMs,
+        'lifecycle'
       );
 
       for (const item of res.loaded) {
@@ -645,8 +763,12 @@ export class PluginHost {
           rt.lastError = null;
         } else {
           rt.status = 'FAULTED';
-          rt.lastError = item.error ?? '插件加载失败';
-          this.appendHostLog(item.id, 'error', `加载失败: ${rt.lastError}`);
+          const safeErr = redactSecretValues(
+            item.error ?? '插件加载失败',
+            this.secretStore.getAllPlainSecretValues(item.id)
+          );
+          rt.lastError = safeErr;
+          this.appendHostLog(item.id, 'error', `加载失败: ${safeErr}`);
         }
       }
 
@@ -660,13 +782,19 @@ export class PluginHost {
       this.emitStateChanged();
     };
 
-    const promise = run();
-    this.syncPluginsPromise = promise;
+    const runner = (async () => {
+      do {
+        this.syncPending = false;
+        await runOnce();
+      } while (this.syncPending && !this.disposing);
+    })();
+
+    this.syncInFlight = runner;
     try {
-      await promise;
+      await runner;
     } finally {
-      if (this.syncPluginsPromise === promise) {
-        this.syncPluginsPromise = null;
+      if (this.syncInFlight === runner) {
+        this.syncInFlight = null;
       }
     }
   }
@@ -722,14 +850,14 @@ export class PluginHost {
       this.hydrateSignalGateForTradeDate(frame.tradeDate);
     }
 
-    if (this.syncPluginsPromise) {
-      await this.syncPluginsPromise.catch(() => {});
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => {});
     }
     if (!this.worker || !this.workerReady) {
       await this.ensureWorkerAndSyncPlugins();
     }
 
-    const activeNow = this.getActiveLivePluginIds();
+    let activeNow = this.getActiveLivePluginIds();
     if (activeNow.length === 0 || !this.worker) {
       return {
         timedOut: false,
@@ -739,6 +867,63 @@ export class PluginHost {
         badgesBySymbol: {},
         warnings: [],
       };
+    }
+
+    // 独立生命周期 RPC 执行异步 onDayStart，绝不放入 500ms 同步帧看门狗内 await
+    if (frame.tradeDate) {
+      const needsDayStart = activeNow.filter((id) => {
+        const rt = this.runtimeMap.get(id);
+        if (!rt) return false;
+        if (rt.lastLiveDayStartTradeDate === frame.tradeDate) return false;
+        return rt.manifest === null || rt.manifest.hooks.onDayStart;
+      });
+      if (needsDayStart.length > 0 && this.worker && this.workerReady) {
+        try {
+          await this.sendRpc(
+            (reqId) => ({
+              type: 'run-day-start',
+              reqId,
+              tradeDate: frame.tradeDate!,
+              prevTradeDate: frame.prevTradeDate,
+              activePluginIds: needsDayStart,
+            }),
+            this.lifecycleWatchdogMs,
+            'lifecycle'
+          );
+          for (const id of needsDayStart) {
+            const rt = this.runtimeMap.get(id);
+            if (rt) rt.lastLiveDayStartTradeDate = frame.tradeDate;
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            timedOut: msg.includes('看门狗超时'),
+            stale: true,
+            signals: [],
+            overlaysBySymbol: {},
+            badgesBySymbol: {},
+            warnings: [msg],
+          };
+        }
+        activeNow = this.getActiveLivePluginIds();
+        if (activeNow.length === 0 || !this.worker || !this.workerReady) {
+          return {
+            timedOut: false,
+            stale: false,
+            signals: [],
+            overlaysBySymbol: {},
+            badgesBySymbol: {},
+            warnings: [],
+          };
+        }
+      }
+      // 对于无 onDayStart 钩子的活跃插件，也记录当前交易日标记（worker 会在帧内同步清 state）
+      for (const id of activeNow) {
+        const rt = this.runtimeMap.get(id);
+        if (rt && rt.lastLiveDayStartTradeDate !== frame.tradeDate) {
+          rt.lastLiveDayStartTradeDate = frame.tradeDate;
+        }
+      }
     }
 
     const seq = this.nextEvalSeq++;
@@ -752,13 +937,15 @@ export class PluginHost {
           activePluginIds: activeNow,
         }),
         this.liveWatchdogMs,
-        'live'
+        'live',
+        seq
       );
 
       const allSignals: SanitizedPluginSignal[] = [];
       const orderedOverlays: Array<Record<string, SanitizedPluginSymbolOverlay>> = [];
       const orderedBadges: Array<Record<string, SanitizedPluginBadge[]>> = [];
       const warnings: string[] = [];
+      const newlyFaultedIds: string[] = [];
       let statusMutated = false;
 
       for (const outcome of response.outcomes) {
@@ -770,8 +957,14 @@ export class PluginHost {
         const overBudget = outcome.durationMs > this.evalBudgetMs;
         if (outcome.error || overBudget) {
           rt.consecutiveFaults += 1;
+          const safeOutcomeErr = outcome.error
+            ? redactSecretValues(
+                outcome.error,
+                this.secretStore.getAllPlainSecretValues(outcome.pluginId)
+              )
+            : null;
           rt.lastError =
-            outcome.error ??
+            safeOutcomeErr ??
             `单帧 evaluate 耗时 ${outcome.durationMs.toFixed(1)}ms 超过预算 ${this.evalBudgetMs}ms`;
           if (overBudget && !outcome.error) {
             this.appendHostLog(outcome.pluginId, 'warn', rt.lastError, 'LIVE');
@@ -780,6 +973,7 @@ export class PluginHost {
             rt.status = 'FAULTED';
             rt.lastError = `连续 ${rt.consecutiveFaults} 次故障（${rt.lastError}），已熔断暂停评估`;
             this.appendHostLog(outcome.pluginId, 'error', rt.lastError, 'LIVE');
+            newlyFaultedIds.push(outcome.pluginId);
             statusMutated = true;
           }
           continue;
@@ -805,6 +999,11 @@ export class PluginHost {
           orderedBadges.push(outcome.result.badges);
           warnings.push(...outcome.result.warnings);
         }
+      }
+
+      // 熔断后立即从实盘 Worker 卸载该插件，停用其 onSchedule 定时器与 onAlert 订阅
+      if (newlyFaultedIds.length > 0) {
+        await Promise.all(newlyFaultedIds.map((id) => this.unloadPluginFromLiveWorker(id)));
       }
 
       if (statusMutated) {
@@ -837,7 +1036,7 @@ export class PluginHost {
   }
 
   // ---------------------------------------------------------------------------
-  // 独立复盘回放批量 RPC
+  // 独立复盘回放按需子进程（与常驻实盘 Worker 物理隔离事件循环、看门狗与模块缓存）
   // ---------------------------------------------------------------------------
 
   async runReplayDay(request: WorkerReplayDayRequest): Promise<SparseReplayPluginResult> {
@@ -852,33 +1051,141 @@ export class PluginHost {
       };
     }
 
-    if (this.crashLimitReached) {
-      return {
-        generation: request.generation,
-        tradeDate: request.tradeDate,
-        bySymbol: {},
-        signals: [],
-        stats: [],
-        error: '插件子进程已达异常崩溃上限，请到「设置 → 插件扩展」手动重启插件进程。',
-      };
+    // 取消仍在运行的旧世代回放子进程
+    if (request.generation > this.latestReplayGeneration) {
+      this.latestReplayGeneration = request.generation;
+      for (const staleWorker of [...this.activeReplayWorkers]) {
+        staleWorker.kill();
+      }
     }
 
+    const replayTransport = this.transportFactory({
+      modulePath: this.workerEntryPath,
+      args: ['--replay-worker'],
+      env: createSanitizedWorkerEnv(),
+      serviceName: 'ashare-volpulse-plugin-replay-worker',
+    });
+    this.activeReplayWorkers.add(replayTransport);
+
+    let replayEnteredPluginId: string | null = null;
+    const replayStderrLines: string[] = [];
+    const unsubs: Array<() => void> = [];
+
     try {
-      await this.spawnWorker();
-      return await this.sendRpc<SparseReplayPluginResult>(
-        (reqId) => ({ type: 'run-replay-day', reqId, payload: request }),
-        this.replayWatchdogMs,
-        'replay'
-      );
-    } catch (err: unknown) {
-      return {
-        generation: request.generation,
-        tradeDate: request.tradeDate,
-        bySymbol: {},
-        signals: [],
-        stats: [],
-        error: err instanceof Error ? err.message : String(err),
-      };
+      return await new Promise<SparseReplayPluginResult>((resolve) => {
+        let settled = false;
+        let readyTimer: ReturnType<typeof setTimeout> | null = null;
+        let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+        const reqId = 1;
+
+        const finish = (result: SparseReplayPluginResult): void => {
+          if (settled) return;
+          settled = true;
+          if (readyTimer !== null) clearTimeout(readyTimer);
+          if (watchdogTimer !== null) clearTimeout(watchdogTimer);
+          resolve(result);
+        };
+
+        const unsubStderr = replayTransport.onStderr?.((chunk) => {
+          const safe = redactSecretValues(chunk, this.collectAllInstalledSecretValues()).trim();
+          if (safe) {
+            replayStderrLines.push(safe.slice(0, 300));
+            if (replayStderrLines.length > 5) replayStderrLines.shift();
+          }
+        });
+        if (unsubStderr) unsubs.push(unsubStderr);
+
+        readyTimer = setTimeout(() => {
+          replayTransport.kill();
+          finish({
+            generation: request.generation,
+            tradeDate: request.tradeDate,
+            bySymbol: {},
+            signals: [],
+            stats: [],
+            error: '复盘回放子进程启动超时',
+          });
+        }, 5000);
+
+        unsubs.push(
+          replayTransport.onMessage((raw) => {
+            if (!raw || typeof raw !== 'object') return;
+            const msg = raw as WorkerToHostMessage;
+            if (msg.type === 'ready') {
+              if (readyTimer !== null) {
+                clearTimeout(readyTimer);
+                readyTimer = null;
+              }
+              watchdogTimer = setTimeout(() => {
+                const culpritHint = replayEnteredPluginId ? `（涉嫌插件：${replayEnteredPluginId}）` : '';
+                replayTransport.kill();
+                finish({
+                  generation: request.generation,
+                  tradeDate: request.tradeDate,
+                  bySymbol: {},
+                  signals: [],
+                  stats: [],
+                  error: `复盘插件执行超时触发看门狗（> ${this.replayWatchdogMs}ms）${culpritHint}`,
+                });
+              }, this.replayWatchdogMs);
+
+              replayTransport.postMessage({
+                type: 'run-replay-day',
+                reqId,
+                payload: request,
+              } satisfies HostToWorkerMessage);
+              return;
+            }
+            if (msg.type === 'eval-enter' && msg.kind === 'replay') {
+              replayEnteredPluginId = msg.pluginId;
+              return;
+            }
+            if (msg.type === 'eval-leave' && replayEnteredPluginId === msg.pluginId) {
+              replayEnteredPluginId = null;
+              return;
+            }
+            if (msg.type === 'log' && msg.pluginId !== '__worker__') {
+              if (this.runtimeMap.has(msg.pluginId)) {
+                this.appendHostLog(msg.pluginId, msg.entry.level, msg.entry.message, 'REPLAY');
+              }
+              return;
+            }
+            if (msg.type === 'response' && msg.reqId === reqId) {
+              if (msg.ok) {
+                finish(msg.data as SparseReplayPluginResult);
+              } else {
+                finish({
+                  generation: request.generation,
+                  tradeDate: request.tradeDate,
+                  bySymbol: {},
+                  signals: [],
+                  stats: [],
+                  error: msg.error || '复盘回放子进程执行失败',
+                });
+              }
+            }
+          })
+        );
+
+        unsubs.push(
+          replayTransport.onExit((code) => {
+            const stderrHint =
+              replayStderrLines.length > 0 ? ` | ${replayStderrLines.slice(-2).join(' ; ')}` : '';
+            finish({
+              generation: request.generation,
+              tradeDate: request.tradeDate,
+              bySymbol: {},
+              signals: [],
+              stats: [],
+              error: `复盘回放子进程提前退出（code=${String(code)}${stderrHint}）`,
+            });
+          })
+        );
+      });
+    } finally {
+      for (const fn of unsubs) fn();
+      this.activeReplayWorkers.delete(replayTransport);
+      replayTransport.kill();
     }
   }
 
@@ -906,12 +1213,26 @@ export class PluginHost {
     const rt = this.getOrCreateRuntime(res.record.id);
     rt.manifest = res.manifest;
     rt.revision += 1;
+    rt.lastLiveDayStartTradeDate = null;
     rt.consecutiveFaults = 0;
     rt.lastError = null;
     rt.diskSha256 = res.record.sha256;
     rt.status = res.record.enabled ? 'ACTIVE' : 'DISABLED';
 
-    await this.ensureWorkerAndSyncPlugins();
+    try {
+      await this.ensureWorkerAndSyncPlugins();
+    } catch (err: unknown) {
+      const safeErr = redactSecretValues(
+        err instanceof Error ? err.message : String(err),
+        this.secretStore.getAllPlainSecretValues(res.record.id)
+      );
+      if ((rt.status as PluginRuntimeStatus) !== 'FAULTED') {
+        rt.status = 'FAULTED';
+        rt.lastError = safeErr;
+      }
+      this.appendHostLog(res.record.id, 'error', `首次加载失败: ${safeErr}`);
+      this.emitStateChanged();
+    }
     const item = this.getSnapshot().plugins.find((p) => p.id === res.record!.id);
     return {
       ok: true,
@@ -927,18 +1248,13 @@ export class PluginHost {
     const rt = this.getOrCreateRuntime(pluginId);
     if (!enabled) {
       rt.status = 'DISABLED';
-      if (this.worker) {
-        await this.sendRpc(
-          (reqId) => ({ type: 'unload-plugin', reqId, pluginId }),
-          5000,
-          'generic'
-        ).catch(() => {});
-      }
+      await this.unloadPluginFromLiveWorker(pluginId);
     } else {
       rt.consecutiveFaults = 0;
       rt.lastError = null;
+      rt.lastLiveDayStartTradeDate = null;
       rt.status = 'ACTIVE';
-      await this.ensureWorkerAndSyncPlugins();
+      await this.ensureWorkerAndSyncPlugins().catch(() => {});
     }
 
     const snap = this.getSnapshot();
@@ -1009,15 +1325,52 @@ export class PluginHost {
     const rt = this.getOrCreateRuntime(pluginId);
     rt.manifest = manifest;
     rt.revision += 1;
+    rt.lastLiveDayStartTradeDate = null;
     rt.consecutiveFaults = 0;
     rt.lastError = null;
     rt.diskSha256 = record.sha256;
     rt.status = record.enabled ? 'ACTIVE' : 'DISABLED';
 
-    await this.ensureWorkerAndSyncPlugins();
+    await this.ensureWorkerAndSyncPlugins().catch(() => {});
     const snap = this.getSnapshot();
     this.onStateChanged?.(snap);
     return snap;
+  }
+
+  private async terminateTransportAndWait(
+    transport: PluginWorkerTransport,
+    useShutdownRpc: boolean
+  ): Promise<void> {
+    let exited = false;
+    let resolveExit: (() => void) | null = null;
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve;
+    });
+    const unsubExit = transport.onExit(() => {
+      exited = true;
+      resolveExit?.();
+    });
+
+    try {
+      if (useShutdownRpc && transport === this.worker && this.workerReady) {
+        await this.sendRpc((reqId) => ({ type: 'shutdown', reqId }), 1500, 'generic').catch(() => {});
+        if (!exited) {
+          await Promise.race([
+            exitPromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+          ]);
+        }
+      }
+      if (!exited) {
+        transport.kill();
+        await Promise.race([
+          exitPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      }
+    } finally {
+      unsubExit();
+    }
   }
 
   /** 手动重启插件子进程（彻底释放 V8 ESM 模块缓存并清零崩溃重启配额） */
@@ -1031,29 +1384,20 @@ export class PluginHost {
     }
 
     if (this.worker) {
+      const currentWorker = this.worker;
       this.intentionalRestart = true;
-      try {
-        await this.sendRpc((reqId) => ({ type: 'shutdown', reqId }), 1500, 'generic');
-      } catch {
-        this.worker?.kill();
-      }
+      await this.terminateTransportAndWait(currentWorker, true);
       this.cleanupWorkerRefs();
     }
 
-    await this.ensureWorkerAndSyncPlugins();
+    await this.ensureWorkerAndSyncPlugins().catch(() => {});
     const snap = this.getSnapshot();
     this.onStateChanged?.(snap);
     return snap;
   }
 
   async uninstallPlugin(pluginId: string, removeDataDir = false): Promise<PluginManagerSnapshot> {
-    if (this.worker) {
-      await this.sendRpc(
-        (reqId) => ({ type: 'unload-plugin', reqId, pluginId }),
-        3000,
-        'generic'
-      ).catch(() => {});
-    }
+    await this.unloadPluginFromLiveWorker(pluginId);
     await this.importService.uninstallPlugin(pluginId, removeDataDir);
     this.runtimeMap.delete(pluginId);
     const snap = this.getSnapshot();
@@ -1064,12 +1408,17 @@ export class PluginHost {
   private cleanupWorkerRefs(): void {
     this.unsubWorkerMsg?.();
     this.unsubWorkerExit?.();
+    this.unsubWorkerStderr?.();
     this.unsubWorkerMsg = null;
     this.unsubWorkerExit = null;
+    this.unsubWorkerStderr = null;
     this.worker = null;
     this.workerReady = false;
     this.workerReadyPromise = null;
-    this.lastEnteredPluginId = null;
+    this.lastEntered = null;
+    this.intentionalRestart = false;
+    this.killingForWatchdog = false;
+    this.resetLiveDayStartMarkers();
     for (const [reqId, pending] of this.pendingRpcs.entries()) {
       this.pendingRpcs.delete(reqId);
       if (pending.timer !== null) clearTimeout(pending.timer);
@@ -1083,13 +1432,17 @@ export class PluginHost {
       clearTimeout(this.crashRestartTimer);
       this.crashRestartTimer = null;
     }
+    const replayStops = [...this.activeReplayWorkers].map((rw) =>
+      this.terminateTransportAndWait(rw, false)
+    );
+    this.activeReplayWorkers.clear();
+
     if (this.worker) {
-      try {
-        await this.sendRpc((reqId) => ({ type: 'shutdown', reqId }), 1500, 'generic');
-      } catch {
-        this.worker?.kill();
-      }
+      const currentWorker = this.worker;
+      this.intentionalRestart = true;
+      await this.terminateTransportAndWait(currentWorker, true);
       this.cleanupWorkerRefs();
     }
+    await Promise.all(replayStops);
   }
 }

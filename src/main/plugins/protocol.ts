@@ -173,11 +173,11 @@ export type HostToWorkerMessage =
       readonly plugins: readonly WorkerLoadPluginSpec[];
     }
   | {
-      readonly type: 'update-plugin-config';
+      readonly type: 'run-day-start';
       readonly reqId: number;
-      readonly pluginId: string;
-      readonly config: PluginConfigValues;
-      readonly secrets: PluginSecretsMap;
+      readonly tradeDate: string;
+      readonly prevTradeDate: string | null;
+      readonly activePluginIds: readonly string[];
     }
   | {
       readonly type: 'unload-plugin';
