@@ -440,6 +440,7 @@ export interface InstalledPluginRecord {
   readonly enabled: boolean;
   readonly replayEnabled: boolean;
   readonly configJson: string;
+  readonly manifestJson?: string | null;
   readonly sha256: string;
   readonly installedAt: number;
   readonly updatedAt: number;
@@ -464,6 +465,7 @@ export interface PluginImportPreview {
   readonly sha256: string;
   readonly sourcePreview: string;
   readonly staticMeta: PluginStaticMetaPreview;
+  readonly isExisting?: boolean;
   readonly existingVersion: string | null;
   readonly inheritedSecretCount: number;
   readonly expiresAt: number;
@@ -480,6 +482,9 @@ export interface PluginImportMismatchInfo {
   readonly runtimeId: string;
   readonly staticVersion: string | null;
   readonly runtimeVersion: string;
+  readonly isExisting?: boolean;
+  readonly existingVersion?: string | null;
+  readonly inheritedSecretCount?: number;
 }
 
 export interface PluginCommitImportResult {

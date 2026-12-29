@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { dialog, shell } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc';
+import { assertValidFieldKey, assertValidPluginId } from '../../shared/pluginSanitizers';
 import type {
   LivePluginBadgesPayload,
   LivePluginOverlaysPayload,
@@ -64,8 +65,9 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     IPC_CHANNELS.PLUGIN_SET_ENABLED,
     async (_event, pluginId: string, enabled: boolean): Promise<PluginManagerSnapshot> => {
+      const safeId = assertValidPluginId(pluginId);
       const host = requireHost();
-      const snap = await host.setPluginEnabled(pluginId, Boolean(enabled));
+      const snap = await host.setPluginEnabled(safeId, Boolean(enabled));
       void runtime.scheduler?.refreshNow().catch(() => {});
       return snap;
     }
@@ -74,15 +76,17 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     IPC_CHANNELS.PLUGIN_SET_REPLAY_ENABLED,
     (_event, pluginId: string, replayEnabled: boolean): PluginManagerSnapshot => {
-      return requireHost().setPluginReplayEnabled(pluginId, Boolean(replayEnabled));
+      const safeId = assertValidPluginId(pluginId);
+      return requireHost().setPluginReplayEnabled(safeId, Boolean(replayEnabled));
     }
   );
 
   ipcMain.handle(
     IPC_CHANNELS.PLUGIN_SAVE_CONFIG,
     async (_event, pluginId: string, config: unknown): Promise<PluginManagerSnapshot> => {
+      const safeId = assertValidPluginId(pluginId);
       const host = requireHost();
-      const snap = await host.savePluginConfig(pluginId, config);
+      const snap = await host.savePluginConfig(safeId, config);
       void runtime.scheduler?.refreshNow().catch(() => {});
       return snap;
     }
@@ -96,22 +100,27 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
       fieldKey: string,
       plainValue: string
     ): Promise<PluginManagerSnapshot> => {
-      return await requireHost().savePluginSecret(pluginId, fieldKey, plainValue);
+      const safeId = assertValidPluginId(pluginId);
+      const safeKey = assertValidFieldKey(fieldKey);
+      return await requireHost().savePluginSecret(safeId, safeKey, plainValue);
     }
   );
 
   ipcMain.handle(
     IPC_CHANNELS.PLUGIN_CLEAR_SECRET,
     async (_event, pluginId: string, fieldKey: string): Promise<PluginManagerSnapshot> => {
-      return await requireHost().clearPluginSecret(pluginId, fieldKey);
+      const safeId = assertValidPluginId(pluginId);
+      const safeKey = assertValidFieldKey(fieldKey);
+      return await requireHost().clearPluginSecret(safeId, safeKey);
     }
   );
 
   ipcMain.handle(
     IPC_CHANNELS.PLUGIN_RELOAD,
     async (_event, pluginId: string): Promise<PluginManagerSnapshot> => {
+      const safeId = assertValidPluginId(pluginId);
       const host = requireHost();
-      const snap = await host.reloadPlugin(pluginId);
+      const snap = await host.reloadPlugin(safeId);
       void runtime.scheduler?.refreshNow().catch(() => {});
       return snap;
     }
@@ -127,15 +136,17 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     IPC_CHANNELS.PLUGIN_UNINSTALL,
     async (_event, pluginId: string, removeDataDir?: boolean): Promise<PluginManagerSnapshot> => {
+      const safeId = assertValidPluginId(pluginId);
       const host = requireHost();
-      const snap = await host.uninstallPlugin(pluginId, Boolean(removeDataDir));
+      const snap = await host.uninstallPlugin(safeId, Boolean(removeDataDir));
       void runtime.scheduler?.refreshNow().catch(() => {});
       return snap;
     }
   );
 
   ipcMain.handle(IPC_CHANNELS.PLUGIN_GET_LOGS, (_event, pluginId: string): PluginLogEntry[] => {
-    return requireHost().getLogs(pluginId);
+    const safeId = assertValidPluginId(pluginId);
+    return requireHost().getLogs(safeId);
   });
 
   ipcMain.handle(IPC_CHANNELS.PLUGIN_OPEN_DIR, async (): Promise<boolean> => {

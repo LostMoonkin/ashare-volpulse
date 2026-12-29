@@ -27,7 +27,10 @@ export function PluginImportModal({
   onConfirm,
   onCancel,
 }: PluginImportModalProps) {
-  const isOverwrite = preview.existingVersion !== null || preview.inheritedSecretCount > 0;
+  const isOverwrite =
+    Boolean(preview.isExisting) ||
+    preview.existingVersion !== null ||
+    preview.inheritedSecretCount > 0;
   const sizeKb = (preview.fileSizeBytes / 1024).toFixed(1);
 
   return (
@@ -131,6 +134,22 @@ export function PluginImportModal({
           </div>
         )}
 
+        {preview.staticMeta.id === null && !mismatch && (
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: '6px',
+              fontSize: '12px',
+              background: 'rgba(210, 153, 34, 0.14)',
+              border: '1px solid rgba(210, 153, 34, 0.45)',
+              color: '#e3b341',
+            }}
+          >
+            静态源码未能解析出插件 ID（可能为动态构造），点击安装后将在一次性校验进程核实实际 ID
+            并强制要求二次确认（若覆盖同名插件会明确提示继承密钥数量）。
+          </div>
+        )}
+
         {mismatch && (
           <div
             style={{
@@ -146,11 +165,24 @@ export function PluginImportModal({
               <strong>警告：运行时导出与静态预览不一致！</strong>
             </div>
             <div>
-              ID：预览 <code>{mismatch.staticId ?? '无'}</code> vs 实际{' '}
+              ID：预览 <code>{mismatch.staticId ?? '未识别'}</code> vs 实际{' '}
               <code>{mismatch.runtimeId}</code>；版本：预览{' '}
-              <code>{mismatch.staticVersion ?? '无'}</code> vs 实际{' '}
+              <code>{mismatch.staticVersion ?? '未识别'}</code> vs 实际{' '}
               <code>{mismatch.runtimeVersion}</code>。
             </div>
+            {mismatch.isExisting && (
+              <div style={{ marginTop: '4px', color: '#e3b341' }}>
+                注意：运行时实际 ID <code>{mismatch.runtimeId}</code> 已存在（版本变更：
+                <code>{mismatch.existingVersion ?? '未知'}</code> →{' '}
+                <code>{mismatch.runtimeVersion}</code>），继续安装将覆盖旧版并
+                {(mismatch.inheritedSecretCount ?? 0) > 0 ? (
+                  <strong>继承 {mismatch.inheritedSecretCount} 个已保存密钥</strong>
+                ) : (
+                  <span>保留非敏感参数</span>
+                )}
+                。
+              </div>
+            )}
           </div>
         )}
 

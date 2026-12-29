@@ -172,7 +172,8 @@ module.exports = {
       'utf8'
     );
     const p2 = service.previewImportFile(v2Path);
-    expect(p2.existingVersion).toBe('1.0.0');
+    expect(p2.isExisting).toBe(true);
+    expect(p2.existingVersion).toBe('2.0.0');
     expect(p2.inheritedSecretCount).toBe(1);
     const upgraded = await service.commitImport(p2.previewToken);
     expect(upgraded.ok).toBe(true);

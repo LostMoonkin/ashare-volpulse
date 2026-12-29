@@ -11,6 +11,7 @@ import {
   extractSecretFieldKeys,
   mergePluginBadges,
   mergePluginOverlays,
+  parseAndSanitizeConfigJson,
   redactSecretValues,
   sanitizeConfigValues,
 } from '../../shared/pluginSanitizers';
@@ -19,7 +20,6 @@ import type {
   PluginAlertCallbackEvent,
   PluginCommitImportOptions,
   PluginCommitImportResult,
-  PluginConfigValues,
   PluginImportPreview,
   PluginItemView,
   PluginLogEntry,
@@ -213,6 +213,19 @@ export class PluginHost {
     }
   }
 
+  /** 从 SQLite 持久化的 manifest_json 水合元信息，确保重启后停用/仅复盘插件依然完整可用 */
+  private hydrateManifestFromRecord(record: InstalledPluginRecord, rt: PluginRuntimeState): void {
+    if (rt.manifest !== null || !record.manifestJson) return;
+    try {
+      const parsed = JSON.parse(record.manifestJson) as PluginManifestSummary;
+      if (parsed && typeof parsed === 'object' && parsed.id === record.id && parsed.apiVersion === 1) {
+        rt.manifest = parsed;
+      }
+    } catch {
+      // 忽略损坏的 manifestJson，待下次加载时自动修复
+    }
+  }
+
   private appendHostLog(
     pluginId: string,
     level: PluginLogEntry['level'],
@@ -263,6 +276,7 @@ export class PluginHost {
 
     for (const check of checks) {
       const rt = this.getOrCreateRuntime(check.record.id);
+      this.hydrateManifestFromRecord(check.record, rt);
       rt.diskSha256 = check.diskSha256;
       if (!check.hashMatches) {
         rt.status = 'MODIFIED_PENDING_CONFIRM';
@@ -319,6 +333,7 @@ export class PluginHost {
     const plugins: PluginItemView[] = checks.map((check) => {
       const { record, filePath, diskSha256, hashMatches } = check;
       const rt = this.getOrCreateRuntime(record.id);
+      this.hydrateManifestFromRecord(record, rt);
       rt.diskSha256 = diskSha256;
 
       if (!hashMatches && rt.status !== 'MODIFIED_PENDING_CONFIRM') {
@@ -331,15 +346,7 @@ export class PluginHost {
         }
       }
 
-      let configValues: PluginConfigValues = { global: {}, perSymbol: {} };
-      try {
-        const parsed = JSON.parse(record.configJson) as unknown;
-        configValues = rt.manifest
-          ? sanitizeConfigValues(rt.manifest.configSchema, parsed)
-          : ((parsed && typeof parsed === 'object' ? parsed : { global: {}, perSymbol: {} }) as PluginConfigValues);
-      } catch {
-        configValues = sanitizeConfigValues(rt.manifest?.configSchema, {});
-      }
+      const configValues = parseAndSanitizeConfigJson(record.configJson, rt.manifest?.configSchema);
 
       const secretKeys = extractSecretFieldKeys(rt.manifest?.configSchema);
       const secretStatuses = this.secretStore.getPluginSecretStatuses(record.id, secretKeys);
@@ -666,24 +673,16 @@ export class PluginHost {
     const specs: WorkerLoadPluginSpec[] = [];
     for (const record of records) {
       const rt = this.getOrCreateRuntime(record.id);
+      this.hydrateManifestFromRecord(record, rt);
       if (!record.enabled || rt.status === 'FAULTED' || rt.status === 'MODIFIED_PENDING_CONFIRM') {
         continue;
       }
-      let config: PluginConfigValues = { global: {}, perSymbol: {} };
-      try {
-        const parsed = JSON.parse(record.configJson) as unknown;
-        config = rt.manifest
-          ? sanitizeConfigValues(rt.manifest.configSchema, parsed)
-          : ((parsed && typeof parsed === 'object' ? parsed : { global: {}, perSymbol: {} }) as PluginConfigValues);
-      } catch {
-        config = { global: {}, perSymbol: {} };
-      }
+      const config = parseAndSanitizeConfigJson(record.configJson, rt.manifest?.configSchema);
 
-      const secretKeys = extractSecretFieldKeys(rt.manifest?.configSchema);
-      const secrets = this.secretStore.getPluginSecrets(
-        record.id,
-        secretKeys.length > 0 ? secretKeys : undefined
-      );
+      // 当 manifest 已知时严格按 schema 声明的 secret 字段过滤下发（无声明则下发空对象 {}，防止旧废弃密钥泄露）
+      const secrets = rt.manifest
+        ? this.secretStore.getPluginSecrets(record.id, extractSecretFieldKeys(rt.manifest.configSchema))
+        : {};
 
       specs.push({
         id: record.id,
@@ -761,6 +760,12 @@ export class PluginHost {
           rt.manifest = item.manifest;
           rt.status = 'ACTIVE';
           rt.lastError = null;
+          // 持久化最新 manifest_json（兼容旧库自愈）
+          const rec = this.database.getInstalledPlugin(item.id);
+          const nextManifestJson = JSON.stringify(item.manifest);
+          if (rec && rec.manifestJson !== nextManifestJson) {
+            this.database.updateInstalledPlugin(item.id, { manifestJson: nextManifestJson });
+          }
         } else {
           rt.status = 'FAULTED';
           const safeErr = redactSecretValues(
@@ -1278,7 +1283,13 @@ export class PluginHost {
     const existing = this.database.getInstalledPlugin(pluginId);
     if (!existing) throw new Error(`插件不存在：${pluginId}`);
     const rt = this.getOrCreateRuntime(pluginId);
-    const sanitized = sanitizeConfigValues(rt.manifest?.configSchema, rawConfig);
+    this.hydrateManifestFromRecord(existing, rt);
+    const sanitized = rt.manifest
+      ? sanitizeConfigValues(rt.manifest.configSchema, rawConfig)
+      : parseAndSanitizeConfigJson(
+          typeof rawConfig === 'string' ? rawConfig : JSON.stringify(rawConfig ?? {}),
+          null
+        );
     this.database.updateInstalledPlugin(pluginId, {
       configJson: JSON.stringify(sanitized),
     });

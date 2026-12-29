@@ -124,6 +124,56 @@ export function validatePluginId(id: unknown): { valid: boolean; reason?: string
   return { valid: true };
 }
 
+/** 断言插件 ID 合法（非法则抛错，统一收口 IPC、存储与路径拼接入口） */
+export function assertValidPluginId(id: unknown): string {
+  const res = validatePluginId(id);
+  if (!res.valid) {
+    throw new Error(res.reason ?? '非法插件 ID');
+  }
+  return id as string;
+}
+
+/** 校验配置/密钥字段名（阻断原型污染与非法字符） */
+export function validateFieldKey(key: unknown): { valid: boolean; reason?: string } {
+  if (typeof key !== 'string' || !FIELD_KEY_REGEX.test(key) || FORBIDDEN_FIELD_KEYS.has(key)) {
+    return { valid: false, reason: `非法字段名：${String(key)}` };
+  }
+  return { valid: true };
+}
+
+/** 断言配置/密钥字段名合法 */
+export function assertValidFieldKey(key: unknown): string {
+  const res = validateFieldKey(key);
+  if (!res.valid) {
+    throw new Error(res.reason ?? '非法字段名');
+  }
+  return key as string;
+}
+
+/** 安全解析并按 schema 清洗已持久化的 configJson（无 schema 时保底保留已有键值防清空） */
+export function parseAndSanitizeConfigJson(
+  configJson: string,
+  schema?: PluginConfigSchema | null
+): PluginConfigValues {
+  try {
+    const parsed = JSON.parse(configJson) as unknown;
+    if (schema) {
+      return sanitizeConfigValues(schema, parsed);
+    }
+    if (isPlainRecord(parsed)) {
+      const globalObj = isPlainRecord(parsed.global) ? { ...parsed.global } : {};
+      const perSymbolObj = isPlainRecord(parsed.perSymbol) ? { ...parsed.perSymbol } : {};
+      return {
+        global: globalObj as Record<string, PluginConfigPrimitive>,
+        perSymbol: perSymbolObj as Record<string, Record<string, PluginConfigPrimitive>>,
+      };
+    }
+    return { global: {}, perSymbol: {} };
+  } catch {
+    return sanitizeConfigValues(schema ?? null, {});
+  }
+}
+
 /** 严格白名单校验颜色字符串（拒绝 CSS/HTML 注入） */
 export function isSafeColor(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
@@ -920,8 +970,13 @@ export function mergePluginBadges(
   return { bySymbol, warnings };
 }
 
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
- * 日志与错误文本脱敏：将已配置的非空密钥明文替换为 `[REDACTED]`（按长度降序避免子串截断残留）
+ * 日志与错误文本脱敏：单趟正则将所有已配置的非空密钥明文替换为 `[REDACTED]`
+ * （按长度降序构造交替分支，单趟替换避免短密钥（如 "ED"）二次切碎已生成的 `[REDACTED]`）。
  */
 export function redactSecretValues(
   text: string,
@@ -939,11 +994,8 @@ export function redactSecretValues(
 
   if (nonEmpty.length === 0) return text;
 
-  let output = text;
-  for (const secret of nonEmpty) {
-    output = output.split(secret).join('[REDACTED]');
-  }
-  return output;
+  const pattern = new RegExp(nonEmpty.map(escapeRegExp).join('|'), 'g');
+  return text.replace(pattern, '[REDACTED]');
 }
 
 /** 深冻结对象与数组（用于向各插件传递隔离只读 DTO，防止插件间无意串改） */

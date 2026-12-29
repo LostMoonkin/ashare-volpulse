@@ -129,11 +129,19 @@ export class AppDatabase {
         enabled INTEGER NOT NULL DEFAULT 1,
         replay_enabled INTEGER NOT NULL DEFAULT 1,
         config_json TEXT NOT NULL DEFAULT '{}',
+        manifest_json TEXT,
         sha256 TEXT NOT NULL,
         installed_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
     `);
+
+    const pluginColumns = this.db.prepare('PRAGMA table_info(installed_plugins)').all() as Array<{
+      name: string;
+    }>;
+    if (!pluginColumns.some((col) => col.name === 'manifest_json')) {
+      this.db.exec('ALTER TABLE installed_plugins ADD COLUMN manifest_json TEXT');
+    }
 
     // 兼容旧版数据库平滑幂等迁移：
     // 放宽 alert_events.direction / slope / window_multiple / cum_ratio 为可空，
@@ -867,15 +875,16 @@ export class AppDatabase {
       .prepare(
         `INSERT INTO installed_plugins (
            id, file_name, module_format, enabled, replay_enabled,
-           config_json, sha256, installed_at, updated_at
+           config_json, manifest_json, sha256, installed_at, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            file_name = excluded.file_name,
            module_format = excluded.module_format,
            enabled = excluded.enabled,
            replay_enabled = excluded.replay_enabled,
            config_json = excluded.config_json,
+           manifest_json = COALESCE(excluded.manifest_json, installed_plugins.manifest_json),
            sha256 = excluded.sha256,
            updated_at = excluded.updated_at`
       )
@@ -886,6 +895,7 @@ export class AppDatabase {
         record.enabled ? 1 : 0,
         record.replayEnabled ? 1 : 0,
         record.configJson,
+        record.manifestJson ?? null,
         record.sha256,
         record.installedAt,
         record.updatedAt
@@ -896,7 +906,7 @@ export class AppDatabase {
     const rows = this.db
       .prepare(
         `SELECT id, file_name, module_format, enabled, replay_enabled,
-                config_json, sha256, installed_at, updated_at
+                config_json, manifest_json, sha256, installed_at, updated_at
          FROM installed_plugins
          ORDER BY installed_at ASC, id ASC`
       )
@@ -907,6 +917,7 @@ export class AppDatabase {
       enabled: number;
       replay_enabled: number;
       config_json: string;
+      manifest_json: string | null;
       sha256: string;
       installed_at: number;
       updated_at: number;
@@ -919,6 +930,7 @@ export class AppDatabase {
       enabled: r.enabled === 1,
       replayEnabled: r.replay_enabled === 1,
       configJson: r.config_json,
+      manifestJson: r.manifest_json ?? null,
       sha256: r.sha256,
       installedAt: r.installed_at,
       updatedAt: r.updated_at,
@@ -929,7 +941,7 @@ export class AppDatabase {
     const row = this.db
       .prepare(
         `SELECT id, file_name, module_format, enabled, replay_enabled,
-                config_json, sha256, installed_at, updated_at
+                config_json, manifest_json, sha256, installed_at, updated_at
          FROM installed_plugins
          WHERE id = ?`
       )
@@ -941,6 +953,7 @@ export class AppDatabase {
           enabled: number;
           replay_enabled: number;
           config_json: string;
+          manifest_json: string | null;
           sha256: string;
           installed_at: number;
           updated_at: number;
@@ -955,6 +968,7 @@ export class AppDatabase {
       enabled: row.enabled === 1,
       replayEnabled: row.replay_enabled === 1,
       configJson: row.config_json,
+      manifestJson: row.manifest_json ?? null,
       sha256: row.sha256,
       installedAt: row.installed_at,
       updatedAt: row.updated_at,
@@ -969,6 +983,7 @@ export class AppDatabase {
       enabled?: boolean;
       replayEnabled?: boolean;
       configJson?: string;
+      manifestJson?: string | null;
       sha256?: string;
       updatedAt?: number;
     }
@@ -984,6 +999,7 @@ export class AppDatabase {
              enabled = ?,
              replay_enabled = ?,
              config_json = ?,
+             manifest_json = ?,
              sha256 = ?,
              updated_at = ?
          WHERE id = ?`
@@ -994,6 +1010,7 @@ export class AppDatabase {
         (patch.enabled ?? existing.enabled) ? 1 : 0,
         (patch.replayEnabled ?? existing.replayEnabled) ? 1 : 0,
         patch.configJson ?? existing.configJson,
+        patch.manifestJson !== undefined ? patch.manifestJson : (existing.manifestJson ?? null),
         patch.sha256 ?? existing.sha256,
         patch.updatedAt ?? Date.now(),
         id

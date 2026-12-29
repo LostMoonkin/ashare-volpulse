@@ -8,7 +8,11 @@ import {
   PLUGIN_VALIDATE_TIMEOUT_MS,
   PLUGINS_DIR_NAME,
 } from '../../shared/constants';
-import { sanitizeConfigValues } from '../../shared/pluginSanitizers';
+import {
+  assertValidPluginId,
+  parseAndSanitizeConfigJson,
+  sanitizeConfigValues,
+} from '../../shared/pluginSanitizers';
 import type {
   InstalledPluginRecord,
   PluginCommitImportOptions,
@@ -136,6 +140,28 @@ export function extractStaticMetaPreview(
   };
 }
 
+function resolveSafeChildPath(baseDir: string, segment: string, label: string): string {
+  if (
+    !segment ||
+    segment.includes('/') ||
+    segment.includes('\\') ||
+    segment.includes('\0') ||
+    segment === '.' ||
+    segment === '..'
+  ) {
+    throw new Error(`非法${label}路径段：${segment}`);
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, segment);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`${label}路径越界：${segment}`);
+  }
+  return resolvedTarget;
+}
+
+const SAFE_MANAGED_FILENAME_REGEX = /^[a-z0-9](?:[a-z0-9._-]{1,62}[a-z0-9])\.(?:mjs|cjs)$/;
+
 /**
  * 单文件插件两阶段防 TOCTOU 导入、一次性校验子进程与磁盘 SHA-256 完整性服务。
  */
@@ -167,11 +193,42 @@ export class PluginImportService {
   }
 
   getPluginDataDir(pluginId: string): string {
-    return path.join(this.pluginDataDir, pluginId);
+    const safeId = assertValidPluginId(pluginId);
+    return resolveSafeChildPath(this.pluginDataDir, safeId, '插件数据目录');
   }
 
   getManagedFilePath(fileName: string): string {
-    return path.join(this.pluginsDir, fileName);
+    if (
+      typeof fileName !== 'string' ||
+      fileName.includes('..') ||
+      !SAFE_MANAGED_FILENAME_REGEX.test(fileName)
+    ) {
+      throw new Error(`非法插件托管文件名：${String(fileName)}`);
+    }
+    return resolveSafeChildPath(this.pluginsDir, fileName, '插件托管文件');
+  }
+
+  private resolveExistingVersion(existing: InstalledPluginRecord): string | null {
+    if (existing.manifestJson) {
+      try {
+        const parsed = JSON.parse(existing.manifestJson) as { version?: unknown };
+        if (typeof parsed.version === 'string' && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      } catch {
+        // 忽略损坏的 manifestJson，回退读取磁盘静态预览
+      }
+    }
+    try {
+      const existingPath = this.getManagedFilePath(existing.fileName);
+      if (fs.existsSync(existingPath)) {
+        const oldSource = fs.readFileSync(existingPath, 'utf8');
+        return extractStaticMetaPreview(oldSource, existing.fileName).version;
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 
   private purgeExpiredPreviews(): void {
@@ -214,26 +271,28 @@ export class PluginImportService {
     }
 
     const buffer = fs.readFileSync(trimmed);
+    if (buffer.length <= 0) {
+      throw new Error('插件文件内容为空');
+    }
+    if (buffer.length > PLUGIN_MAX_FILE_BYTES) {
+      throw new Error(
+        `插件文件体积 ${(buffer.length / (1024 * 1024)).toFixed(2)} MB 超过上限 2 MB`
+      );
+    }
     const sourceText = buffer.toString('utf8');
     const sha256 = computeSha256(buffer);
     const fileName = path.basename(trimmed);
     const staticMeta = extractStaticMetaPreview(sourceText, fileName);
 
+    let isExisting = false;
     let existingVersion: string | null = null;
     let inheritedSecretCount = 0;
     if (staticMeta.id) {
       const existing = this.database.getInstalledPlugin(staticMeta.id);
       if (existing) {
+        isExisting = true;
         inheritedSecretCount = this.secretStore.getSecretCount(staticMeta.id);
-        const existingPath = this.getManagedFilePath(existing.fileName);
-        if (fs.existsSync(existingPath)) {
-          try {
-            const oldSource = fs.readFileSync(existingPath, 'utf8');
-            existingVersion = extractStaticMetaPreview(oldSource, existing.fileName).version;
-          } catch {
-            existingVersion = null;
-          }
-        }
+        existingVersion = this.resolveExistingVersion(existing);
       }
     }
 
@@ -255,6 +314,7 @@ export class PluginImportService {
       sha256,
       sourcePreview: sourceText,
       staticMeta,
+      isExisting,
       existingVersion,
       inheritedSecretCount,
       expiresAt,
@@ -375,11 +435,14 @@ export class PluginImportService {
       };
     }
 
-    // 校验静态预览 id / version 与运行时导出一致性
-    const idMismatch =
-      cached.staticMeta.id !== null && cached.staticMeta.id !== manifest.id;
-    const versionMismatch =
-      cached.staticMeta.version !== null && cached.staticMeta.version !== manifest.version;
+    const existing = this.database.getInstalledPlugin(manifest.id);
+    const realExistingVersion = existing ? this.resolveExistingVersion(existing) : null;
+    const realInheritedSecretCount = existing ? this.secretStore.getSecretCount(manifest.id) : 0;
+
+    // 严格校验静态预览 id / version 与运行时导出一致性：
+    // 动态构造导致 staticMeta.id === null 或 version === null 时绝不放行，必须二次确认并展示真实覆盖/密钥继承信息
+    const idMismatch = cached.staticMeta.id !== manifest.id;
+    const versionMismatch = cached.staticMeta.version !== manifest.version;
 
     if ((idMismatch || versionMismatch) && !options?.confirmMismatch) {
       try {
@@ -394,26 +457,25 @@ export class PluginImportService {
           runtimeId: manifest.id,
           staticVersion: cached.staticMeta.version,
           runtimeVersion: manifest.version,
+          isExisting: Boolean(existing),
+          existingVersion: realExistingVersion,
+          inheritedSecretCount: realInheritedSecretCount,
         },
-        error: '插件运行时导出的 id 或 version 与静态源码预览不一致，请二次确认后再安装。',
+        error:
+          cached.staticMeta.id === null || cached.staticMeta.version === null
+            ? '插件 id 或 version 无法在零执行阶段静态识别（疑似动态构造），请核实运行时实际导出并二次确认后再安装。'
+            : '插件运行时导出的 id 或 version 与静态源码预览不一致，请二次确认后再安装。',
       };
     }
 
-    const existing = this.database.getInstalledPlugin(manifest.id);
     const targetFileName = `${manifest.id}${ext}`;
     const targetPath = this.getManagedFilePath(targetFileName);
     const oldFilePath = existing ? this.getManagedFilePath(existing.fileName) : null;
 
     // 保留原有非敏感配置（按新 Schema 重清洗）
-    let mergedConfigJson = JSON.stringify(sanitizeConfigValues(manifest.configSchema, {}));
-    if (existing) {
-      try {
-        const parsedOld = JSON.parse(existing.configJson) as unknown;
-        mergedConfigJson = JSON.stringify(sanitizeConfigValues(manifest.configSchema, parsedOld));
-      } catch {
-        mergedConfigJson = JSON.stringify(sanitizeConfigValues(manifest.configSchema, {}));
-      }
-    }
+    const mergedConfigJson = existing
+      ? JSON.stringify(parseAndSanitizeConfigJson(existing.configJson, manifest.configSchema))
+      : JSON.stringify(sanitizeConfigValues(manifest.configSchema, {}));
 
     let previousTargetBackup: Buffer | null = null;
     if (fs.existsSync(targetPath)) {
@@ -428,6 +490,7 @@ export class PluginImportService {
       enabled: options?.enabled ?? existing?.enabled ?? true,
       replayEnabled: options?.replayEnabled ?? existing?.replayEnabled ?? manifest.supportsReplay,
       configJson: mergedConfigJson,
+      manifestJson: JSON.stringify(manifest),
       sha256: cached.sha256,
       installedAt: existing?.installedAt ?? nowMs,
       updatedAt: nowMs,
@@ -497,15 +560,17 @@ export class PluginImportService {
 
   /**
    * 用户在设置页明确点击「重新加载」确认本地修改后：
-   * 重新校验修改后的文件，通过后更新数据库 SHA-256 并返回最新记录与 Manifest。
+   * 防 TOCTOU：先冻结读取字节并写入临时校验副本，一次性校验子进程仅校验该冻结副本，
+   * 通过后原子替换回托管路径并同步更新数据库 SHA-256 与 manifest_json。
    */
   async confirmReloadModified(pluginId: string): Promise<{
     record: InstalledPluginRecord;
     manifest: PluginManifestSummary;
   }> {
-    const existing = this.database.getInstalledPlugin(pluginId);
+    const safeId = assertValidPluginId(pluginId);
+    const existing = this.database.getInstalledPlugin(safeId);
     if (!existing) {
-      throw new Error(`插件不存在：${pluginId}`);
+      throw new Error(`插件不存在：${safeId}`);
     }
     const filePath = this.getManagedFilePath(existing.fileName);
     if (!fs.existsSync(filePath)) {
@@ -513,28 +578,48 @@ export class PluginImportService {
     }
 
     const buffer = fs.readFileSync(filePath);
+    if (buffer.length <= 0) {
+      throw new Error('修改后的插件文件内容为空');
+    }
     if (buffer.length > PLUGIN_MAX_FILE_BYTES) {
       throw new Error('修改后的插件文件体积超过 2 MB 上限');
     }
 
-    const manifest = await this.validateModuleInOneShotWorker(filePath, existing.moduleFormat);
-    if (manifest.id !== existing.id) {
-      throw new Error(`插件 id 不可被本地修改变更：期望 ${existing.id}，实际 ${manifest.id}`);
+    const newSha = computeSha256(buffer);
+    const ext = existing.moduleFormat === 'cjs' ? '.cjs' : '.mjs';
+    const verifyStagingPath = path.join(
+      this.pluginsDir,
+      `.reload-verify-${crypto.randomBytes(8).toString('hex')}${ext}`
+    );
+
+    let manifest: PluginManifestSummary;
+    try {
+      fs.writeFileSync(verifyStagingPath, buffer);
+      manifest = await this.validateModuleInOneShotWorker(verifyStagingPath, existing.moduleFormat);
+      if (manifest.id !== existing.id) {
+        throw new Error(`插件 id 不可被本地修改变更：期望 ${existing.id}，实际 ${manifest.id}`);
+      }
+      // 原子将已通过校验的冻结字节落盘回托管路径，消除校验与落库之间的 TOCTOU 窗口
+      fs.renameSync(verifyStagingPath, filePath);
+    } catch (err: unknown) {
+      try {
+        if (fs.existsSync(verifyStagingPath)) fs.unlinkSync(verifyStagingPath);
+      } catch {
+        // 忽略临时文件清理失败
+      }
+      throw err;
     }
 
-    const newSha = computeSha256(buffer);
-    let sanitizedConfigJson = existing.configJson;
-    try {
-      const parsed = JSON.parse(existing.configJson) as unknown;
-      sanitizedConfigJson = JSON.stringify(sanitizeConfigValues(manifest.configSchema, parsed));
-    } catch {
-      sanitizedConfigJson = JSON.stringify(sanitizeConfigValues(manifest.configSchema, {}));
-    }
+    const sanitizedConfigJson = JSON.stringify(
+      parseAndSanitizeConfigJson(existing.configJson, manifest.configSchema)
+    );
+    const manifestJson = JSON.stringify(manifest);
 
     const updatedAt = this.now();
-    this.database.updateInstalledPlugin(pluginId, {
+    this.database.updateInstalledPlugin(safeId, {
       sha256: newSha,
       configJson: sanitizedConfigJson,
+      manifestJson,
       updatedAt,
     });
 
@@ -543,6 +628,7 @@ export class PluginImportService {
         ...existing,
         sha256: newSha,
         configJson: sanitizedConfigJson,
+        manifestJson,
         updatedAt,
       },
       manifest,
@@ -551,7 +637,8 @@ export class PluginImportService {
 
   /** 删除托管插件文件、数据库记录与加密密钥（可选清理插件私有 dataDir） */
   async uninstallPlugin(pluginId: string, removeDataDir = false): Promise<boolean> {
-    const existing = this.database.getInstalledPlugin(pluginId);
+    const safeId = assertValidPluginId(pluginId);
+    const existing = this.database.getInstalledPlugin(safeId);
     if (!existing) return false;
 
     const filePath = this.getManagedFilePath(existing.fileName);
@@ -563,11 +650,11 @@ export class PluginImportService {
       }
     }
 
-    await this.secretStore.clearPluginSecretsAsync(pluginId);
-    this.database.removeInstalledPlugin(pluginId);
+    await this.secretStore.clearPluginSecretsAsync(safeId);
+    this.database.removeInstalledPlugin(safeId);
 
     if (removeDataDir) {
-      const dataDir = this.getPluginDataDir(pluginId);
+      const dataDir = this.getPluginDataDir(safeId);
       if (fs.existsSync(dataDir)) {
         try {
           fs.rmSync(dataDir, { recursive: true, force: true });

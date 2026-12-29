@@ -1,5 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  assertValidFieldKey,
+  assertValidPluginId,
+  validateFieldKey,
+  validatePluginId,
+} from '../../shared/pluginSanitizers';
 import type { PluginSecretFieldStatus, PluginSecretsMap } from '../../shared/pluginTypes';
 import type { SafeStorageAdapter } from './secretStore';
 
@@ -18,10 +25,12 @@ function normalizePayload(raw: unknown): StoredSecretsPayload {
   }
   const result: StoredSecretsPayload = {};
   for (const [pluginId, entry] of Object.entries(raw as Record<string, unknown>)) {
-    if (!pluginId || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (!validatePluginId(pluginId).valid || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue;
+    }
     const fields: Record<string, string> = {};
     for (const [key, val] of Object.entries(entry as Record<string, unknown>)) {
-      if (key && typeof val === 'string' && val.trim().length > 0) {
+      if (validateFieldKey(key).valid && typeof val === 'string' && val.trim().length > 0) {
         fields[key] = val.trim();
       }
     }
@@ -47,10 +56,17 @@ export class PluginSecretStore {
   private encryptionAvailableCache: boolean | null = null;
   private cachedPayload: StoredSecretsPayload | null = null;
   private cachedMtimeMs: number | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: PluginSecretStoreOptions) {
     this.encryptedFilePath = options.encryptedFilePath;
     this.safeStorage = options.safeStorage;
+  }
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const run = this.writeQueue.then(task, task);
+    this.writeQueue = run.catch(() => {});
+    return run;
   }
 
   private usesAsyncSafeStorage(): boolean {
@@ -85,7 +101,7 @@ export class PluginSecretStore {
 
   private writeEncryptedAtomically(encrypted: Buffer): void {
     fs.mkdirSync(path.dirname(this.encryptedFilePath), { recursive: true });
-    const tmpPath = `${this.encryptedFilePath}.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = `${this.encryptedFilePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     try {
       fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
       fs.renameSync(tmpPath, this.encryptedFilePath);
@@ -230,12 +246,12 @@ export class PluginSecretStore {
   /** 获取单个插件已解密的 secret 映射（仅供主进程下发给实盘异步/生命周期钩子与日志脱敏） */
   getPluginSecrets(pluginId: string, fieldKeys?: readonly string[]): PluginSecretsMap {
     const payload = this.readPayload();
-    const stored = payload[pluginId] ?? {};
+    const stored = Object.hasOwn(payload, pluginId) ? payload[pluginId] : {};
     const result: Record<string, string | null> = {};
 
-    if (fieldKeys && fieldKeys.length > 0) {
+    if (fieldKeys !== undefined) {
       for (const key of fieldKeys) {
-        result[key] = stored[key] ?? null;
+        result[key] = Object.hasOwn(stored, key) ? stored[key] : null;
       }
     } else {
       for (const [key, val] of Object.entries(stored)) {
@@ -251,17 +267,17 @@ export class PluginSecretStore {
     fieldKeys: readonly string[]
   ): PluginSecretFieldStatus[] {
     const payload = this.readPayload();
-    const stored = payload[pluginId] ?? {};
+    const stored = Object.hasOwn(payload, pluginId) ? payload[pluginId] : {};
     return fieldKeys.map((key) => ({
       key,
-      configured: Boolean(stored[key]),
+      configured: Object.hasOwn(stored, key) && Boolean(stored[key]),
     }));
   }
 
   /** 查询指定插件已保存的密钥数量（用于同 ID 覆盖更新确认弹窗提示） */
   getSecretCount(pluginId: string): number {
     const payload = this.readPayload();
-    const stored = payload[pluginId];
+    const stored = Object.hasOwn(payload, pluginId) ? payload[pluginId] : undefined;
     return stored ? Object.keys(stored).length : 0;
   }
 
@@ -269,7 +285,7 @@ export class PluginSecretStore {
   getAllPlainSecretValues(pluginId?: string): string[] {
     const payload = this.readPayload();
     if (pluginId !== undefined) {
-      return Object.values(payload[pluginId] ?? {});
+      return Object.values(Object.hasOwn(payload, pluginId) ? payload[pluginId] : {});
     }
     const values: string[] = [];
     for (const fields of Object.values(payload)) {
@@ -279,6 +295,8 @@ export class PluginSecretStore {
   }
 
   setSecretSync(pluginId: string, fieldKey: string, plainValue: string): void {
+    assertValidPluginId(pluginId);
+    assertValidFieldKey(fieldKey);
     const trimmed = plainValue.trim();
     if (!trimmed) {
       throw new Error('密钥不能为空；如需移除请使用清除操作。');
@@ -287,10 +305,11 @@ export class PluginSecretStore {
       throw new Error('Use setSecretAsync() when async safeStorage is active.');
     }
     const payload = this.readPayload();
+    const prevPluginFields = Object.hasOwn(payload, pluginId) ? payload[pluginId] : {};
     const next: StoredSecretsPayload = {
       ...payload,
       [pluginId]: {
-        ...(payload[pluginId] ?? {}),
+        ...prevPluginFields,
         [fieldKey]: trimmed,
       },
     };
@@ -298,31 +317,38 @@ export class PluginSecretStore {
   }
 
   async setSecretAsync(pluginId: string, fieldKey: string, plainValue: string): Promise<void> {
+    assertValidPluginId(pluginId);
+    assertValidFieldKey(fieldKey);
     const trimmed = plainValue.trim();
     if (!trimmed) {
       throw new Error('密钥不能为空；如需移除请使用清除操作。');
     }
-    if (this.usesAsyncSafeStorage()) {
-      await this.refreshCacheAsync();
-    }
-    const payload = this.readPayload();
-    const next: StoredSecretsPayload = {
-      ...payload,
-      [pluginId]: {
-        ...(payload[pluginId] ?? {}),
-        [fieldKey]: trimmed,
-      },
-    };
-    await this.persistPayloadAsync(next);
+    return this.enqueueWrite(async () => {
+      if (this.usesAsyncSafeStorage()) {
+        await this.refreshCacheAsync();
+      }
+      const payload = this.readPayload();
+      const prevPluginFields = Object.hasOwn(payload, pluginId) ? payload[pluginId] : {};
+      const next: StoredSecretsPayload = {
+        ...payload,
+        [pluginId]: {
+          ...prevPluginFields,
+          [fieldKey]: trimmed,
+        },
+      };
+      await this.persistPayloadAsync(next);
+    });
   }
 
   clearSecretSync(pluginId: string, fieldKey: string): void {
+    assertValidPluginId(pluginId);
+    assertValidFieldKey(fieldKey);
     if (this.usesAsyncSafeStorage()) {
       throw new Error('Use clearSecretAsync() when async safeStorage is active.');
     }
     const payload = this.readPayload();
-    const existing = payload[pluginId];
-    if (!existing || !(fieldKey in existing)) return;
+    const existing = Object.hasOwn(payload, pluginId) ? payload[pluginId] : undefined;
+    if (!existing || !Object.hasOwn(existing, fieldKey)) return;
     const nextFields = { ...existing };
     delete nextFields[fieldKey];
     const next = { ...payload };
@@ -335,43 +361,51 @@ export class PluginSecretStore {
   }
 
   async clearSecretAsync(pluginId: string, fieldKey: string): Promise<void> {
-    if (this.usesAsyncSafeStorage()) {
-      await this.refreshCacheAsync();
-    }
-    const payload = this.readPayload();
-    const existing = payload[pluginId];
-    if (!existing || !(fieldKey in existing)) return;
-    const nextFields = { ...existing };
-    delete nextFields[fieldKey];
-    const next = { ...payload };
-    if (Object.keys(nextFields).length === 0) {
-      delete next[pluginId];
-    } else {
-      next[pluginId] = nextFields;
-    }
-    await this.persistPayloadAsync(next);
+    assertValidPluginId(pluginId);
+    assertValidFieldKey(fieldKey);
+    return this.enqueueWrite(async () => {
+      if (this.usesAsyncSafeStorage()) {
+        await this.refreshCacheAsync();
+      }
+      const payload = this.readPayload();
+      const existing = Object.hasOwn(payload, pluginId) ? payload[pluginId] : undefined;
+      if (!existing || !Object.hasOwn(existing, fieldKey)) return;
+      const nextFields = { ...existing };
+      delete nextFields[fieldKey];
+      const next = { ...payload };
+      if (Object.keys(nextFields).length === 0) {
+        delete next[pluginId];
+      } else {
+        next[pluginId] = nextFields;
+      }
+      await this.persistPayloadAsync(next);
+    });
   }
 
   clearPluginSecretsSync(pluginId: string): void {
+    assertValidPluginId(pluginId);
     if (this.usesAsyncSafeStorage()) {
       throw new Error('Use clearPluginSecretsAsync() when async safeStorage is active.');
     }
     const payload = this.readPayload();
-    if (!(pluginId in payload)) return;
+    if (!Object.hasOwn(payload, pluginId)) return;
     const next = { ...payload };
     delete next[pluginId];
     this.persistPayloadSync(next);
   }
 
   async clearPluginSecretsAsync(pluginId: string): Promise<void> {
-    if (this.usesAsyncSafeStorage()) {
-      await this.refreshCacheAsync();
-    }
-    const payload = this.readPayload();
-    if (!(pluginId in payload)) return;
-    const next = { ...payload };
-    delete next[pluginId];
-    await this.persistPayloadAsync(next);
+    assertValidPluginId(pluginId);
+    return this.enqueueWrite(async () => {
+      if (this.usesAsyncSafeStorage()) {
+        await this.refreshCacheAsync();
+      }
+      const payload = this.readPayload();
+      if (!Object.hasOwn(payload, pluginId)) return;
+      const next = { ...payload };
+      delete next[pluginId];
+      await this.persistPayloadAsync(next);
+    });
   }
 
   clearAll(): void {
