@@ -1,9 +1,9 @@
-# 自动更新升级：Cloudflare R2 多源加速与 Windows 应用层增量更新
+# 自动更新升级：Cloudflare Workers 免费镜像加速与 Windows 应用层增量更新
 
 > **关联文档**：
 > - 基础自动更新规范（v1）：[`docs/specs/app-auto-update.md`](app-auto-update.md)
 > - 分阶段实施计划：[`docs/specs/updater-cloudflare-incremental-plan.md`](updater-cloudflare-incremental-plan.md)
-> - Cloudflare R2 托管与实测运维指南：[`docs/UPDATE_HOSTING.md`](../UPDATE_HOSTING.md)
+> - Cloudflare Workers 免费加速部署与实测指南：[`docs/UPDATE_HOSTING.md`](../UPDATE_HOSTING.md)
 
 ## Goal
 
@@ -12,40 +12,40 @@
 2. **全量更新体积冗余**：Windows 全量 `.zip` 包约 **135.5 MB**，而实际业务代码 `resources/app.asar` 未压缩仅 **1.44 MB**（压缩后 **~0.43 MB**），其余 **98.9%** 为 Electron/Chromium 运行时底座；由于本项目零原生 C++ 依赖（`npmRebuild: false`），日常功能迭代与 Bugfix 无需重复下载整个运行时。
 
 完成后，应用内更新将具备以下能力：
-- **多源加速与自动容灾**：默认采用「**Cloudflare R2 自定义域名主源 → GitHub Release 兜底**」双源策略；支持检查更新与安装包下载全链路自动回退、持续低速熔断切源及**跨镜像源复用同一 `.part` 文件无缝断点续传**；设置页提供三档更新源切换（`自动优选` / `仅 Cloudflare 镜像` / `仅 GitHub 官方`）。
-- **轻量化统一清单 `latest.json`（去 API 限流、零密钥运维负担）**：因不开放第三方或用户自定义镜像，Cloudflare R2 与 GitHub Release 均为项目维护者自有的一方 HTTPS 源；发版 CI 统一产出明文 `latest.json`（含版本号、Changelog、运行时指纹与全部资产精确大小和 SHA-256），客户端依靠 **HTTPS + 一方域名硬编码 + 全文件 SHA-256 校验** 保障传输与包体完整性，避免引入非对称密钥保管与轮换成本。
-- **Windows 应用层增量更新（~0.55 MB 秒级升级 + 启动健康检查自愈）**：构建期自动计算运行时指纹 `runtimeFingerprint`，当本地 Electron 版本、运行时指纹与 `runtimeRevision` 均匹配时，Windows 端仅下载 **~0.55 MB** 增量包（缩减 99.6%），经解压前 ZIP 条目校验、同盘原子重命名替换与**启动后 20 秒健康检查**（闪退/卡死自动回滚旧版并切全量兜底）；运行时变化时自动无感回退 135.5 MB 全量包；macOS 保持 M1 策略（下载 `.dmg` 打开）但全程享多源加速。
+- **纯免费免绑卡双源加速与自动容灾**：默认采用「**Cloudflare Workers 免费版专属单仓库反代（`https://updates.19950116.xyz`）→ GitHub Release 官方源兜底**」双源策略——无需绑定支付方式、无超额扣费风险（超 10 万次/天自动 429 限流并无缝回退 GitHub）、CI 零额外 Secrets 同步；支持检查更新与下载全链路自动回退、持续低速熔断切源及**跨源复用同一 `.part` 文件无缝断点续传**；设置页提供三档更新源切换（`自动优选` / `仅 Cloudflare 镜像` / `仅 GitHub 官方`）。
+- **轻量化统一清单 `latest.json`（去 API 限流、零密钥运维负担）**：因不开放第三方或用户自定义镜像，`https://updates.19950116.xyz` 与 GitHub Release 均为维护者自有的一方 HTTPS 源；发版 CI 统一产出明文 `latest.json`（含版本号、Changelog、运行时指纹与全部资产精确大小和 SHA-256），客户端依靠 **HTTPS + 一方域名硬编码 + 全文件 SHA-256 校验** 保障传输与包体完整性，避免引入非对称密钥保管与轮换成本。
+- **Windows 应用层增量更新（~0.55 MB 秒级升级 + 启动健康检查自愈）**：构建期自动计算运行时指纹 `runtimeFingerprint`，当本地 Electron 版本、运行时指纹与 `runtimeRevision` 均匹配时，Windows 端仅下载 **~0.55 MB** 增量包（缩减 99.6%），经解压前 ZIP 条目校验、同盘原子重命名替换与**启动后 20 秒健康检查**（闪退/卡死自动回滚旧版并切全量兜底）；运行时变化时自动无感回退 135.5 MB 全量包；macOS 保持 M1 策略（下载 `.dmg` 打开）但全程享双源加速。
 - **对已安装老版本 100% 向后兼容**：GitHub Release 继续完整保留既有全量 `.zip`、`.dmg` 与 `SHA256SUMS.txt`，确保 `v0.4.0` 及更早版本平滑升级至新版本。
 
 ---
 
 ## Behavior
 
-### 1. 构建期域名占位符与降级保护
-- Cloudflare R2 自定义域名通过构建配置注入（默认空占位符，通过构建环境变量 `VOLPULSE_UPDATE_MIRROR_BASE_URL` 覆盖，配置见 [`docs/UPDATE_HOSTING.md`](../UPDATE_HOSTING.md)）。
-- 通过纯校验函数 `isConfiguredMirrorBaseUrl(raw)` 判断当前构建是否绑定了有效镜像域名（仅允许 `https://` 协议、非空域名、排除 `example.com` / `*.example.com` / `*.invalid` / `localhost` / IP 字面量及 `<...>` 占位符片段）。
-- 当当前构建尚未配置真实镜像域名时：
+### 1. 默认镜像域名与构建期覆盖保护
+- 客户端内置默认加速域名为 **`https://updates.19950116.xyz`**，同时支持通过构建环境变量 `VOLPULSE_UPDATE_MIRROR_BASE_URL` 覆盖（便于 Fork 仓库自定义域名或本地测试；显式置空时关闭加速镜像）。
+- 通过纯校验函数 `isConfiguredMirrorBaseUrl(raw)` 判断当前构建是否具备有效镜像域名（仅允许 `https://` 协议、非空域名、排除 `example.com` / `*.example.com` / `*.invalid` / `localhost` / IP 字面量及 `<...>` 占位符片段）。
+- 当某次自定义构建未配置有效镜像域名时：
   - `auto` 模式下**直接跳过 Cloudflare 镜像**（不产生无效 DNS 查询或等待超时），无缝直连 GitHub Release；
   - 若用户手动切至 `cloudflare`（仅 Cloudflare 镜像），直接返回明确提示（「当前构建未配置 Cloudflare 镜像域名，请切换为「自动优选」或「仅 GitHub 官方」」）；
   - 设置页状态区以温和弱提示标明当前构建未绑定加速域名。
 
 ### 2. 多镜像源策略与设置页控制
 - 在「设置 → 应用更新」区域新增「更新下载源」选择项（持久化至 SQLite `app_settings`，键名 `update.mirrorPreference`），支持三档：
-  - **`auto`（默认，推荐）**：自动优选（Cloudflare 镜像优先，失败/超时/陈旧/低速自动回退 GitHub 官方）；
-  - **`cloudflare`**：仅使用 Cloudflare 镜像；
+  - **`auto`（默认，推荐）**：自动优选（Cloudflare 镜像优先，失败/超时/陈旧/限流/低速自动回退 GitHub 官方）；
+  - **`cloudflare`**：仅使用 Cloudflare 镜像（`updates.19950116.xyz`）；
   - **`github`**：仅使用 GitHub 官方源。
 - 切换更新源后立即生效（下载、校验、解压、安装忙碌态期间禁止切换）；保留「启动时自动检查更新」开关、静默后台检查、不弹窗不发系统通知等既有非打扰行为。
 
 ### 3. 检查更新链路与轻量防陈旧
 - **统一清单链路（彻底移除 `api.github.com` 依赖与 404 旧 API 回退）**：
   1. 新版客户端（自首个含本特性的正式版起）统一只读取静态 `latest.json`：
-     - Cloudflare 源：`${mirrorBaseUrl}/releases/latest.json`（默认超时 `8_000 ms`，可按 Step 0 实测校准）；
+     - Cloudflare 源：`https://updates.19950116.xyz/releases/latest.json`（默认超时 `8_000 ms`，按 Step 0 实测校准）；
      - GitHub 源：`https://github.com/LostMoonkin/ashare-volpulse/releases/latest/download/latest.json`（走 Releases 下载重定向，**彻底绕过 `api.github.com` 60 次/小时匿名限流**，默认超时 `12_000 ms`）。
   2. 为每个清单 URL 独立维护 `ETag` 与缓存的解析结果（防止跨源误发对方 `ETag`）；命中 `304` 直接复用本地缓存清单。
   3. 对拉取到的 `latest.json` 执行严格 Schema 与文件名校验：必须为 `schemaVersion === 1`、合法正式 SemVer（拒绝 draft/prerelease）、合法 `runtimeCompat`、且每个资产的 `name`、`relativePath`、`size > 0`、`sha256`（64 位小写 hex）全部合规；任一校验失败视为该源不可用（`auto` 模式下自动尝试下一源）。
-- **轻量防镜像陈旧（P2-2）**：
+- **轻量防边缘缓存陈旧**：
   - 客户端在 SQLite 持久化已见过的最高正式版本号 `update.highestSeenVersion`（只增不减，不低于当前运行版本号）。
-  - 若在 `auto` 模式下 Cloudflare 返回的 `latest.json` 版本号**严格低于** `highestSeenVersion`（说明 R2 同步滞后或边缘缓存陈旧），将该次响应视为陈旧并自动继续请求 GitHub 源的 `latest.json`。
+  - 若在 `auto` 模式下 Cloudflare 源返回的 `latest.json` 版本号**严格低于** `highestSeenVersion`（例如发版 60 秒内命中边缘旧缓存），将该次响应视为陈旧并自动继续请求 GitHub 源的 `latest.json`。
 
 ### 4. Windows 应用层增量更新、自动降级与防死循环
 - **运行时元信息与自动指纹（位于 `app.asar` 之外）**：
@@ -72,7 +72,7 @@
     5. 本地 `resources/runtime-meta.json` 存在、合法，且 `runtimeFingerprint` 与 `runtimeRevision` 均与清单完全一致。
   - 任一不满足时自动选择 **Windows 全量模式（`win-full-replace`，~135.5 MB）**，并记录清晰的中文回退原因 `incrementalFallbackReason`（如「Electron 运行时或外壳资源已变更，自动使用全量安装包」「上次增量更新失败，已自动切换为全量安装包」）。
   - 发现更新版本号或已升级到最新时，自动清理过期的 `forceFullVersion` 记录。
-  - **macOS 模式（`mac-dmg-open`）**：保持 M1 策略，匹配 `mac-arm64` 或 `mac-x64` `.dmg`，通过多源加速下载并校验后一键打开。
+  - **macOS 模式（`mac-dmg-open`）**：保持 M1 策略，匹配 `mac-arm64` 或 `mac-x64` `.dmg`，通过双源加速下载并校验后一键打开。
 - **Windows 增量解压前校验、同盘原子替换与启动后 20 秒健康检查回滚**：
   - **步骤 A（退出前强校验，先验条目后解压，不落盘非法文件）**：
     1. 复用既有 `checkWindowsInstallEligibility` 守卫（拒绝开发态、盘符根目录、系统/共享目录、与 `userDataDir` 重叠目录、无写权限目录）；
@@ -92,16 +92,16 @@
     4. 旧版拉起后读到 `mode: 'incremental'` 错误记录，自动将该目标版本写入 `forceFullVersion` 并在顶部提示原因，引导改用全量包，彻底避免死循环与变砖。
 
 ### 5. 下载阶段多源容灾、低速熔断与跨源断点续传
-- `ResumableDownloadTask` 接收有序候选下载源列表 `mirrors: DownloadMirrorCandidate[]`（例如 `[cloudflare, github]`）以及可注入的低速熔断参数（便于单测快速执行）。
+- `ResumableDownloadTask` 接收有序候选下载源列表 `mirrors: UpdateMirrorCandidate[]`（例如 `[cloudflare, github]`）以及可注入的低速熔断参数（便于单测快速执行）。
 - **故障切换触发条件**（仅当仍有后续备选源时触发切源）：
   - 连接失败、DNS/TLS 异常或响应头等待超时（默认 `12_000 ms`，按 Step 0 实测校准）；
-  - HTTP `403`、`404`、`408`、`429` 或 `5xx`；
+  - HTTP `403`、`404`、`408`、`429`（含 Workers 每日 10 万次配额用满）或 `5xx`；
   - 响应流中途异常断开；
   - **持续低速熔断**：进入传输并度过 `6_000 ms` 预热期后，若连续 `15_000 ms` 滑动窗口平均下载速度低于 `30 KB/s`（`30_720 B/s`，按 Step 0 实测校准），主动中止当前源并切换至下一候选源；
   - 若当前已是**最后一个候选源**，则**不触发低速熔断**，允许慢速网络通过断点续传完成下载。
-- **跨镜像续传校验头归属与完整性自愈（P2-1）**：
+- **跨镜像续传校验头归属与完整性自愈**：
   - `download-state.json` 记录 `validatorMirrorId`（标识已保存的 `etag` 与 `lastModified` 归属于哪个镜像源）；
-  - 发起断点续传时，**仅当本次请求的 `mirrorId === meta.validatorMirrorId`** 时才发送 `If-Range`；跨源切源或重启后换源均**不发送 `If-Range`**，仅发 `Range: bytes=${offset}-`，避免因不同镜像 `ETag` 不同而误触 HTTP `200` 整包重下；
+  - 发起断点续传时，**仅当本次请求的 `mirrorId === meta.validatorMirrorId`** 时才发送 `If-Range`；跨源切源或重启后换源均**不发送 `If-Range`**，仅发 `Range: bytes=${offset}-`，避免因不同源 `ETag` 不同而误触 HTTP `200` 整包重下；
   - 切源前安全 flush 并关闭 `.part` 写流、重读本地已落盘字节数继续追加；
   - 全部字节落盘后执行精确 `totalBytes` 与整文件 SHA-256 校验；**若跨源拼接后的文件 SHA-256 校验失败**，自动清理损坏缓存，并以**单一可用源从零自动重试一次**（优先选取本轮后半程可用源或主源），若重试仍失败则报错并清理缓存。
 - **安装前二次复验**：保留跨重启 TOCTOU 防护——`applyInstall()` 前必须再次核验本地缓存文件大小与 SHA-256 与当前目标清单一致，不一致则立即清理缓存并拒绝安装。
@@ -119,18 +119,18 @@
 
 ## Protocol & Manifest Schema
 
-### 1. Cloudflare R2 对象路径约定
+### 1. Cloudflare Workers 专属反代路径约定（`https://updates.19950116.xyz`）
+Worker 仅放行 `LostMoonkin/ashare-volpulse` 的白名单路径（其余一律返回 `404`，杜绝第三方滥用），并透传 `Range` / `If-Range` / `If-None-Match` 且纯流式转发大文件响应体：
 ```text
-/releases/latest.json                                       # Cache-Control: public, max-age=60, must-revalidate
-/releases/v<semver>/SHA256SUMS.txt                          # Cache-Control: public, max-age=31536000, immutable
-/releases/v<semver>/ashare-volpulse-<semver>-win-x64-app.zip
-/releases/v<semver>/ashare-volpulse-<semver>-win-x64.zip
-/releases/v<semver>/ashare-volpulse-<semver>-mac-arm64.dmg
-/releases/v<semver>/ashare-volpulse-<semver>-mac-x64.dmg
+GET /releases/latest.json
+  -> https://github.com/LostMoonkin/ashare-volpulse/releases/latest/download/latest.json
+     (Cache-Control: public, max-age=60, must-revalidate)
+
+GET /releases/v<semver>/<allowed-asset>
+  -> https://github.com/LostMoonkin/ashare-volpulse/releases/download/v<semver>/<allowed-asset>
+     (Cache-Control: public, max-age=31536000, immutable；支持 206 Partial Content 流式续传)
 ```
-- **发布原子顺序**：CI 必须先上传全部 `/releases/v<semver>/*` 不可变文件并完成 GitHub Release 上传，**最后**再覆盖写入 `/releases/latest.json`。
-- **同步失败可见性**：若仓库配置了 R2 Secrets，同步或清理失败必须令 Release Workflow 标红失败，绝不静默跳过；未配置 R2 Secrets（如 Fork 调试）时清晰打印跳过提示且不阻断 GitHub Release。
-- **滚动容量治理**：CI 发版后自动清理 R2 中超过最近 **10 个正式版**的旧版本目录（~3.6 GB，远低于 R2 10 GB 免费存储上限），绝不误删当前版本与 `/releases/latest.json`；GitHub Release 永久保留全部历史版本。
+- **零额外存储与 CI 同步成本**：GitHub Actions 发版只需照常将 `*.zip`、`*.dmg`、`SHA256SUMS.txt` 与 `latest.json` 上传到 GitHub Release，Worker 自动实时代理，不存在存储上限、滚动清理或双边同步失败问题。
 
 ### 2. 明文统一清单 `latest.json`
 ```json
@@ -175,12 +175,12 @@
   }
 }
 ```
-- **严格路径与文件名校验（P3-1）**：
+- **严格路径与文件名校验**：
   - `tagName` 必须等于 `v${version}`；
   - `asset.name` 必须精确匹配 `^ashare-volpulse-${escapedVersion}-(win-x64(-app)?\.zip|mac-(arm64|x64)\.dmg)$`；
   - `asset.relativePath` 必须严格等于 `releases/${tagName}/${asset.name}`（彻底杜绝 `releases/v../..` 等路径穿越或任意 URL 注入）。
 - **多源 URL 本地拼装**：
-  - Cloudflare 源：`${mirrorBaseUrl}/${asset.relativePath}`；
+  - Cloudflare 源：`${mirrorBaseUrl}/${asset.relativePath}`（默认 `https://updates.19950116.xyz/...`）；
   - GitHub 源：`https://github.com/LostMoonkin/ashare-volpulse/releases/download/${tagName}/${asset.name}`。
 
 ### 3. 本地运行时元文件 `resources/runtime-meta.json`
@@ -225,10 +225,11 @@
 
 ## Constraints
 
+- **纯免费零绑卡约束**：加速方案不得要求绑定支付方式，不得存在超量自动扣费风险；当 Cloudflare Workers 免费额度触发 429 限流时自动无缝回退 GitHub 官方源。
 - **老客户端命名硬约束**：Windows 增量包文件名固定为 `ashare-volpulse-${version}-win-x64-app.zip`，**永远不得以 `-win-x64.zip` 结尾**，防止 `v0.4.0` 及更早客户端按后缀兜底误选增量包导致解压后缺少 `.exe`。
 - **Electron 精确版本锁定**：`package.json` 中的 `electron` 依赖必须锁定为精确版本号（如 `"45.4.1"`，去掉 `^`），防止锁文件意外升 patch 导致全部 Windows 用户被迫走全量更新。
-- **零 MSVC 本地编译约束**：增量包打包、解压前条目校验与解压继续复用 Node.js 内置模块与 Windows `.NET System.IO.Compression.ZipFile`，CI 同步 R2 使用 Ubuntu Runner 内置 `aws` CLI，客户端不引入任何原生 C++ 依赖。
-- **进程隔离与协议安全**：清单拉取、多源断点续传、SHA-256 校验、ZIP 条目校验、同盘替换与启动健康标记写入全部留在 `src/main/`；所有远端请求生产态严格限制为一方 `https://` 源；严禁将 R2 API Token 写入代码、打包产物或日志。
+- **零 MSVC 本地编译约束**：增量包打包、解压前条目校验与解压继续复用 Node.js 内置模块与 Windows `.NET System.IO.Compression.ZipFile`，不引入任何原生 C++ 依赖。
+- **进程隔离与协议安全**：清单拉取、多源断点续传、SHA-256 校验、ZIP 条目校验、同盘替换与启动健康标记写入全部留在 `src/main/`；所有远端请求生产态严格限制为一方 `https://` 源；Worker 仅允许本仓库白名单只读路径，禁止作为通用代理转发外站。
 - **完整性与数据保护红线**：安装与回滚全过程严禁触碰 `userDataDir`（SQLite、自选股、配置、加密凭据）与 `resources/runtime-meta.json`；增量解压前条目校验不通过时零文件落盘。
 - **领域引擎隔离**：不修改 `src/core/` 下的任何交易领域逻辑。
 
@@ -236,6 +237,7 @@
 
 ## Out of Scope
 
+- 不使用需要绑定支付方式的 Cloudflare R2 / 商业 CDN / 付费对象存储。
 - 不引入 Ed25519 / PGP 等额外非对称清单签名与密钥轮换基础设施（两个源均为维护者一方 HTTPS 源，维持低维护成本）。
 - 不保留对历史无 `latest.json` Release 的 `404 → api.github.com` 兼容回退链路。
 - 不在设置页提供「自定义镜像源 / 自定义加速前缀」输入框（本版仅支持 `自动优选` / `仅 Cloudflare 镜像` / `仅 GitHub 官方` 三档）。
@@ -247,9 +249,9 @@
 
 ## Acceptance Criteria
 
-- **Step 0 实测前置**：在 [`docs/UPDATE_HOSTING.md`](../UPDATE_HOSTING.md) 中记录中国大陆三网（电信、联通、移动，白天与晚高峰）对 Cloudflare R2 自定义域名与 GitHub Release 的实测对比结论，并据此校准或确认低速熔断阈值与超时参数。
-- **占位符与多源行为**：
-  - 未配置真实 Cloudflare 域名（占位符）时，`auto` 模式零等待直连 GitHub；手动选 `cloudflare` 给出清晰提示；配置真实 `https://` 域名后按 Cloudflare 优先执行；
+- **Step 0 实测前置**：在 [`docs/UPDATE_HOSTING.md`](../UPDATE_HOSTING.md) 中记录国内网络对 `https://updates.19950116.xyz`（Cloudflare Workers 免费反代）与 GitHub Release 的实测对比结论，并据此校准或确认低速熔断阈值与超时参数。
+- **多源容灾与跨源续传**：
+  - 默认内置 `https://updates.19950116.xyz` 优先，构建期显式置空镜像地址时 `auto` 模式零等待直连 GitHub；
   - Cloudflare 返回比 `highestSeenVersion` 更老的版本时，`auto` 模式自动判定陈旧并回退拉取 GitHub `latest.json`；
   - 模拟主源超时 / `503` / `429` / 中途断流或持续低速熔断时，下载器自动切换备源、跨源/重启换源绝不误发旧源 `If-Range`、复用同一 `.part` 通过 `206 Partial Content` 续传并完成 SHA-256 校验；拼接后若 SHA-256 失败则自动单源重试一次；最后一道候选源不触发低速熔断。
 - **Windows 应用层增量打包、指纹决策与防死循环**：
@@ -260,7 +262,7 @@
   - 解压前 `ZipFile.OpenRead` 枚举校验可拦截路径穿越（`..`）、绝对路径、白名单外文件（如 `A股能量看板.exe` / `resources/runtime-meta.json`）且不落盘任何文件；解压后可拦截符号链接、多余文件、SHA-256 不匹配与运行时指纹不匹配；
   - 生成的增量 PowerShell 脚本仅备份/同盘预复制+重命名交换白名单目标、保留 `.exe` 与 `runtime-meta.json`、拉起新版后等待最多 20 秒校验 `startup-health.json`，崩溃或超时可自动回滚旧白名单目标、写入 `mode: 'incremental'` 错误文件并拉起旧版应用。
 - **UI、设置与验证门禁**：
-  - 设置页三档更新源可切换与持久化；提示条正确展示增量/全量徽标、活跃源、切源提示、全量回退原因与「改用全量包下载」兜底按钮；macOS 保持下载 `.dmg` + 一键打开并享多源加速；
+  - 设置页三档更新源可切换与持久化；提示条正确展示增量/全量徽标、活跃源、切源提示、全量回退原因与「改用全量包下载」兜底按钮；macOS 保持下载 `.dmg` + 一键打开并享双源加速；
   - 新增并更新对应 `vitest` 单元测试；`npm run typecheck`、`npm run test`、`npm run build`、`npm run package:win` 全部通过。
 
 ---
