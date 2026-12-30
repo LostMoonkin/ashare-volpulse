@@ -246,6 +246,9 @@ export class PluginHost {
   }
 
   private emitStateChanged(): void {
+    if (this.disposing || this.database.isClosed()) {
+      return;
+    }
     this.onStateChanged?.(this.getSnapshot());
   }
 
@@ -565,6 +568,11 @@ export class PluginHost {
     this.killingForWatchdog = false;
     this.intentionalRestart = false;
 
+    // 宿主销毁或数据库已关闭时静默退出，绝不访问已关闭的 SQLite（防止退出时抛出 database is not open）
+    if (this.disposing || this.database.isClosed()) {
+      return;
+    }
+
     if (wasIntentional) {
       this.emitStateChanged();
       return;
@@ -718,6 +726,9 @@ export class PluginHost {
    * 同步已启用且未熔断的插件到常驻实盘子进程（单飞串行队列 + 懒启动；若无已启用插件则不启动子进程）。
    */
   async ensureWorkerAndSyncPlugins(): Promise<void> {
+    if (this.disposing || this.database.isClosed()) {
+      return;
+    }
     if (this.syncInFlight) {
       this.syncPending = true;
       await this.syncInFlight;
@@ -725,6 +736,9 @@ export class PluginHost {
     }
 
     const runOnce = async (): Promise<void> => {
+      if (this.disposing || this.database.isClosed()) {
+        return;
+      }
       const checks = this.importService.verifyInstalledHashes();
       const validEnabledRecords: InstalledPluginRecord[] = [];
 
@@ -1451,8 +1465,17 @@ export class PluginHost {
     await this.unloadPluginFromLiveWorker(pluginId);
     await this.importService.uninstallPlugin(pluginId, removeDataDir);
     this.runtimeMap.delete(pluginId);
+    // 若卸载后已无任何活跃实盘插件，顺带回收空闲子进程，恢复零开销懒启动态
+    if (this.worker && this.getActiveLivePluginIds().length === 0) {
+      const currentWorker = this.worker;
+      this.intentionalRestart = true;
+      await this.terminateTransportAndWait(currentWorker, true);
+      this.cleanupWorkerRefs(currentWorker);
+    }
     const snap = this.getSnapshot();
-    this.onStateChanged?.(snap);
+    if (!this.disposing && !this.database.isClosed()) {
+      this.onStateChanged?.(snap);
+    }
     return snap;
   }
 

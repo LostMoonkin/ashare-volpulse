@@ -491,4 +491,77 @@ export default {
 
     db.close();
   });
+
+  it('reclaims idle worker after uninstalling last plugin and never throws database-not-open when db.close() runs synchronously right after dispose()', async () => {
+    const root = makeTempDir('volpulse-plugin-shutdown-race-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+
+    let stateChangeCallsAfterDispose = 0;
+    let disposedFlag = false;
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+      onStateChanged: () => {
+        if (disposedFlag) {
+          stateChangeCallsAfterDispose += 1;
+        }
+      },
+    });
+    hostsToDispose.push(host);
+
+    const pluginFile = path.join(root, 'shutdown-test-plugin.js');
+    fs.writeFileSync(
+      pluginFile,
+      `
+export default {
+  apiVersion: 1,
+  id: 'test.shutdown-race',
+  name: '退出竞态测试插件',
+  version: '1.0.0',
+  description: '验证卸载与退出时数据库关闭竞态安全',
+  evaluate() { return {}; }
+};
+`,
+      'utf8'
+    );
+
+    // 1) 导入 -> 卸载最后一个插件：空闲子进程应被优雅回收
+    const c1 = await host.commitImport(host.previewImportFile(pluginFile).previewToken);
+    expect(c1.ok).toBe(true);
+    expect(host.isWorkerRunning()).toBe(true);
+
+    const afterUninstall = await host.uninstallPlugin('test.shutdown-race');
+    expect(afterUninstall.plugins).toHaveLength(0);
+    expect(host.isWorkerRunning()).toBe(false);
+
+    // 2) 重新导入拉起子进程，然后复现 disposeRuntimeServices 退出顺序：
+    //    异步触发 host.dispose() 后立即同步执行 db.close()，绝不能触发 uncaught Exception (database is not open)
+    const c2 = await host.commitImport(host.previewImportFile(pluginFile).previewToken);
+    expect(c2.ok).toBe(true);
+    expect(host.isWorkerRunning()).toBe(true);
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on('uncaughtException', onUncaught);
+    try {
+      disposedFlag = true;
+      const disposePromise = host.dispose();
+      db.close();
+      await disposePromise;
+      await new Promise((r) => setTimeout(r, 100));
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+
+    expect(uncaught).toHaveLength(0);
+    expect(stateChangeCallsAfterDispose).toBe(0);
+  });
 });

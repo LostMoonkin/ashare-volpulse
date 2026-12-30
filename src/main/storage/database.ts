@@ -1100,6 +1100,10 @@ export class AppDatabase {
     };
   }
 
+  isClosed(): boolean {
+    return this.closed;
+  }
+
   close(): void {
     if (!this.closed) {
       this.db.close();
