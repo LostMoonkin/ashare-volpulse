@@ -3,11 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_AUTO_CHECK_UPDATE,
+  DEFAULT_UPDATE_MIRROR_PREFERENCE,
   GITHUB_LATEST_RELEASE_API_URL,
   SETTING_AUTO_CHECK_UPDATE,
+  SETTING_UPDATE_MIRROR_PREFERENCE,
   UPDATE_CACHE_DIRNAME,
   UPDATE_LAST_ERROR_FILENAME,
 } from '../../shared/constants';
+import {
+  isConfiguredMirrorBaseUrl,
+  resolveUpdateMirrorBaseUrl,
+} from '../../shared/updateMirrorConfig';
+import { normalizeUpdateMirrorPreference } from './manifestParser';
 import type {
   ReleaseUpdateInfo,
   UpdateDownloadProgress,
@@ -150,6 +157,12 @@ export class UpdateService {
     const storedAutoCheck = options.database.getSetting<unknown>(SETTING_AUTO_CHECK_UPDATE);
     const autoCheckOnStartup =
       typeof storedAutoCheck === 'boolean' ? storedAutoCheck : DEFAULT_AUTO_CHECK_UPDATE;
+    const storedMirrorPref = options.database.getSetting<unknown>(SETTING_UPDATE_MIRROR_PREFERENCE);
+    const mirrorPreference =
+      storedMirrorPref !== null && storedMirrorPref !== undefined
+        ? normalizeUpdateMirrorPreference(storedMirrorPref)
+        : DEFAULT_UPDATE_MIRROR_PREFERENCE;
+    const cloudflareMirrorConfigured = isConfiguredMirrorBaseUrl(resolveUpdateMirrorBaseUrl());
 
     const installCheck = this.evaluateInstallCapability();
 
@@ -160,6 +173,11 @@ export class UpdateService {
       isDev: !options.isPackaged,
       strategy: this.strategy,
       autoCheckOnStartup,
+      mirrorPreference,
+      cloudflareMirrorConfigured,
+      activeMirror: null,
+      incrementalFallbackReason: null,
+      fallbackNotice: null,
       phase: 'idle',
       hasUpdate: false,
       release: null,
@@ -1049,7 +1067,7 @@ export class UpdateService {
   }
 
   private async resolveExpectedSha256(
-    asset: { name: string; sha256SumsUrl: string | null },
+    asset: { name: string; sha256SumsUrl?: string | null },
     externalSignal?: AbortSignal
   ): Promise<string> {
     if (!asset.sha256SumsUrl) {

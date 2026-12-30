@@ -1,4 +1,16 @@
 export {
+  UPDATE_MIRROR_LABELS,
+  buildAssetMirrorCandidates,
+  buildManifestUrlCandidates,
+  normalizeUpdateMirrorPreference,
+  parseUpdateManifest,
+  type ManifestUrlCandidate,
+  type RuntimeCompatInfo,
+  type UpdateManifestAssetEntry,
+  type UpdateManifestAssetKey,
+  type UpdateManifestPayload,
+} from './manifestParser';
+export {
   compareSemver,
   isNewerVersion,
   isSafeExternalHttpsUrl,

@@ -98,6 +98,11 @@ function makeUpdateState(hasUpdate: boolean): UpdateState {
     isDev: false,
     strategy: 'win-auto-replace',
     autoCheckOnStartup: true,
+    mirrorPreference: 'auto',
+    cloudflareMirrorConfigured: true,
+    activeMirror: null,
+    incrementalFallbackReason: null,
+    fallbackNotice: null,
     phase: hasUpdate ? 'available' : 'up-to-date',
     hasUpdate,
     release: hasUpdate

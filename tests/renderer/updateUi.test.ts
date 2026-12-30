@@ -17,6 +17,11 @@ function makeUpdateState(overrides?: Partial<UpdateState>): UpdateState {
     isDev: false,
     strategy: 'win-auto-replace',
     autoCheckOnStartup: true,
+    mirrorPreference: 'auto',
+    cloudflareMirrorConfigured: true,
+    activeMirror: null,
+    incrementalFallbackReason: null,
+    fallbackNotice: null,
     phase: 'available',
     hasUpdate: true,
     release: {

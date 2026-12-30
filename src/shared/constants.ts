@@ -333,10 +333,14 @@ export const SETTING_HUD_MODE = 'shell.hudMode';
 export const SETTING_UI_ZOOM_FACTOR = 'shell.uiZoomFactor';
 export const SETTING_MONITOR_CONFIG = 'monitor.config';
 export const SETTING_AUTO_CHECK_UPDATE = 'update.autoCheckOnStartup';
+export const SETTING_UPDATE_MIRROR_PREFERENCE = 'update.mirrorPreference';
+export const SETTING_UPDATE_HIGHEST_SEEN_VERSION = 'update.highestSeenVersion';
+export const SETTING_UPDATE_FORCE_FULL_VERSION = 'update.forceFullVersion';
 
-/** 应用自动更新 GitHub Release 配置 */
+/** 应用自动更新配置 */
 export const GITHUB_RELEASE_REPO = 'LostMoonkin/ashare-volpulse';
 export const GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_RELEASE_REPO}/releases/latest`;
+export const GITHUB_LATEST_MANIFEST_DOWNLOAD_URL = `https://github.com/${GITHUB_RELEASE_REPO}/releases/latest/download/latest.json`;
 export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_RELEASE_REPO}/releases`;
 export const CUSTOM_PROVIDER_DOC_URL = `https://github.com/${GITHUB_RELEASE_REPO}/blob/main/docs/CUSTOM_PROVIDER.md`;
 export const PLUGIN_GUIDE_DOC_URL = `https://github.com/${GITHUB_RELEASE_REPO}/blob/main/docs/PLUGIN_GUIDE.md`;
@@ -382,7 +386,23 @@ export const PLUGIN_MAX_LOGS_PER_PLUGIN = 100;
 export const UPDATE_CACHE_DIRNAME = 'updates';
 export const UPDATE_LAST_ERROR_FILENAME = 'last-update-error.json';
 export const UPDATE_SHA256_SUMS_FILENAME = 'SHA256SUMS.txt';
+export const UPDATE_RUNTIME_META_FILENAME = 'runtime-meta.json';
+export const UPDATE_PATCH_MANIFEST_FILENAME = 'app-patch-manifest.json';
+export const UPDATE_STARTUP_HEALTH_FILENAME = 'startup-health.json';
 export const DEFAULT_AUTO_CHECK_UPDATE = true;
+export const DEFAULT_UPDATE_MIRROR_PREFERENCE = 'auto' as const;
+export const WINDOWS_INCREMENTAL_WHITELIST_TARGETS = [
+  'resources/app.asar',
+  'resources/app.asar.unpacked',
+  'resources/examples/plugins',
+] as const;
+export const CLOUDFLARE_MANIFEST_TIMEOUT_MS = 8_000;
+export const GITHUB_MANIFEST_TIMEOUT_MS = 12_000;
+export const MIRROR_CONNECT_TIMEOUT_MS = 12_000;
+export const LOW_SPEED_WARMUP_MS = 6_000;
+export const LOW_SPEED_WINDOW_MS = 15_000;
+export const LOW_SPEED_THRESHOLD_BYTES_PER_SEC = 30 * 1024;
+export const INCREMENTAL_HEALTHCHECK_TIMEOUT_SEC = 20;
 
 /** 可选滚动斜率窗口（分钟） */
 export const ALLOWED_SLOPE_WINDOWS = [3, 5, 10] as const;
