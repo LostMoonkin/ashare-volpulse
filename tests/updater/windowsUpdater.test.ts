@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -5,11 +6,18 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  buildWindowsIncrementalExtractScript,
+  buildWindowsIncrementalSwapCommand,
+  buildWindowsIncrementalSwapScript,
   buildWindowsSwapCommand,
   buildWindowsSwapScript,
   checkWindowsInstallEligibility,
+  extractAndValidateWindowsIncrementalZip,
+  isSafeIncrementalRelativePath,
   resolveWindowsPowerShellExe,
+  validateWindowsIncrementalStagingDir,
   validateWindowsStagingDir,
+  writeUpdateStartupHealthMarker,
 } from '../../src/main/updater/windowsUpdater';
 
 const execFileAsync = promisify(execFile);
@@ -208,4 +216,174 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
       'old-app-asar'
     );
   }, 20_000);
+
+  it('validates incremental relative paths, staging manifest integrity, extra files and runtime fingerprint', async () => {
+    expect(isSafeIncrementalRelativePath('resources/app.asar')).toBe(true);
+    expect(isSafeIncrementalRelativePath('resources\\app.asar.unpacked\\assets\\icon.ico')).toBe(
+      true
+    );
+    expect(isSafeIncrementalRelativePath('resources/examples/plugins/demo.js')).toBe(true);
+    expect(isSafeIncrementalRelativePath('../evil.dll')).toBe(false);
+    expect(isSafeIncrementalRelativePath('resources/../A股能量看板.exe')).toBe(false);
+    expect(isSafeIncrementalRelativePath('C:/Windows/win.ini')).toBe(false);
+    expect(isSafeIncrementalRelativePath('resources/runtime-meta.json')).toBe(false);
+    expect(isSafeIncrementalRelativePath('A股能量看板.exe')).toBe(false);
+
+    const staging = createTempDir();
+    const asarContent = Buffer.from('NEW_APP_ASAR_PAYLOAD_V051');
+    const asarSha = crypto.createHash('sha256').update(asarContent).digest('hex');
+    const fp = 'a'.repeat(64);
+
+    fs.mkdirSync(path.join(staging, 'resources'), { recursive: true });
+    fs.writeFileSync(path.join(staging, 'resources', 'app.asar'), asarContent);
+    const writeManifest = (override?: Record<string, unknown>) => {
+      fs.writeFileSync(
+        path.join(staging, 'app-patch-manifest.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          version: '0.5.1',
+          platform: 'win32',
+          arch: 'x64',
+          electronVersion: '45.4.1',
+          runtimeRevision: 1,
+          runtimeFingerprint: fp,
+          replaceTargets: [
+            'resources/app.asar',
+            'resources/app.asar.unpacked',
+            'resources/examples/plugins',
+          ],
+          files: [{ path: 'resources/app.asar', size: asarContent.length, sha256: asarSha }],
+          ...override,
+        }),
+        'utf8'
+      );
+    };
+
+    writeManifest();
+    const ok = await validateWindowsIncrementalStagingDir({
+      stagingDir: staging,
+      expectedVersion: '0.5.1',
+      expectedElectronVersion: '45.4.1',
+      expectedRuntimeRevision: 1,
+      expectedRuntimeFingerprint: fp,
+    });
+    expect(ok.valid).toBe(true);
+    expect(ok.verifiedFileCount).toBe(1);
+
+    // 指纹不匹配必须拒绝
+    const badFp = await validateWindowsIncrementalStagingDir({
+      stagingDir: staging,
+      expectedVersion: '0.5.1',
+      expectedElectronVersion: '45.4.1',
+      expectedRuntimeRevision: 1,
+      expectedRuntimeFingerprint: 'b'.repeat(64),
+    });
+    expect(badFp.valid).toBe(false);
+    expect(badFp.reason).toContain('指纹');
+
+    // 未在清单中声明的多余文件必须拒绝
+    fs.writeFileSync(path.join(staging, 'resources', 'rogue.txt'), 'evil');
+    const extraFile = await validateWindowsIncrementalStagingDir({
+      stagingDir: staging,
+      expectedVersion: '0.5.1',
+      expectedElectronVersion: '45.4.1',
+      expectedRuntimeRevision: 1,
+      expectedRuntimeFingerprint: fp,
+    });
+    expect(extraFile.valid).toBe(false);
+    expect(extraFile.reason).toContain('多余文件');
+    fs.unlinkSync(path.join(staging, 'resources', 'rogue.txt'));
+
+    // 文件内容被篡改（SHA-256 不匹配）必须拒绝
+    fs.writeFileSync(path.join(staging, 'resources', 'app.asar'), Buffer.from('BAD_APP_ASAR_PAYLOAD_V051'));
+    const badHash = await validateWindowsIncrementalStagingDir({
+      stagingDir: staging,
+      expectedVersion: '0.5.1',
+      expectedElectronVersion: '45.4.1',
+      expectedRuntimeRevision: 1,
+      expectedRuntimeFingerprint: fp,
+    });
+    expect(badHash.valid).toBe(false);
+    expect(badHash.reason).toContain('SHA-256');
+  });
+
+  it('rejects malicious zip entries BEFORE writing any files to stagingDir on Windows', async () => {
+    if (process.platform !== 'win32') return;
+
+    const root = createTempDir();
+    const badZipPath = path.join(root, 'malicious.zip');
+    const stagingDir = path.join(root, 'staging-must-not-exist');
+
+    // 使用 .NET ZipArchive 直接构造包含非白名单/穿越条目的恶意 ZIP
+    const makeZipPs = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.IO.Compression',
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      `$zip = [System.IO.Compression.ZipFile]::Open('${badZipPath.replace(/'/g, "''")}', [System.IO.Compression.ZipArchiveMode]::Create)`,
+      'try {',
+      '  $e1 = $zip.CreateEntry("resources/app.asar")',
+      '  $w1 = New-Object System.IO.StreamWriter($e1.Open()); $w1.Write("ok"); $w1.Dispose()',
+      '  $e2 = $zip.CreateEntry("A股能量看板.exe")',
+      '  $w2 = New-Object System.IO.StreamWriter($e2.Open()); $w2.Write("evil"); $w2.Dispose()',
+      '} finally { $zip.Dispose() }',
+    ].join('\n');
+    await execFileAsync(
+      resolveWindowsPowerShellExe(),
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', Buffer.from(makeZipPs, 'utf16le').toString('base64')],
+      { windowsHide: true, timeout: 15_000 }
+    );
+
+    await expect(extractAndValidateWindowsIncrementalZip(badZipPath, stagingDir)).rejects.toThrow();
+    // 解压前预检失败，stagingDir 绝不能被创建或写入任何文件
+    expect(fs.existsSync(stagingDir)).toBe(false);
+
+    const scriptPreview = buildWindowsIncrementalExtractScript(badZipPath, stagingDir);
+    expect(scriptPreview).toContain('ZipFile]::OpenRead');
+  }, 20_000);
+
+  it('builds incremental PowerShell swap script with same-volume rename, 20s healthcheck, rollback and atomic health marker', () => {
+    const opts = {
+      pid: 54321,
+      installDir: "D:\\Apps\\O'Brien A股能量看板",
+      stagingPayloadDir: 'C:\\Users\\alice\\AppData\\Roaming\\ashare-volpulse\\updates\\0.5.1\\staging',
+      exeName: 'A股能量看板.exe',
+      backupDir: 'C:\\Users\\alice\\AppData\\Roaming\\ashare-volpulse\\updates\\backup-0.5.0-54321',
+      cleanupDir: 'C:\\Users\\alice\\AppData\\Roaming\\ashare-volpulse\\updates\\0.5.1',
+      errorReportPath: 'C:\\Users\\alice\\AppData\\Roaming\\ashare-volpulse\\updates\\last-update-error.json',
+      healthMarkerPath: 'C:\\Users\\alice\\AppData\\Roaming\\ashare-volpulse\\updates\\startup-health.json',
+      targetVersion: '0.5.1',
+    };
+
+    const script = buildWindowsIncrementalSwapScript(opts);
+    expect(script).toContain("O''Brien A股能量看板");
+    expect(script).toContain('$whitelistTargets = @("resources\\app.asar", "resources\\app.asar.unpacked", "resources\\examples\\plugins")');
+    expect(script).toContain('runtime-meta.json');
+    expect(script).toContain('.new');
+    expect(script).toContain('.old');
+    expect(script).toContain('startup-health.json');
+    expect(script).toContain('mode = "incremental"');
+    expect(script).toContain('healthcheck_failed');
+    expect(script).toContain('Restore-WhitelistFromRollback');
+    // 增量脚本绝不能清空整个 $installDir
+    expect(script).not.toContain('Get-ChildItem -LiteralPath $installDir -Force | ForEach-Object');
+
+    const cmd = buildWindowsIncrementalSwapCommand(opts);
+    const decoded = Buffer.from(cmd.args[cmd.args.length - 1], 'base64').toString('utf16le');
+    expect(decoded).toBe(script);
+
+    const userData = createTempDir();
+    const markerPath = writeUpdateStartupHealthMarker({
+      userDataDir: userData,
+      version: '0.5.1',
+      pid: 9999,
+    });
+    const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as {
+      version: string;
+      pid: number;
+      readyAt: number;
+    };
+    expect(marker.version).toBe('0.5.1');
+    expect(marker.pid).toBe(9999);
+    expect(marker.readyAt).toBeGreaterThan(0);
+  });
 });

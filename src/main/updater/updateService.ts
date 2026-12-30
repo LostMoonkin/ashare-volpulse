@@ -11,6 +11,7 @@ import {
   SETTING_UPDATE_MIRROR_PREFERENCE,
   UPDATE_CACHE_DIRNAME,
   UPDATE_LAST_ERROR_FILENAME,
+  UPDATE_STARTUP_HEALTH_FILENAME,
 } from '../../shared/constants';
 import type {
   ReleaseUpdateInfo,
@@ -42,9 +43,12 @@ import {
 } from './resumableDownloader';
 import { readLocalRuntimeMeta, resolveUpdateDeliverySelection } from './runtimeMeta';
 import {
+  buildWindowsIncrementalSwapCommand,
   buildWindowsSwapCommand,
   checkWindowsInstallEligibility,
+  extractAndValidateWindowsIncrementalZip,
   extractWindowsZipToStaging,
+  validateWindowsIncrementalStagingDir,
   validateWindowsStagingDir,
   type DetachedSpawnCommand,
 } from './windowsUpdater';
@@ -87,6 +91,7 @@ export interface UpdateServiceOptions {
   skipInstallWriteProbeForTest?: boolean;
   downloaderTiming?: UpdateDownloaderTimingOptions;
   extractZip?: (zipPath: string, stagingDir: string) => Promise<void>;
+  extractIncrementalZip?: (zipPath: string, stagingDir: string) => Promise<void>;
   spawnDetached?: (cmd: DetachedSpawnCommand) => void | Promise<void>;
   openPath?: (targetPath: string) => Promise<string>;
   showItemInFolder?: (targetPath: string) => void;
@@ -173,6 +178,7 @@ export class UpdateService {
   private readonly electronVersion: string;
   private readonly updatesRootDir: string;
   private readonly lastErrorPath: string;
+  private readonly healthMarkerPath: string;
 
   private state: UpdateState;
   private activeTask: ResumableDownloadTask | null = null;
@@ -202,6 +208,7 @@ export class UpdateService {
         : (process.versions.electron ?? '');
     this.updatesRootDir = path.join(options.userDataDir, UPDATE_CACHE_DIRNAME);
     this.lastErrorPath = path.join(this.updatesRootDir, UPDATE_LAST_ERROR_FILENAME);
+    this.healthMarkerPath = path.join(this.updatesRootDir, UPDATE_STARTUP_HEALTH_FILENAME);
 
     const storedAutoCheck = options.database.getSetting<unknown>(SETTING_AUTO_CHECK_UPDATE);
     const autoCheckOnStartup =
@@ -917,29 +924,74 @@ export class UpdateService {
     });
 
     let swapCmd: DetachedSpawnCommand;
+    const isIncremental = asset.deliveryMode === 'win-app-incremental';
     try {
-      const extractFn = this.opts.extractZip ?? extractWindowsZipToStaging;
-      await extractFn(filePath, stagingDir);
+      if (isIncremental) {
+        const localRuntimeMeta = readLocalRuntimeMeta(this.resourcesDir);
+        if (!localRuntimeMeta) {
+          this.setForceFullVersion(release.version);
+          this.patchState({
+            phase: 'error',
+            error: '本地缺少运行时指纹元文件，已锁定改用全量安装包，请重新检查并下载。',
+          });
+          return this.getState();
+        }
 
-      const validation = validateWindowsStagingDir(stagingDir, eligibility.exeName);
-      if (!validation.valid || !validation.payloadDir) {
-        this.patchState({
-          phase: 'error',
-          error: validation.reason ?? '解压后的更新包校验失败。',
+        const extractIncFn =
+          this.opts.extractIncrementalZip ?? extractAndValidateWindowsIncrementalZip;
+        await extractIncFn(filePath, stagingDir);
+
+        const incValidation = await validateWindowsIncrementalStagingDir({
+          stagingDir,
+          expectedVersion: release.version,
+          expectedElectronVersion: this.electronVersion,
+          expectedRuntimeRevision: localRuntimeMeta.runtimeRevision,
+          expectedRuntimeFingerprint: localRuntimeMeta.runtimeFingerprint,
         });
-        return this.getState();
-      }
+        if (!incValidation.valid) {
+          this.setForceFullVersion(release.version);
+          this.patchState({
+            phase: 'error',
+            error: incValidation.reason ?? '增量更新包预校验失败，请改用全量安装包重试。',
+          });
+          return this.getState();
+        }
 
-      swapCmd = buildWindowsSwapCommand({
-        pid: this.opts.pid,
-        installDir: eligibility.installDir,
-        stagingPayloadDir: validation.payloadDir,
-        exeName: eligibility.exeName,
-        backupDir,
-        cleanupDir: versionDir,
-        errorReportPath: this.lastErrorPath,
-        targetVersion: release.version,
-      });
+        swapCmd = buildWindowsIncrementalSwapCommand({
+          pid: this.opts.pid,
+          installDir: eligibility.installDir,
+          stagingPayloadDir: stagingDir,
+          exeName: eligibility.exeName,
+          backupDir,
+          cleanupDir: versionDir,
+          errorReportPath: this.lastErrorPath,
+          healthMarkerPath: this.healthMarkerPath,
+          targetVersion: release.version,
+        });
+      } else {
+        const extractFn = this.opts.extractZip ?? extractWindowsZipToStaging;
+        await extractFn(filePath, stagingDir);
+
+        const validation = validateWindowsStagingDir(stagingDir, eligibility.exeName);
+        if (!validation.valid || !validation.payloadDir) {
+          this.patchState({
+            phase: 'error',
+            error: validation.reason ?? '解压后的更新包校验失败。',
+          });
+          return this.getState();
+        }
+
+        swapCmd = buildWindowsSwapCommand({
+          pid: this.opts.pid,
+          installDir: eligibility.installDir,
+          stagingPayloadDir: validation.payloadDir,
+          exeName: eligibility.exeName,
+          backupDir,
+          cleanupDir: versionDir,
+          errorReportPath: this.lastErrorPath,
+          targetVersion: release.version,
+        });
+      }
 
       const spawnFn = this.opts.spawnDetached ?? defaultSpawnDetached;
       await spawnFn(swapCmd);

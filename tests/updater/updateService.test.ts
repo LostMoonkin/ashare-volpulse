@@ -611,4 +611,89 @@ describe('UpdateService end-to-end state machine, mirror failover & delivery sel
     expect(spawnDetached).not.toHaveBeenCalled();
     winSvc.dispose();
   });
+
+  it('executes Windows incremental applyInstall with manifest validation and incremental swap command', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv({ writeRuntimeMeta: true });
+    const appZip = Buffer.from('VALID_INCREMENTAL_ZIP_BYTES'.repeat(30));
+    const fullZip = Buffer.from('VALID_FULL_ZIP_BYTES'.repeat(80));
+    const manifest = createManifestJson({
+      version: '0.5.3',
+      winAppBytes: appZip,
+      winFullBytes: fullZip,
+    });
+
+    const newAsar = Buffer.from('NEW_APP_ASAR_V053');
+    const newAsarSha = sha256Hex(newAsar);
+    const spawnDetached = vi.fn();
+    const beforeQuit = vi.fn();
+    const requestQuit = vi.fn();
+
+    const svc = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      pid: 8888,
+      skipInstallWriteProbeForTest: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('latest.json')) {
+          return new Response(JSON.stringify(manifest), { status: 200 });
+        }
+        return new Response(appZip, {
+          status: 200,
+          headers: { 'content-length': String(appZip.length) },
+        });
+      },
+      extractIncrementalZip: async (_zipPath, stagingDir) => {
+        fs.mkdirSync(path.join(stagingDir, 'resources'), { recursive: true });
+        fs.writeFileSync(path.join(stagingDir, 'resources', 'app.asar'), newAsar);
+        fs.writeFileSync(
+          path.join(stagingDir, 'app-patch-manifest.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            version: '0.5.3',
+            platform: 'win32',
+            arch: 'x64',
+            electronVersion: '45.4.1',
+            runtimeRevision: 1,
+            runtimeFingerprint: VALID_FINGERPRINT,
+            replaceTargets: [
+              'resources/app.asar',
+              'resources/app.asar.unpacked',
+              'resources/examples/plugins',
+            ],
+            files: [{ path: 'resources/app.asar', size: newAsar.length, sha256: newAsarSha }],
+          }),
+          'utf8'
+        );
+      },
+      spawnDetached,
+      beforeQuitForUpdate: beforeQuit,
+      requestQuit,
+    });
+
+    const checked = await svc.checkForUpdates({ silent: false });
+    expect(checked.release?.asset?.deliveryMode).toBe('win-app-incremental');
+    const ready = await svc.startDownload();
+    expect(ready.phase).toBe('ready');
+
+    const applied = await svc.applyInstall();
+    expect(applied.phase).toBe('installing');
+    expect(spawnDetached).toHaveBeenCalledTimes(1);
+    const cmdArgs = spawnDetached.mock.calls[0][0].args as string[];
+    const decodedScript = Buffer.from(cmdArgs[cmdArgs.length - 1], 'base64').toString('utf16le');
+    expect(decodedScript).toContain('startup-health.json');
+    expect(decodedScript).toContain('Restore-WhitelistFromRollback');
+    await vi.waitFor(() => expect(requestQuit).toHaveBeenCalledTimes(1), {
+      timeout: 2000,
+      interval: 20,
+    });
+    svc.dispose();
+  });
 });

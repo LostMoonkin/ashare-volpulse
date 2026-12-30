@@ -61,7 +61,7 @@ import { PluginSecretStore } from './storage/pluginSecretStore';
 import { SecretStore } from './storage/secretStore';
 import { WatchlistService } from './storage/watchlistService';
 import { BossKeyManager, TrayManager } from './tray';
-import { UpdateService } from './updater';
+import { UpdateService, writeUpdateStartupHealthMarker } from './updater';
 import {
   ShellSettingsStore,
   WindowManager,
@@ -467,6 +467,20 @@ if (replayCliParseError) {
         buildShellState(runtime),
         runtime.replayEngine?.getLatestState() ?? runtime.scheduler?.getLatestState() ?? null
       );
+
+      // 核心初始化就绪后原子写入启动健康标记，供 Windows 增量更新脚本 20 秒健康检查确认
+      try {
+        writeUpdateStartupHealthMarker({
+          userDataDir: app.getPath('userData'),
+          version: app.getVersion(),
+          pid: process.pid,
+        });
+      } catch (err: unknown) {
+        console.warn(
+          '[main] Failed to write update startup health marker:',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
 
       if (runtime.replayEngine) {
         runtime.replayEngine.start();

@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { APP_WINDOWS_EXE_NAME } from '../../shared/constants';
+import {
+  APP_WINDOWS_EXE_NAME,
+  INCREMENTAL_HEALTHCHECK_TIMEOUT_SEC,
+  UPDATE_CACHE_DIRNAME,
+  UPDATE_PATCH_MANIFEST_FILENAME,
+  UPDATE_RUNTIME_META_FILENAME,
+  UPDATE_STARTUP_HEALTH_FILENAME,
+  WINDOWS_INCREMENTAL_WHITELIST_TARGETS,
+} from '../../shared/constants';
+import { computeFileSha256 } from './resumableDownloader';
 
 const execFileAsync = promisify(execFile);
 
@@ -447,4 +456,666 @@ export function buildWindowsSwapCommand(options: WindowsSwapCommandOptions): Det
       encoded,
     ],
   };
+}
+
+export interface WindowsIncrementalStagingValidationParams {
+  stagingDir: string;
+  expectedVersion: string;
+  expectedElectronVersion: string;
+  expectedRuntimeRevision: number;
+  expectedRuntimeFingerprint: string;
+}
+
+export interface WindowsIncrementalStagingValidationResult {
+  valid: boolean;
+  reason: string | null;
+  verifiedFileCount: number;
+}
+
+export interface WindowsIncrementalSwapCommandOptions extends WindowsSwapCommandOptions {
+  healthMarkerPath: string;
+  healthTimeoutSec?: number;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const WHITELIST_SET = new Set<string>(
+  WINDOWS_INCREMENTAL_WHITELIST_TARGETS.map((item) => item.toLowerCase())
+);
+
+/** 归一化并校验相对路径是否严格属于 Windows 增量包白名单（严禁路径穿越、盘符或绝对路径） */
+export function isSafeIncrementalRelativePath(rawPath: string): boolean {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+  if (/[\0\r\n]/.test(rawPath)) return false;
+  const normalized = rawPath.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) return false;
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return false;
+
+  const lower = normalized.toLowerCase();
+  return (
+    lower === 'resources/app.asar' ||
+    lower.startsWith('resources/app.asar.unpacked/') ||
+    lower.startsWith('resources/examples/plugins/')
+  );
+}
+
+/**
+ * 构造 Windows 增量 ZIP「解压前条目白名单校验 + 解压」PowerShell 脚本：
+ * 先使用 ZipFile.OpenRead 枚举全部条目并归一化路径，任一越界或非白名单条目立即抛错且零文件落盘。
+ */
+export function buildWindowsIncrementalExtractScript(zipPath: string, stagingDir: string): string {
+  const safeZip = escapePsSingleQuote(path.win32.resolve(zipPath));
+  const safeDest = escapePsSingleQuote(path.win32.resolve(stagingDir));
+
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    `$zipPath = '${safeZip}'`,
+    `$destDir = '${safeDest}'`,
+    '$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)',
+    'try {',
+    '  foreach ($entry in $archive.Entries) {',
+    '    $rawName = $entry.FullName',
+    '    if ([string]::IsNullOrWhiteSpace($rawName)) { throw "增量包包含空路径条目" }',
+    "    $norm = $rawName.Replace('\\', '/')",
+    '    $isDir = $norm.EndsWith("/")',
+    '    $trimmed = $norm.TrimEnd("/")',
+    '    if ([string]::IsNullOrEmpty($trimmed)) { throw ("增量包包含非法根路径条目: " + $rawName) }',
+    '    if ($trimmed.StartsWith("/") -or $trimmed -match "^[A-Za-z]:") {',
+    '      throw ("增量包包含绝对路径条目: " + $rawName)',
+    '    }',
+    '    $segs = $trimmed.Split("/")',
+    '    foreach ($seg in $segs) {',
+    '      if ($seg -eq "" -or $seg -eq "." -or $seg -eq "..") {',
+    '        throw ("增量包包含路径穿越条目: " + $rawName)',
+    '      }',
+    '    }',
+    '    $lower = $trimmed.ToLowerInvariant()',
+    '    if ($isDir) {',
+    '      $dirAllowed = ($lower -eq "resources") -or ($lower -eq "resources/app.asar.unpacked") -or $lower.StartsWith("resources/app.asar.unpacked/") -or ($lower -eq "resources/examples") -or ($lower -eq "resources/examples/plugins") -or $lower.StartsWith("resources/examples/plugins/")',
+    '      if (-not $dirAllowed) {',
+    '        throw ("增量包包含非白名单目录条目: " + $rawName)',
+    '      }',
+    '    } else {',
+    '      $fileAllowed = ($lower -eq "app-patch-manifest.json") -or ($lower -eq "resources/app.asar") -or $lower.StartsWith("resources/app.asar.unpacked/") -or $lower.StartsWith("resources/examples/plugins/")',
+    '      if (-not $fileAllowed) {',
+    '        throw ("增量包包含非白名单文件条目: " + $rawName)',
+    '      }',
+    '    }',
+    '  }',
+    '} finally {',
+    '  $archive.Dispose()',
+    '}',
+    'if (Test-Path -LiteralPath $destDir) {',
+    '  Remove-Item -LiteralPath $destDir -Recurse -Force',
+    '}',
+    'New-Item -ItemType Directory -Path $destDir -Force | Out-Null',
+    '[System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $destDir)',
+  ].join('\n');
+}
+
+/** 解压前先校验全部 ZIP 条目，合法后才解压 Windows 增量包至暂存目录 */
+export async function extractAndValidateWindowsIncrementalZip(
+  zipPath: string,
+  stagingDir: string
+): Promise<void> {
+  const psScript = buildWindowsIncrementalExtractScript(zipPath, stagingDir);
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  await execFileAsync(
+    resolveWindowsPowerShellExe(),
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+    {
+      windowsHide: true,
+      timeout: 180_000,
+      maxBuffer: 4 * 1024 * 1024,
+    }
+  );
+}
+
+/** 递归扫描目录并拒绝任何符号链接 */
+function scanStagingFilesNoSymlinks(
+  rootDir: string,
+  currentDir: string,
+  outFiles: Map<string, string>
+): string | null {
+  const entries = fs.readdirSync(currentDir);
+  for (const name of entries) {
+    const fullPath = path.join(currentDir, name);
+    const lstat = fs.lstatSync(fullPath);
+    if (lstat.isSymbolicLink()) {
+      return `增量包暂存目录包含禁止的符号链接：${path.relative(rootDir, fullPath)}`;
+    }
+    if (lstat.isDirectory()) {
+      const err = scanStagingFilesNoSymlinks(rootDir, fullPath, outFiles);
+      if (err) return err;
+    } else if (lstat.isFile()) {
+      const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+      outFiles.set(rel, fullPath);
+    } else {
+      return `增量包暂存目录包含非法文件系统条目：${path.relative(rootDir, fullPath)}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * 强校验 Windows 增量包解压暂存目录：
+ * - 校验 app-patch-manifest.json 版本、electronVersion、runtimeRevision 与 runtimeFingerprint
+ * - 拒绝任何符号链接、非白名单文件、路径穿越与清单外多余文件
+ * - 逐文件校验实际字节大小与 SHA-256，确认 resources/app.asar 存在且非空
+ */
+export async function validateWindowsIncrementalStagingDir(
+  params: WindowsIncrementalStagingValidationParams
+): Promise<WindowsIncrementalStagingValidationResult> {
+  const { stagingDir } = params;
+  const manifestPath = path.join(stagingDir, UPDATE_PATCH_MANIFEST_FILENAME);
+  if (!fs.existsSync(manifestPath)) {
+    return {
+      valid: false,
+      reason: `增量包缺少 ${UPDATE_PATCH_MANIFEST_FILENAME} 清单文件，已中止更新。`,
+      verifiedFileCount: 0,
+    };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+  } catch {
+    return {
+      valid: false,
+      reason: `增量包 ${UPDATE_PATCH_MANIFEST_FILENAME} JSON 格式损坏，已中止更新。`,
+      verifiedFileCount: 0,
+    };
+  }
+
+  if (parsed.schemaVersion !== 1 || parsed.platform !== 'win32' || parsed.arch !== 'x64') {
+    return {
+      valid: false,
+      reason: '增量包平台或清单格式不匹配，已中止更新。',
+      verifiedFileCount: 0,
+    };
+  }
+
+  if (parsed.version !== params.expectedVersion) {
+    return {
+      valid: false,
+      reason: `增量包版本号不匹配（预期 ${params.expectedVersion}，实际 ${String(parsed.version)}）。`,
+      verifiedFileCount: 0,
+    };
+  }
+
+  if (parsed.electronVersion !== params.expectedElectronVersion) {
+    return {
+      valid: false,
+      reason: `增量包 Electron 运行时版本不匹配（本地 ${params.expectedElectronVersion}，包内 ${String(parsed.electronVersion)}）。`,
+      verifiedFileCount: 0,
+    };
+  }
+
+  if (parsed.runtimeRevision !== params.expectedRuntimeRevision) {
+    return {
+      valid: false,
+      reason: '增量包外壳修订号与本地不一致，已中止增量替换。',
+      verifiedFileCount: 0,
+    };
+  }
+
+  const manifestFp =
+    typeof parsed.runtimeFingerprint === 'string'
+      ? parsed.runtimeFingerprint.trim().toLowerCase()
+      : '';
+  if (manifestFp !== params.expectedRuntimeFingerprint.trim().toLowerCase()) {
+    return {
+      valid: false,
+      reason: '增量包运行时指纹与本地不一致，已中止增量替换。',
+      verifiedFileCount: 0,
+    };
+  }
+
+  const replaceTargets = Array.isArray(parsed.replaceTargets) ? parsed.replaceTargets : [];
+  if (
+    replaceTargets.length === 0 ||
+    replaceTargets.some(
+      (t) => typeof t !== 'string' || !WHITELIST_SET.has(t.replace(/\\/g, '/').toLowerCase())
+    )
+  ) {
+    return {
+      valid: false,
+      reason: '增量包 replaceTargets 包含非白名单目标，已中止更新。',
+      verifiedFileCount: 0,
+    };
+  }
+
+  const filesRaw = Array.isArray(parsed.files) ? parsed.files : [];
+  if (filesRaw.length === 0) {
+    return {
+      valid: false,
+      reason: '增量包清单未声明任何可替换文件，已中止更新。',
+      verifiedFileCount: 0,
+    };
+  }
+
+  // 扫描磁盘上的全部文件并拒绝符号链接
+  const diskFiles = new Map<string, string>();
+  const scanErr = scanStagingFilesNoSymlinks(stagingDir, stagingDir, diskFiles);
+  if (scanErr) {
+    return { valid: false, reason: scanErr, verifiedFileCount: 0 };
+  }
+
+  const declaredPaths = new Set<string>();
+  let hasAppAsar = false;
+
+  for (const item of filesRaw) {
+    if (!item || typeof item !== 'object') {
+      return { valid: false, reason: '增量包文件清单包含无效项。', verifiedFileCount: 0 };
+    }
+    const rec = item as Record<string, unknown>;
+    const relPath = typeof rec.path === 'string' ? rec.path.replace(/\\/g, '/').trim() : '';
+    const size = rec.size;
+    const expectedSha = typeof rec.sha256 === 'string' ? rec.sha256.trim().toLowerCase() : '';
+
+    if (!isSafeIncrementalRelativePath(relPath)) {
+      return {
+        valid: false,
+        reason: `增量包清单包含越界或非白名单路径：${relPath}`,
+        verifiedFileCount: 0,
+      };
+    }
+    const lowerRel = relPath.toLowerCase();
+    if (declaredPaths.has(lowerRel)) {
+      return {
+        valid: false,
+        reason: `增量包清单存在重复路径项：${relPath}`,
+        verifiedFileCount: 0,
+      };
+    }
+    declaredPaths.add(lowerRel);
+
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+      return {
+        valid: false,
+        reason: `增量包文件大小声明非法：${relPath}`,
+        verifiedFileCount: 0,
+      };
+    }
+    if (!SHA256_HEX_RE.test(expectedSha)) {
+      return {
+        valid: false,
+        reason: `增量包文件 SHA-256 声明非法：${relPath}`,
+        verifiedFileCount: 0,
+      };
+    }
+
+    const diskPath = diskFiles.get(relPath);
+    if (!diskPath) {
+      return {
+        valid: false,
+        reason: `增量包缺少清单声明的文件：${relPath}`,
+        verifiedFileCount: 0,
+      };
+    }
+
+    const actualStat = fs.statSync(diskPath);
+    if (actualStat.size !== size) {
+      return {
+        valid: false,
+        reason: `增量包文件大小不符：${relPath}（实际 ${actualStat.size}，预期 ${size}）`,
+        verifiedFileCount: 0,
+      };
+    }
+
+    if (lowerRel === 'resources/app.asar') {
+      if (actualStat.size <= 0) {
+        return {
+          valid: false,
+          reason: '增量包中的 resources/app.asar 为空文件，已中止更新。',
+          verifiedFileCount: 0,
+        };
+      }
+      hasAppAsar = true;
+    }
+
+    const actualSha = await computeFileSha256(diskPath);
+    if (actualSha !== expectedSha) {
+      return {
+        valid: false,
+        reason: `增量包文件 SHA-256 校验失败：${relPath}`,
+        verifiedFileCount: 0,
+      };
+    }
+  }
+
+  if (!hasAppAsar) {
+    return {
+      valid: false,
+      reason: '增量包缺少核心文件 resources/app.asar，已中止更新。',
+      verifiedFileCount: 0,
+    };
+  }
+
+  // 检查是否存在未在清单中声明的多余文件（防多余文件注入）
+  for (const relPath of diskFiles.keys()) {
+    const lower = relPath.toLowerCase();
+    if (lower === UPDATE_PATCH_MANIFEST_FILENAME.toLowerCase()) continue;
+    if (!declaredPaths.has(lower)) {
+      return {
+        valid: false,
+        reason: `增量包包含未在清单中声明的多余文件：${relPath}`,
+        verifiedFileCount: 0,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    reason: null,
+    verifiedFileCount: declaredPaths.size,
+  };
+}
+
+/**
+ * 构造 Windows 应用层增量更新脱离主进程 PowerShell 脚本：
+ * - 仅操作白名单目标（resources\app.asar、resources\app.asar.unpacked、resources\examples\plugins）
+ * - 绝不触碰主 exe、DLL、resources\runtime-meta.json 与 userDataDir
+ * - 采用「同盘预复制 *.new -> 原子重命名 *.old / 正式路径」压缩替换窗口至毫秒级
+ * - 拉起新版后等待最多 20 秒校验 startup-health.json；进程闪退或超时自动回滚并写入 mode='incremental' 错误记录
+ */
+export function buildWindowsIncrementalSwapScript(
+  options: WindowsIncrementalSwapCommandOptions
+): string {
+  const safePid = Math.max(1, Math.floor(options.pid));
+  const installDir = escapePsSingleQuote(path.win32.resolve(options.installDir));
+  const stagingDir = escapePsSingleQuote(path.win32.resolve(options.stagingPayloadDir));
+  const backupDir = escapePsSingleQuote(path.win32.resolve(options.backupDir));
+  const cleanupDir = escapePsSingleQuote(path.win32.resolve(options.cleanupDir));
+  const errorReportPath = escapePsSingleQuote(path.win32.resolve(options.errorReportPath));
+  const healthMarkerPath = escapePsSingleQuote(path.win32.resolve(options.healthMarkerPath));
+  const exeName = escapePsSingleQuote(path.win32.basename(options.exeName));
+  const targetVersion = escapePsSingleQuote(options.targetVersion);
+  const healthTimeoutSec = Math.max(
+    1,
+    Math.floor(options.healthTimeoutSec ?? INCREMENTAL_HEALTHCHECK_TIMEOUT_SEC)
+  );
+  const healthPollIterations = healthTimeoutSec * 4;
+
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$pidToWait = ${safePid}`,
+    `$installDir = '${installDir}'`,
+    `$stagingDir = '${stagingDir}'`,
+    `$backupDir = '${backupDir}'`,
+    `$cleanupDir = '${cleanupDir}'`,
+    `$errorReportPath = '${errorReportPath}'`,
+    `$healthMarkerPath = '${healthMarkerPath}'`,
+    `$exeName = '${exeName}'`,
+    `$targetVersion = '${targetVersion}'`,
+    '$exePath = Join-Path $installDir $exeName',
+    '$asarPath = Join-Path $installDir "resources\\app.asar"',
+    `$runtimeMetaPath = Join-Path $installDir "resources\\${UPDATE_RUNTIME_META_FILENAME}"`,
+    '$whitelistTargets = @("resources\\app.asar", "resources\\app.asar.unpacked", "resources\\examples\\plugins")',
+    '',
+    'function Write-IncrementalUpdateError([string]$reason, [string]$msg) {',
+    '  try {',
+    '    $errDir = Split-Path -Parent $errorReportPath',
+    '    if ($errDir -and -not (Test-Path -LiteralPath $errDir)) {',
+    '      New-Item -ItemType Directory -Path $errDir -Force | Out-Null',
+    '    }',
+    '    $payload = @{',
+    '      version = $targetVersion',
+    '      mode = "incremental"',
+    '      reason = $reason',
+    '      message = $msg',
+    '      timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+    '    } | ConvertTo-Json -Compress',
+    '    [System.IO.File]::WriteAllText($errorReportPath, $payload, [System.Text.UTF8Encoding]::new($false))',
+    '  } catch {}',
+    '}',
+    '',
+    'function Copy-TargetPath([string]$src, [string]$dst) {',
+    '  $parent = Split-Path -Parent $dst',
+    '  if ($parent -and -not (Test-Path -LiteralPath $parent)) {',
+    '    New-Item -ItemType Directory -Path $parent -Force | Out-Null',
+    '  }',
+    '  if (Test-Path -LiteralPath $dst) {',
+    '    Remove-Item -LiteralPath $dst -Recurse -Force',
+    '  }',
+    '  Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force',
+    '}',
+    '',
+    'function Restore-WhitelistFromRollback() {',
+    '  foreach ($rel in $whitelistTargets) {',
+    '    $livePath = Join-Path $installDir $rel',
+    '    $newPath = $livePath + ".new"',
+    '    $oldPath = $livePath + ".old"',
+    '    $bakPath = Join-Path $backupDir $rel',
+    '    if (Test-Path -LiteralPath $newPath) { Remove-Item -LiteralPath $newPath -Recurse -Force -ErrorAction SilentlyContinue }',
+    '    for ($r = 0; $r -lt 10; $r++) {',
+    '      if (-not (Test-Path -LiteralPath $livePath)) { break }',
+    '      try { Remove-Item -LiteralPath $livePath -Recurse -Force; break } catch { Start-Sleep -Milliseconds 300 }',
+    '    }',
+    '    if (Test-Path -LiteralPath $oldPath) {',
+    '      try { Move-Item -LiteralPath $oldPath -Destination $livePath -Force; continue } catch {}',
+    '    }',
+    '    if (Test-Path -LiteralPath $bakPath) {',
+    '      try { Copy-TargetPath $bakPath $livePath } catch {}',
+    '    }',
+    '  }',
+    '}',
+    '',
+    'function Cleanup-TempSwapArtifacts() {',
+    '  foreach ($rel in $whitelistTargets) {',
+    '    $livePath = Join-Path $installDir $rel',
+    '    $newPath = $livePath + ".new"',
+    '    $oldPath = $livePath + ".old"',
+    '    if (Test-Path -LiteralPath $newPath) { Remove-Item -LiteralPath $newPath -Recurse -Force -ErrorAction SilentlyContinue }',
+    '    if (Test-Path -LiteralPath $oldPath) { Remove-Item -LiteralPath $oldPath -Recurse -Force -ErrorAction SilentlyContinue }',
+    '  }',
+    '  if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }',
+    '}',
+    '',
+    '# 1. 等待旧主进程与安装目录下所有子进程退出（最长 30 秒）',
+    '$resolvedInstallDir = try { (Get-Item -LiteralPath $installDir -ErrorAction Stop).FullName } catch { $installDir }',
+    '$normPrefix = ($resolvedInstallDir.TrimEnd("\\") + "\\").ToLowerInvariant()',
+    'for ($i = 0; $i -lt 120; $i++) {',
+    '  $mainAlive = $null -ne (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)',
+    '  $childAlive = $false',
+    '  if (-not $mainAlive) {',
+    '    try {',
+    '      $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {',
+    '        $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($normPrefix)',
+    '      }',
+    '      if ($procs) { $childAlive = $true }',
+    '    } catch {}',
+    '  }',
+    '  if (-not $mainAlive -and -not $childAlive) { break }',
+    '  Start-Sleep -Milliseconds 250',
+    '}',
+    'if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {',
+    '  Write-IncrementalUpdateError "wait_timeout" "等待旧版本进程退出超时，已放弃增量替换。"',
+    '  exit 1',
+    '}',
+    '',
+    '# 2. 再次确认暂存 app.asar、现有 exe 与 runtime-meta.json 均存在',
+    'if (-not (Test-Path -LiteralPath (Join-Path $stagingDir "resources\\app.asar")) -or -not (Test-Path -LiteralPath $exePath) -or -not (Test-Path -LiteralPath $runtimeMetaPath)) {',
+    '  Write-IncrementalUpdateError "preflight_failed" "增量更新前关键文件缺失，已中止替换。"',
+    '  if (Test-Path -LiteralPath $exePath) { Start-Process -FilePath $exePath -WorkingDirectory $installDir }',
+    '  exit 1',
+    '}',
+    '',
+    '# 3. 仅备份现有白名单目标（不触碰 exe、DLL、runtime-meta.json 与 userDataDir）',
+    'try {',
+    '  if (Test-Path -LiteralPath $backupDir) {',
+    '    Remove-Item -LiteralPath $backupDir -Recurse -Force',
+    '  }',
+    '  New-Item -ItemType Directory -Path $backupDir -Force | Out-Null',
+    '  foreach ($rel in $whitelistTargets) {',
+    '    $livePath = Join-Path $installDir $rel',
+    '    if (Test-Path -LiteralPath $livePath) {',
+    '      $bakPath = Join-Path $backupDir $rel',
+    '      Copy-TargetPath $livePath $bakPath',
+    '    }',
+    '  }',
+    '} catch {',
+    '  Write-IncrementalUpdateError "backup_failed" ("备份旧资源失败，未改动原程序：" + $_.Exception.Message)',
+    '  if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }',
+    '  Start-Process -FilePath $exePath -WorkingDirectory $installDir',
+    '  exit 1',
+    '}',
+    '',
+    '# 4. 同盘预复制 (*.new) + 原子重命名 (*.old -> 正式路径) 交换白名单目标',
+    'try {',
+    '  foreach ($rel in $whitelistTargets) {',
+    '    $livePath = Join-Path $installDir $rel',
+    '    $newPath = $livePath + ".new"',
+    '    $oldPath = $livePath + ".old"',
+    '    if (Test-Path -LiteralPath $newPath) { Remove-Item -LiteralPath $newPath -Recurse -Force }',
+    '    if (Test-Path -LiteralPath $oldPath) { Remove-Item -LiteralPath $oldPath -Recurse -Force }',
+    '    $stagePath = Join-Path $stagingDir $rel',
+    '    if (Test-Path -LiteralPath $stagePath) {',
+    '      Copy-TargetPath $stagePath $newPath',
+    '    }',
+    '  }',
+    '',
+    '  foreach ($rel in $whitelistTargets) {',
+    '    $livePath = Join-Path $installDir $rel',
+    '    $newPath = $livePath + ".new"',
+    '    $oldPath = $livePath + ".old"',
+    '    if (Test-Path -LiteralPath $livePath) {',
+    '      $movedOld = $false',
+    '      $lastMoveErr = $null',
+    '      for ($attempt = 0; $attempt -lt 12; $attempt++) {',
+    '        try {',
+    '          Move-Item -LiteralPath $livePath -Destination $oldPath -Force',
+    '          $movedOld = $true',
+    '          break',
+    '        } catch {',
+    '          $lastMoveErr = $_',
+    '          Start-Sleep -Milliseconds 350',
+    '        }',
+    '      }',
+    '      if (-not $movedOld) { throw $lastMoveErr }',
+    '    }',
+    '    if (Test-Path -LiteralPath $newPath) {',
+    '      Move-Item -LiteralPath $newPath -Destination $livePath -Force',
+    '    }',
+    '  }',
+    '',
+    '  if (-not (Test-Path -LiteralPath $exePath) -or -not (Test-Path -LiteralPath $asarPath) -or -not (Test-Path -LiteralPath $runtimeMetaPath)) {',
+    '    throw "替换后关键程序文件完整性断言失败"',
+    '  }',
+    '} catch {',
+    '  $errMsg = $_.Exception.Message',
+    '  Restore-WhitelistFromRollback',
+    '  Write-IncrementalUpdateError "swap_failed" ("增量替换失败并已回滚旧版本：" + $errMsg)',
+    '  Cleanup-TempSwapArtifacts',
+    '  Start-Process -FilePath $exePath -WorkingDirectory $installDir',
+    '  exit 1',
+    '}',
+    '',
+    `# 5. 拉起新版本并等待最多 ${healthTimeoutSec} 秒验证启动健康标记（startup-health.json）`,
+    'if (Test-Path -LiteralPath $healthMarkerPath) {',
+    '  Remove-Item -LiteralPath $healthMarkerPath -Force -ErrorAction SilentlyContinue',
+    '}',
+    '$newProc = $null',
+    '$healthy = $false',
+    '$healthFailMsg = "新版本启动健康检查超时，已自动回滚旧版本。"',
+    'try {',
+    '  $newProc = Start-Process -FilePath $exePath -WorkingDirectory $installDir -PassThru',
+    `  for ($h = 0; $h -lt ${healthPollIterations}; $h++) {`,
+    '    Start-Sleep -Milliseconds 250',
+    '    if (Test-Path -LiteralPath $healthMarkerPath) {',
+    '      try {',
+    '        $marker = Get-Content -LiteralPath $healthMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json',
+    '        if ($marker -and $marker.version -eq $targetVersion) {',
+    '          $healthy = $true',
+    '          break',
+    '        }',
+    '      } catch {}',
+    '    }',
+    '    if ($newProc -and $newProc.HasExited) {',
+    '      Start-Sleep -Milliseconds 500',
+    '      if (Test-Path -LiteralPath $healthMarkerPath) {',
+    '        try {',
+    '          $marker2 = Get-Content -LiteralPath $healthMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json',
+    '          if ($marker2 -and $marker2.version -eq $targetVersion) { $healthy = $true; break }',
+    '        } catch {}',
+    '      }',
+    '      $healthFailMsg = ("新版本启动后异常退出（退出码 " + $newProc.ExitCode + "），已自动回滚旧版本。")',
+    '      break',
+    '    }',
+    '  }',
+    '} catch {',
+    '  $healthFailMsg = ("拉起新版本失败，已自动回滚旧版本：" + $_.Exception.Message)',
+    '}',
+    '',
+    'if (-not $healthy) {',
+    '  if ($newProc -and -not $newProc.HasExited) {',
+    '    try { Stop-Process -Id $newProc.Id -Force -ErrorAction SilentlyContinue } catch {}',
+    '  }',
+    '  for ($w = 0; $w -lt 20; $w++) {',
+    '    $stillRunning = $false',
+    '    try {',
+    '      $procs2 = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {',
+    '        $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($normPrefix)',
+    '      }',
+    '      if ($procs2) { $stillRunning = $true }',
+    '    } catch {}',
+    '    if (-not $stillRunning) { break }',
+    '    Start-Sleep -Milliseconds 250',
+    '  }',
+    '  Restore-WhitelistFromRollback',
+    '  Write-IncrementalUpdateError "healthcheck_failed" $healthFailMsg',
+    '  Cleanup-TempSwapArtifacts',
+    '  Start-Process -FilePath $exePath -WorkingDirectory $installDir',
+    '  exit 1',
+    '}',
+    '',
+    '# 6. 健康检查通过：清理旧副本、备份、错误记录与更新缓存',
+    'if (Test-Path -LiteralPath $errorReportPath) { Remove-Item -LiteralPath $errorReportPath -Force -ErrorAction SilentlyContinue }',
+    'Cleanup-TempSwapArtifacts',
+    'if (Test-Path -LiteralPath $cleanupDir) { Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue }',
+  ].join('\n');
+}
+
+export function buildWindowsIncrementalSwapCommand(
+  options: WindowsIncrementalSwapCommandOptions
+): DetachedSpawnCommand {
+  const script = buildWindowsIncrementalSwapScript(options);
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  return {
+    command: resolveWindowsPowerShellExe(),
+    args: [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-EncodedCommand',
+      encoded,
+    ],
+  };
+}
+
+/**
+ * 主进程核心启动就绪后原子写入启动健康标记，供 Windows 增量更新脚本 20 秒健康检查确认。
+ */
+export function writeUpdateStartupHealthMarker(params: {
+  userDataDir: string;
+  version: string;
+  pid: number;
+}): string {
+  const markerPath = path.join(
+    params.userDataDir,
+    UPDATE_CACHE_DIRNAME,
+    UPDATE_STARTUP_HEALTH_FILENAME
+  );
+  fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+  const tmpPath = `${markerPath}.tmp`;
+  const payload = JSON.stringify({
+    version: params.version,
+    pid: params.pid,
+    readyAt: Date.now(),
+  });
+  fs.writeFileSync(tmpPath, payload, 'utf8');
+  fs.renameSync(tmpPath, markerPath);
+  return markerPath;
 }

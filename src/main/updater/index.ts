@@ -37,9 +37,16 @@ export {
 } from './runtimeMeta';
 export { UpdateService, type UpdateServiceOptions } from './updateService';
 export {
+  buildWindowsIncrementalExtractScript,
+  buildWindowsIncrementalSwapCommand,
+  buildWindowsIncrementalSwapScript,
   buildWindowsSwapCommand,
   buildWindowsSwapScript,
   checkWindowsInstallEligibility,
+  extractAndValidateWindowsIncrementalZip,
   extractWindowsZipToStaging,
+  isSafeIncrementalRelativePath,
+  validateWindowsIncrementalStagingDir,
   validateWindowsStagingDir,
+  writeUpdateStartupHealthMarker,
 } from './windowsUpdater';
