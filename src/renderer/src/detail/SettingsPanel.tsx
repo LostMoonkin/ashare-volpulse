@@ -399,6 +399,22 @@ export function SettingsPanel({
     }
   };
 
+  const applyRetentionPatch = async (days: number | null): Promise<MonitorConfig> => {
+    setSavingMonitor(true);
+    try {
+      const updated = await window.api.updateMonitorConfig({ retentionTradingDays: days });
+      const nextRetentionDraft = toRetentionDraft(updated.retentionTradingDays);
+      prevRetentionDaysRef.current = updated.retentionTradingDays;
+      retentionDraftRef.current = nextRetentionDraft;
+      setRetentionDraft(nextRetentionDraft);
+      setEffectiveConfig(updated);
+      onMonitorConfigUpdated(updated);
+      return updated;
+    } finally {
+      setSavingMonitor(false);
+    }
+  };
+
   const handleMonitorDraftChange = (next: MonitorConfig) => {
     monitorDraftRef.current = next;
     setMonitorDraft(next);
@@ -621,11 +637,7 @@ export function SettingsPanel({
                   setRetentionDraft(next);
                 }}
                 onSaveRetention={async (days) => {
-                  const next = toRetentionDraft(days);
-                  await applyMonitorPatch({ retentionTradingDays: days });
-                  prevRetentionDaysRef.current = days;
-                  retentionDraftRef.current = next;
-                  setRetentionDraft(next);
+                  await applyRetentionPatch(days);
                 }}
                 onRefresh={loadStorageAndSecret}
               />

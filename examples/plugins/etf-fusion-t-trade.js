@@ -204,17 +204,28 @@ function buildTurnoverMap(series) {
   return map;
 }
 
+function resolveIndexChangePctAt(idx, minuteIndex) {
+  if (!idx) return null;
+  const prevClose =
+    idx.quote && Number.isFinite(idx.quote.prevClose) && idx.quote.prevClose > 0
+      ? idx.quote.prevClose
+      : (idx.prevSeries?.find((b) => b.minuteIndex === LAST_MINUTE_INDEX)?.price ?? null);
+  if (minuteIndex !== null && minuteIndex >= 0 && Array.isArray(idx.todaySeries) && prevClose && prevClose > 0) {
+    const closedBar = idx.todaySeries.find((b) => b.minuteIndex === minuteIndex);
+    if (closedBar && Number.isFinite(closedBar.price) && closedBar.price > 0) {
+      return ((closedBar.price - prevClose) / prevClose) * 100;
+    }
+  }
+  return idx.quote && Number.isFinite(idx.quote.changePct) ? idx.quote.changePct : null;
+}
+
 function computeMarketContextAt(marketTotal, indices, minuteIndex, maxClosedMinuteIndex) {
   const idxBySym = new Map();
   for (const idx of indices) {
     idxBySym.set(idx.symbol.toUpperCase(), idx);
   }
-  const csi1000 = idxBySym.get('000852.SH');
-  const sse50 = idxBySym.get('000016.SH');
-  const csi1000Pct =
-    csi1000?.quote && Number.isFinite(csi1000.quote.changePct) ? csi1000.quote.changePct : null;
-  const sse50Pct =
-    sse50?.quote && Number.isFinite(sse50.quote.changePct) ? sse50.quote.changePct : null;
+  const csi1000Pct = resolveIndexChangePctAt(idxBySym.get('000852.SH'), minuteIndex);
+  const sse50Pct = resolveIndexChangePctAt(idxBySym.get('000016.SH'), minuteIndex);
   const spreadPct =
     csi1000Pct !== null && sse50Pct !== null ? csi1000Pct - sse50Pct : null;
 
@@ -263,9 +274,9 @@ function computeMarketContextAt(marketTotal, indices, minuteIndex, maxClosedMinu
       : PRIOR_STRENGTH_DEFAULT;
 
   let source = 'unavailable';
-  const computeProjDeltaYi = (t) => {
+  const computeProjFullYi = (t) => {
     const todayT = todayMap.get(t);
-    if (todayT === undefined || resolvedPrevFull === null || resolvedPrevFull <= 0) return null;
+    if (todayT === undefined) return null;
 
     let wBar = null;
     let aFullBar = null;
@@ -285,7 +296,12 @@ function computeMarketContextAt(marketTotal, indices, minuteIndex, maxClosedMinu
     }
     if (wBar === null || aFullBar === null) {
       const prevT = prevMap.get(t);
-      if (prevT !== undefined && prevT > 0 && resolvedPrevFull > 0) {
+      if (
+        prevT !== undefined &&
+        prevT > 0 &&
+        resolvedPrevFull !== null &&
+        resolvedPrevFull > 0
+      ) {
         wBar = Math.min(1, prevT / resolvedPrevFull);
         aFullBar = resolvedPrevFull;
         if (source === 'unavailable') source = 'prev_day_fallback';
@@ -296,13 +312,13 @@ function computeMarketContextAt(marketTotal, indices, minuteIndex, maxClosedMinu
     const rT = todayT / (aFullBar * wBar);
     const alpha = wBar / (wBar + lam);
     const projFull = todayT + (alpha * rT + (1 - alpha)) * aFullBar * (1 - wBar);
-    return (projFull - resolvedPrevFull) / 1e8;
+    return projFull / 1e8;
   };
 
   let mktProjJumpYi5 = null;
   if (minuteIndex >= 5) {
-    const dCur = computeProjDeltaYi(minuteIndex);
-    const dPrev = computeProjDeltaYi(minuteIndex - 5);
+    const dCur = computeProjFullYi(minuteIndex);
+    const dPrev = computeProjFullYi(minuteIndex - 5);
     if (dCur !== null && dPrev !== null) {
       mktProjJumpYi5 = dCur - dPrev;
     }
@@ -784,7 +800,7 @@ function openRow(symbol, name, date, minute, price, side, barsMap, presetParams,
 }
 
 function settleRowForNewDay(row, date, presetParams) {
-  if (row.settlementDate === date) return;
+  if (row.settlementDate === date) return false;
   row.availShares += row.frozenShares;
   row.frozenShares = 0;
   row.settlementDate = date;
@@ -797,7 +813,7 @@ function settleRowForNewDay(row, date, presetParams) {
   delete state.order;
   delete state.shrinkAt;
   delete state.shrinkExit;
-  if (row.status !== 'OPEN' || row.entryDate === date) return;
+  if (row.status !== 'OPEN' || row.entryDate === date) return true;
   row.holdTradingDays += 1;
   row.seenAboveVwap = false;
   row.seenBelowVwap = false;
@@ -806,6 +822,7 @@ function settleRowForNewDay(row, date, presetParams) {
   const rev = row.side === 'REV';
   const ref = (rev ? row.entryDayMinPrice : row.entryDayMaxPrice) ?? row.entryPrice;
   state.probes = makeProbes(rev, ref, null, presetParams);
+  return true;
 }
 
 function entryRestriction(book, side, date) {
@@ -852,38 +869,50 @@ function getBucket(ctx) {
   return host;
 }
 
-function scheduleLivePersist(ctx) {
-  if (ctx.isReplay) return;
+function enqueuePersist(ctx, forceWrite = false) {
+  if (ctx.isReplay || !ctx.dataDir) return Promise.resolve();
   const store = ctx.store;
-  store.fusionDirty = true;
-  if (store.fusionPersistInFlight) {
-    store.fusionPersistQueued = true;
-    return;
+  if (forceWrite) {
+    store.fusionDirty = true;
   }
-  store.fusionPersistInFlight = true;
-  void persistPositionsFile(ctx).finally(() => {
-    store.fusionPersistInFlight = false;
-    if (store.fusionPersistQueued) {
-      store.fusionPersistQueued = false;
-      scheduleLivePersist(ctx);
-    }
-  });
+  const prevChain = store.fusionPersistChain ?? Promise.resolve();
+  const nextChain = prevChain
+    .catch(() => {})
+    .then(async () => {
+      if (!store.fusionDirty) return;
+      store.fusionDirty = false;
+      const positions = store.fusionPositions ?? {};
+      const filePath = path.join(ctx.dataDir, POSITIONS_FILENAME);
+      const seq = (Number(store.fusionTmpSeq) || 0) + 1;
+      store.fusionTmpSeq = seq;
+      const tmpPath = `${filePath}.${process.pid}.${seq}.tmp`;
+      const payload = JSON.stringify({ version: 1, updatedAt: Date.now(), positions }, null, 2);
+      try {
+        await fs.mkdir(ctx.dataDir, { recursive: true });
+        await fs.writeFile(tmpPath, payload, 'utf8');
+        await fs.rename(tmpPath, filePath);
+      } catch (err) {
+        store.fusionDirty = true;
+        try {
+          await fs.unlink(tmpPath);
+        } catch {
+          // 清理临时文件失败忽略
+        }
+        ctx.log.warn(`保存跨日持仓失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  store.fusionPersistChain = nextChain;
+  return nextChain;
 }
 
-async function persistPositionsFile(ctx) {
-  if (ctx.isReplay || !ctx.dataDir) return;
-  const positions = ctx.store.fusionPositions ?? {};
-  const filePath = path.join(ctx.dataDir, POSITIONS_FILENAME);
-  const tmpPath = `${filePath}.tmp`;
-  const payload = JSON.stringify({ version: 1, updatedAt: Date.now(), positions }, null, 2);
-  try {
-    await fs.mkdir(ctx.dataDir, { recursive: true });
-    await fs.writeFile(tmpPath, payload, 'utf8');
-    await fs.rename(tmpPath, filePath);
-    ctx.store.fusionDirty = false;
-  } catch (err) {
-    ctx.log.warn(`保存跨日持仓失败：${err instanceof Error ? err.message : String(err)}`);
-  }
+function scheduleLivePersist(ctx) {
+  if (ctx.isReplay) return;
+  void enqueuePersist(ctx, true);
+}
+
+async function flushLivePersist(ctx) {
+  if (ctx.isReplay) return;
+  await enqueuePersist(ctx, false);
 }
 
 async function loadPositionsFile(ctx) {
@@ -902,7 +931,16 @@ async function loadPositionsFile(ctx) {
   }
 }
 
-function applyManualOverride(bucket, symbol, name, symCfg, date, prevDate, presetParams) {
+function applyManualOverride(
+  bucket,
+  symbol,
+  name,
+  symCfg,
+  date,
+  prevDate,
+  latestClosedMinute,
+  presetParams
+) {
   if (!symCfg || !date) return false;
   const action = typeof symCfg.manualAction === 'string' ? symCfg.manualAction : 'auto';
   const manualPrice =
@@ -946,17 +984,36 @@ function applyManualOverride(bucket, symbol, name, symCfg, date, prevDate, prese
     const side = action === 'override_rev' ? 'REV' : 'FWD';
     if (side === 'REV' && !isExchangeFundSymbol(symbol)) return false;
     const key = positionKey(symbol, side);
+    const otherSide = side === 'FWD' ? 'REV' : 'FWD';
+    const otherKey = positionKey(symbol, otherSide);
     const existing = positions[key];
     if (existing && existing.status === 'OPEN') {
       existing.entryPrice = manualPrice;
       return true;
     }
+    // 维护单标的互斥不变量：手动登记一侧时清理对向未完结持仓与在途挂单
+    const otherRow = positions[otherKey];
+    if (otherRow) {
+      if (otherRow.status === 'OPEN') {
+        const clearedOther = createEmptyRow(symbol, name, otherSide, date);
+        clearedOther.entriesTodayDate = otherRow.entriesTodayDate;
+        clearedOther.entriesTodayCount = otherRow.entriesTodayCount;
+        clearedOther.revEntriesTodayCount = otherRow.revEntriesTodayCount;
+        clearedOther.lastEvalDate = date;
+        clearedOther.lastEvalMinuteIndex = latestClosedMinute;
+        positions[otherKey] = clearedOther;
+      } else if (otherRow.tracking?.order) {
+        delete otherRow.tracking.order;
+      }
+    }
+
     const entryDate = isOvernight ? (prevDate ?? '1970-01-01') : date;
+    const entryMin = isOvernight ? 0 : Math.max(0, latestClosedMinute);
     const seeded = openRow(
       symbol,
       name,
       entryDate,
-      0,
+      entryMin,
       manualPrice,
       side,
       null,
@@ -967,16 +1024,19 @@ function applyManualOverride(bucket, symbol, name, symCfg, date, prevDate, prese
     if (isOvernight) {
       seeded.holdTradingDays = 1;
       seeded.settlementDate = date;
-      seeded.availShares = 1;
+      // 隔夜 FWD 已解冻：1 份底仓 + 1 份昨买 = 2 份可用（平仓后剩 1 份可继续做 T）；
+      // 隔夜 REV 昨已卖底仓：0 份可用、0 份冻结（今日买回后进入 0 可用 / 1 冻结的 T+1 冻结）
+      seeded.availShares = side === 'FWD' ? 2 : 0;
       seeded.frozenShares = 0;
       seeded.entriesTodayDate = date;
       seeded.entriesTodayCount = 0;
       seeded.revEntriesTodayCount = 0;
       seeded.lastEvalDate = entryDate;
-      seeded.lastEvalMinuteIndex = 239;
+      seeded.lastEvalMinuteIndex = LAST_MINUTE_INDEX;
     } else {
+      // 盘中手工登记从当前已闭合分钟开始向前观察，绝不倒放登记前的历史分钟
       seeded.lastEvalDate = date;
-      seeded.lastEvalMinuteIndex = -1;
+      seeded.lastEvalMinuteIndex = latestClosedMinute;
     }
     positions[key] = seeded;
     return true;
@@ -1096,20 +1156,20 @@ export default {
   },
 
   async onDayStart(ctx) {
-    if (!ctx.isReplay && ctx.store.fusionDirty) {
-      await persistPositionsFile(ctx);
+    if (!ctx.isReplay) {
+      await flushLivePersist(ctx);
     }
   },
 
   async onSchedule(ctx) {
-    if (!ctx.isReplay && ctx.store.fusionDirty) {
-      await persistPositionsFile(ctx);
+    if (!ctx.isReplay) {
+      await flushLivePersist(ctx);
     }
   },
 
   async onDispose(ctx) {
-    if (!ctx.isReplay && ctx.store.fusionDirty) {
-      await persistPositionsFile(ctx);
+    if (!ctx.isReplay) {
+      await flushLivePersist(ctx);
     }
   },
 
@@ -1163,14 +1223,27 @@ export default {
       if (!strategyId) continue;
       if (strategyId === 'stock_4249' && !enableStocks) continue;
 
-      if (applyManualOverride(bucket, symbol, asset.name, symCfg, date, ctx.prevTradeDate, presetParams)) {
-        stateMutated = true;
-      }
-
       const closedBars = asset.todaySeries.filter(
         (b) => b.minuteIndex >= 0 && b.minuteIndex <= maxClosedMinute
       );
       const latest = closedBars.length > 0 ? closedBars[closedBars.length - 1] : null;
+      const latestClosedMinute = latest ? latest.minuteIndex : -1;
+
+      if (
+        applyManualOverride(
+          bucket,
+          symbol,
+          asset.name,
+          symCfg,
+          date,
+          ctx.prevTradeDate,
+          latestClosedMinute,
+          presetParams
+        )
+      ) {
+        stateMutated = true;
+      }
+
       const barsMap = new Map(closedBars.map((b) => [b.minuteIndex, b]));
       const ratios = computeRoll5Series(closedBars, 5);
 
@@ -1212,7 +1285,11 @@ export default {
       ) {
         const lastMin = (r) => (r.lastEvalDate === date ? (r.lastEvalMinuteIndex ?? -1) : -1);
         for (const row of book) {
-          settleRowForNewDay(row, date, presetParams);
+          if (settleRowForNewDay(row, date, presetParams)) {
+            if (positions[positionKey(symbol, row.side)] || row.status === 'OPEN') {
+              stateMutated = true;
+            }
+          }
         }
 
         const from = Math.min(
@@ -1390,6 +1467,8 @@ export default {
                 if (k >= 235) delete state.shrinkExit;
                 row.lastEvalDate = date;
                 row.lastEvalMinuteIndex = k;
+                // OPEN 持仓每分钟都会推进高低点、VWAP 计数、D-15 锁与二冲探针，须标脏落盘防重启丢失
+                stateMutated = true;
                 continue;
               }
             }

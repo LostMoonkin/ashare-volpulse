@@ -2473,7 +2473,12 @@ describe('PollingScheduler', () => {
       await unlimitedScheduler.tickOnce();
       expect(db.getRetentionStats().distinctBarDatesCount).toBe(8);
 
-      // 2) retentionTradingDays = 5：盘后清理仅保留最近 5 个开市日（11-19..11-25）
+      // 1b) 盘后从「无限保留」改短为 5 天并立刻 refreshNow：防误删机制应阻止当日瞬时删库
+      unlimitedScheduler.updateRetentionTradingDays(5);
+      await unlimitedScheduler.tickOnce();
+      expect(db.getRetentionStats().distinctBarDatesCount).toBe(8);
+
+      // 2) 新实例或次日盘后以 retentionTradingDays = 5 触发清理：仅保留最近 5 个开市日（11-19..11-25）
       const customScheduler = new PollingScheduler({
         database: db,
         primarySnapshotProvider: emptyProvider,

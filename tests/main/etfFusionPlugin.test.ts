@@ -901,4 +901,140 @@ describe('etf-fusion-t-trade.js exact strategy alignment & plugin host integrati
     // 复盘绝不覆写磁盘上的实盘 positions.json
     expect(fs.readFileSync(sentinelFile, 'utf8')).toBe('{"sentinel":true}');
   });
+
+  it('verifies same_freq 0.1% vs high_avg_ref 0.2% VWAP buffer, overnight FWD vs REV Day-2 settlement, and intraday manual override without historical replay', () => {
+    // 1) same_freq (0.1% 缓冲) vs high_avg_ref (0.2% 缓冲)：
+    // 隔夜 FWD 持仓（entry=1.000），当日 VWAP≈1.000，m=10..15 价格维持在 0.9985（低于 0.999 即 -0.1%，但高于 0.998 即 -0.2%）
+    const bufPrices = Array.from({ length: 20 }, (_, m) => (m < 10 ? 1.0 : 0.9985));
+    const bufVols = Array.from({ length: 20 }, (_, m) => (m < 10 ? 1_000_000 : 10_000));
+    const bufBars = buildBarsFromPrices(bufPrices, bufVols);
+
+    const runWithPreset = (preset: 'high_avg_ref' | 'same_freq') => {
+      const st: Record<string, unknown> = {};
+      const sigs: string[] = [];
+      let lastBadge = '';
+      const cfg = makeDefaultConfig({
+        global: { preset },
+        perSymbol: {
+          '588000.SH': {
+            enabled: true,
+            manualAction: 'override_fwd',
+            manualEntryPrice: 1.0,
+            manualIsOvernight: true,
+          },
+        },
+      });
+      for (let m = 0; m < bufBars.length; m++) {
+        const res = etfFusionPlugin.evaluate!(
+          makeEvalCtx({
+            tradeDate: '2026-12-29',
+            prevTradeDate: '2026-12-28',
+            minuteIndex: m,
+            config: cfg,
+            state: st,
+            store: {},
+            watchlist: [
+              makeWatchlistSymbol({
+                symbol: '588000.SH',
+                name: '科创50ETF',
+                open: 1.0,
+                prevClose: 1.0,
+                bars: bufBars.slice(0, m + 1),
+                tradeDate: '2026-12-29',
+              }),
+            ],
+          })
+        );
+        for (const s of res?.signals ?? []) sigs.push(s.message);
+        lastBadge = res?.badges?.['588000.SH']?.[0]?.text ?? '';
+      }
+      return { sigs, lastBadge };
+    };
+
+    const highAvgRes = runWithPreset('high_avg_ref');
+    const sameFreqRes = runWithPreset('same_freq');
+    expect(highAvgRes.sigs).toHaveLength(0);
+    expect(sameFreqRes.sigs).toHaveLength(1);
+    expect(sameFreqRes.sigs[0]).toContain('T2·破均价线');
+    // 2) 隔夜 FWD 平仓后应剩 1 份可卖底仓（不进入 T+1冻结）
+    expect(sameFreqRes.lastBadge).not.toBe('T+1冻结');
+
+    // 3) 隔夜 REV 平仓（买回）后新买份额冻结（进入 T+1冻结）
+    const revOvernightPrices = Array.from({ length: 20 }, (_, m) => (m < 10 ? 1.0 : 1.002));
+    const revOvernightBars = buildBarsFromPrices(revOvernightPrices, bufVols);
+    const revSt: Record<string, unknown> = {};
+    let revLastBadge = '';
+    const revCfg = makeDefaultConfig({
+      global: { preset: 'same_freq' },
+      perSymbol: {
+        '588000.SH': {
+          enabled: true,
+          manualAction: 'override_rev',
+          manualEntryPrice: 1.0,
+          manualIsOvernight: true,
+        },
+      },
+    });
+    for (let m = 0; m < revOvernightBars.length; m++) {
+      const res = etfFusionPlugin.evaluate!(
+        makeEvalCtx({
+          tradeDate: '2026-12-29',
+          prevTradeDate: '2026-12-28',
+          minuteIndex: m,
+          config: revCfg,
+          state: revSt,
+          store: {},
+          watchlist: [
+            makeWatchlistSymbol({
+              symbol: '588000.SH',
+              name: '科创50ETF',
+              open: 1.0,
+              prevClose: 1.0,
+              bars: revOvernightBars.slice(0, m + 1),
+              tradeDate: '2026-12-29',
+            }),
+          ],
+        })
+      );
+      revLastBadge = res?.badges?.['588000.SH']?.[0]?.text ?? '';
+    }
+    expect(revLastBadge).toBe('T+1冻结');
+
+    // 4) 盘中手工登记（manualIsOvernight=false）：前面 m=0..19 曾大跌到 0.90，在 m=25 价格回到 1.00 时登记 1.00 成本，绝不倒放过去止损
+    const dipThenRecover = Array.from({ length: 30 }, (_, m) => (m < 20 ? 0.9 : 1.0));
+    const dipBars = buildBarsFromPrices(dipThenRecover, Array.from({ length: 30 }, () => 100_000));
+    const intradayManualState: Record<string, unknown> = {};
+    const manualRes = etfFusionPlugin.evaluate!(
+      makeEvalCtx({
+        mode: 'LIVE',
+        tradeDate: '2026-12-29',
+        minuteIndex: 25,
+        elapsedSeconds: 60,
+        config: makeDefaultConfig({
+          perSymbol: {
+            '588000.SH': {
+              enabled: true,
+              manualAction: 'override_fwd',
+              manualEntryPrice: 1.0,
+              manualIsOvernight: false,
+            },
+          },
+        }),
+        state: intradayManualState,
+        store: {},
+        watchlist: [
+          makeWatchlistSymbol({
+            symbol: '588000.SH',
+            name: '科创50ETF',
+            open: 1.0,
+            prevClose: 1.0,
+            bars: dipBars.slice(0, 26),
+            tradeDate: '2026-12-29',
+          }),
+        ],
+      })
+    );
+    expect(manualRes?.signals ?? []).toHaveLength(0);
+    expect(manualRes?.badges?.['588000.SH']?.[0]?.text).toContain('正T中');
+  });
 });

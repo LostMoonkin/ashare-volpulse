@@ -326,6 +326,12 @@ export class PollingScheduler {
   }
 
   updateRetentionTradingDays(days: number | null): void {
+    const shortened =
+      days !== null && (this.retentionTradingDays === null || days < this.retentionTradingDays);
+    // 若盘后改短（含无限改为有限），锁定当日已处理标记，防止立即触发 refreshNow 瞬时删库
+    if (shortened && this.lastPhase === 'POST_MARKET' && this.displayTradeDate) {
+      this.lastPrunedDate = this.displayTradeDate;
+    }
     this.retentionTradingDays = days;
   }
 
@@ -766,14 +772,11 @@ export class PollingScheduler {
       if (this.stopped) return this.buildStoppedFallbackState();
     }
 
-    // 6. 盘后触发一次滚动清理（每日最多一次；retentionTradingDays === null 时无限保留跳过清理）
-    if (
-      phase === 'POST_MARKET' &&
-      displayDate &&
-      this.lastPrunedDate !== displayDate &&
-      this.retentionTradingDays !== null
-    ) {
-      this.db.pruneOlderThanTradingDays(this.retentionTradingDays, displayDate);
+    // 6. 盘后触发一次滚动清理（每日最多一次；retentionTradingDays === null 时跳过删库但仍记当日已处理，避免盘后切回有限天数瞬时删库）
+    if (phase === 'POST_MARKET' && displayDate && this.lastPrunedDate !== displayDate) {
+      if (this.retentionTradingDays !== null) {
+        this.db.pruneOlderThanTradingDays(this.retentionTradingDays, displayDate);
+      }
       this.lastPrunedDate = displayDate;
     }
 

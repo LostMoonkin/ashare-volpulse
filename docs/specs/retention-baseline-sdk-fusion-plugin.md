@@ -1,6 +1,6 @@
 # 可配置本地行情留存、大盘多日基线插件 SDK 扩展与 ETF 做 T 精确对齐插件
 
-- **状态**：实施中
+- **状态**：已实现
 - **分支**：`feat/retention-baseline-sdk-fusion-plugin`
 - **关联文档**：
   - [插件协议权威类型](../plugin-sdk/volpulse-plugin.d.ts)
@@ -104,7 +104,7 @@ export interface PluginMarketTotalPredictionProfile {
 
 - **DTO 映射**（`src/shared/pluginDtoMapper.ts`）：
   - `mapMultiDayBaselineToPluginDto(result: MultiDayBaselineResult | null): PluginMarketTotalMultiDayBaseline | null`
-    - 仅当 `result && result.mode === 'avg_5d' && result.series.length > 0` 时输出有效 DTO，否则返回 `null`（绝不用单日伪装 5 日均值）。
+    - 仅当 `result && result.sampleDays >= 2 && result.bars.length > 0` 时输出有效 DTO，否则返回 `null`（绝不用单日伪装 5 日均值）。
   - `mapPredictionProfileToPluginDto(profile: IntradayPredictionProfile | null): PluginMarketTotalPredictionProfile | null`
     - 仅当 `profile && profile.sampleDays >= 2 && profile.avgFullDayTurnover > 0` 时输出长度 240 的 `minuteShares` 数组与 `priorStrength = DEFAULT_PREDICTION_PRIOR_STRENGTH`（`0.12`）。
 - **实盘链路**（`PollingScheduler` → `WorkerSyncBarsPayload` → `workerEntry.ts`）：
