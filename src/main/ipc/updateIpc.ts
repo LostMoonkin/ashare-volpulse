@@ -27,12 +27,29 @@ export function registerUpdateIpcHandlers(ctx: MainIpcContext): void {
     return runtime.updateService.setAutoCheckOnStartup(Boolean(enabled));
   });
 
-  ipcMain.handle(IPC_CHANNELS.UPDATE_START_DOWNLOAD, async () => {
+  ipcMain.handle(IPC_CHANNELS.UPDATE_SET_MIRROR_PREFERENCE, (_event, preference: unknown) => {
     if (!runtime.updateService) {
       throw new Error('UpdateService is not initialized.');
     }
-    return runtime.updateService.startDownload();
+    if (preference !== 'auto' && preference !== 'cloudflare' && preference !== 'github') {
+      throw new Error(`无效的更新下载源偏好：${String(preference)}`);
+    }
+    return runtime.updateService.setMirrorPreference(preference);
   });
+
+  ipcMain.handle(
+    IPC_CHANNELS.UPDATE_START_DOWNLOAD,
+    async (_event, options?: { forceFullPackage?: boolean }) => {
+      if (!runtime.updateService) {
+        throw new Error('UpdateService is not initialized.');
+      }
+      const forceFullPackage =
+        Boolean(options && typeof options === 'object' && options.forceFullPackage === true);
+      return runtime.updateService.startDownload(
+        forceFullPackage ? { forceFullPackage: true } : undefined
+      );
+    }
+  );
 
   ipcMain.handle(IPC_CHANNELS.UPDATE_PAUSE_DOWNLOAD, async () => {
     if (!runtime.updateService) {

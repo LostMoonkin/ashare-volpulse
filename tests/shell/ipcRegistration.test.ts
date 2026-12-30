@@ -152,5 +152,16 @@ describe('Main IPC domain registration', () => {
     await expect(
       handlers.get(IPC_CHANNELS.PLUGIN_SAVE_SECRET)!({}, 'community.demo', '__proto__', 'val')
     ).rejects.toThrow();
+
+    // 6. 更新源偏好 IPC 严格白名单拦截非法值
+    runtime.updateService = {
+      setMirrorPreference: vi.fn((pref: string) => ({ mirrorPreference: pref })),
+    } as unknown as MainRuntimeContainer['updateService'];
+    expect(() =>
+      handlers.get(IPC_CHANNELS.UPDATE_SET_MIRROR_PREFERENCE)!({}, 'custom-evil')
+    ).toThrow(/无效的更新下载源偏好/);
+    expect(handlers.get(IPC_CHANNELS.UPDATE_SET_MIRROR_PREFERENCE)!({}, 'github')).toEqual({
+      mirrorPreference: 'github',
+    });
   });
 });

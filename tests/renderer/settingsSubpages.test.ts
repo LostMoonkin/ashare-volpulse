@@ -210,7 +210,8 @@ describe('SettingsPanel subpages navigation, draft safety, and indicators', () =
     expect(systemHtml).toContain('同花顺 Fuyao API Key');
     expect(systemHtml).toContain('type="password"');
     expect(systemHtml).toContain('本地 SQLite 留存统计');
-    expect(systemHtml).toContain('应用更新（GitHub Release）');
+    expect(systemHtml).toContain('应用更新');
+    expect(systemHtml).toContain('更新下载源');
     expect(systemHtml).toContain('卸载与全量清理');
     expect(systemHtml).not.toContain('指数展示配置');
     expect(systemHtml).not.toContain('两市累计成交额里程碑');

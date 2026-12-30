@@ -11,6 +11,7 @@ import type {
   DesktopShellState,
   MonitorConfig,
   SecretStatus,
+  UpdateMirrorPreference,
   UpdateState,
   WatchlistItemRow,
 } from '../../../shared/types';
@@ -96,7 +97,8 @@ export interface SettingsPanelProps {
   onOpenUpdateChangelog?: () => void;
   onCheckUpdates?: () => void;
   onToggleAutoCheckUpdate?: (enabled: boolean) => void;
-  onStartUpdateDownload?: () => void;
+  onChangeUpdateMirrorPreference?: (preference: UpdateMirrorPreference) => void;
+  onStartUpdateDownload?: (options?: { forceFullPackage?: boolean }) => void;
   onPauseUpdateDownload?: () => void;
   onCancelUpdateDownload?: () => void;
   onApplyUpdateInstall?: () => void;
@@ -126,6 +128,7 @@ export function SettingsPanel({
   onOpenUpdateChangelog,
   onCheckUpdates,
   onToggleAutoCheckUpdate,
+  onChangeUpdateMirrorPreference,
   onStartUpdateDownload,
   onPauseUpdateDownload,
   onCancelUpdateDownload,
@@ -435,7 +438,7 @@ export function SettingsPanel({
       <UpdateBanner
         updateState={updateState}
         onOpenChangelog={() => onOpenUpdateChangelog?.()}
-        onStartDownload={() => onStartUpdateDownload?.()}
+        onStartDownload={(options) => onStartUpdateDownload?.(options)}
         onPauseDownload={() => onPauseUpdateDownload?.()}
         onCancelDownload={() => onCancelUpdateDownload?.()}
         onApplyInstall={() => onApplyUpdateInstall?.()}
@@ -588,6 +591,7 @@ export function SettingsPanel({
               <AppUpdateSection
                 updateState={updateState}
                 onToggleAutoCheckUpdate={onToggleAutoCheckUpdate}
+                onChangeMirrorPreference={onChangeUpdateMirrorPreference}
                 onOpenUpdateChangelog={onOpenUpdateChangelog}
                 onCheckUpdates={onCheckUpdates}
               />

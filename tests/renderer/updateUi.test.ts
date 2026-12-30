@@ -209,14 +209,14 @@ describe('UpdateBanner, UpdateChangelogModal and SettingsPanel update section', 
     );
     expect(defaultHtml).toContain('新版本 v0.1.9');
     expect(defaultHtml).toContain('发现可用新版本');
-    expect(defaultHtml).not.toContain('应用更新（GitHub Release）');
+    expect(defaultHtml).not.toContain('启动时自动检查新版本');
 
     const html = renderToStaticMarkup(
       createElement(SettingsPanel, {
         shell,
         monitorConfig,
         activeSubPage: 'system',
-        updateState: makeUpdateState(),
+        updateState: makeUpdateState({ cloudflareMirrorConfigured: false }),
         bossKeyInput: 'Alt+Shift+A',
         bossKeyFeedback: shell.bossKeyStatus,
         onBossKeyInputChange: vi.fn(),
@@ -226,8 +226,82 @@ describe('UpdateBanner, UpdateChangelogModal and SettingsPanel update section', 
       })
     );
     expect(html).toContain('新版本 v0.1.9');
-    expect(html).toContain('应用更新（GitHub Release）');
+    expect(html).toContain('应用更新');
     expect(html).toContain('启动时自动检查新版本');
+    expect(html).toContain('更新下载源');
+    expect(html).toContain('自动优选（Cloudflare 优先）');
+    expect(html).toContain('仅 Cloudflare 镜像');
+    expect(html).toContain('仅 GitHub 官方');
+    expect(html).toContain('当前构建未绑定加速域名');
     expect(html).toContain('检查更新');
+  });
+
+  it('renders incremental update badge, active mirror label, fallback notice and full-package fallback button', () => {
+    const noop = vi.fn();
+    const commonHandlers = {
+      onOpenChangelog: noop,
+      onStartDownload: noop,
+      onPauseDownload: noop,
+      onCancelDownload: noop,
+      onApplyInstall: noop,
+      onOpenDownloadFolder: noop,
+      onOpenReleasePage: noop,
+      onDismissLastError: noop,
+    };
+
+    const incBannerHtml = renderToStaticMarkup(
+      createElement(UpdateBanner, {
+        updateState: makeUpdateState({
+          phase: 'available',
+          release: {
+            version: '0.5.1',
+            tagName: 'v0.5.1',
+            name: 'v0.5.1',
+            body: '增量更新说明',
+            publishedAt: '2026-12-30T10:00:00Z',
+            htmlUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/tag/v0.5.1',
+            asset: {
+              name: 'ashare-volpulse-0.5.1-win-x64-app.zip',
+              downloadUrl: 'https://updates.19950116.xyz/releases/v0.5.1/ashare-volpulse-0.5.1-win-x64-app.zip',
+              size: 560 * 1024,
+              sha256: 'a'.repeat(64),
+              deliveryMode: 'win-app-incremental',
+            },
+            fallbackFullAsset: {
+              name: 'ashare-volpulse-0.5.1-win-x64.zip',
+              downloadUrl: 'https://updates.19950116.xyz/releases/v0.5.1/ashare-volpulse-0.5.1-win-x64.zip',
+              size: 135 * 1024 * 1024,
+              sha256: 'b'.repeat(64),
+              deliveryMode: 'win-full-replace',
+            },
+          },
+        }),
+        ...commonHandlers,
+      })
+    );
+    expect(incBannerHtml).toContain('增量更新 · 560.0 KB');
+    expect(incBannerHtml).toContain('改用全量包');
+
+    const dlBannerHtml = renderToStaticMarkup(
+      createElement(UpdateBanner, {
+        updateState: makeUpdateState({
+          phase: 'downloading',
+          activeMirror: 'github',
+          fallbackNotice: 'Cloudflare 镜像下载较慢，已自动切换至GitHub 官方继续续传',
+          progress: {
+            receivedBytes: 256 * 1024,
+            totalBytes: 512 * 1024,
+            percent: 50,
+            bytesPerSecond: 128 * 1024,
+            resumedFromBytes: 0,
+            activeMirrorId: 'github',
+            activeMirrorLabel: 'GitHub 官方',
+          },
+        }),
+        ...commonHandlers,
+      })
+    );
+    expect(dlBannerHtml).toContain('GitHub 官方');
+    expect(dlBannerHtml).toContain('已自动切换至GitHub 官方继续续传');
   });
 });

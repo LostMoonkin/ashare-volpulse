@@ -21,6 +21,7 @@ import type {
   ReplayMonitorParams,
   ReplaySessionState,
   UiZoomToastPayload,
+  UpdateMirrorPreference,
   UpdateState,
   WatchlistAddInput,
   WatchlistUpdateInput,
@@ -117,7 +118,10 @@ const api: PreloadApi = {
   checkForUpdates: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_CHECK_NOW),
   setAutoCheckUpdate: (enabled: boolean) =>
     ipcRenderer.invoke(IPC_CHANNELS.UPDATE_SET_AUTO_CHECK, enabled),
-  startUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_START_DOWNLOAD),
+  setUpdateMirrorPreference: (preference: UpdateMirrorPreference) =>
+    ipcRenderer.invoke(IPC_CHANNELS.UPDATE_SET_MIRROR_PREFERENCE, preference),
+  startUpdateDownload: (options?: { forceFullPackage?: boolean }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.UPDATE_START_DOWNLOAD, options),
   pauseUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_PAUSE_DOWNLOAD),
   cancelUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_CANCEL_DOWNLOAD),
   applyUpdateInstall: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_APPLY_INSTALL),

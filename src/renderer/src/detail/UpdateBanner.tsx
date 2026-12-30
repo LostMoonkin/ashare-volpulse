@@ -1,4 +1,4 @@
-import type { UpdateState } from '../../../shared/types';
+import type { UpdateMirrorId, UpdateState } from '../../../shared/types';
 
 export function formatUpdateBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
@@ -19,9 +19,29 @@ export function formatUpdateSpeed(bytesPerSecond: number | null | undefined): st
   return `${formatUpdateBytes(bytesPerSecond)}/s`;
 }
 
+export function formatUpdateMirrorLabel(mirrorId: UpdateMirrorId | null | undefined): string {
+  if (mirrorId === 'cloudflare') return 'Cloudflare 镜像';
+  if (mirrorId === 'github') return 'GitHub 官方';
+  return '';
+}
+
+export function formatDeliveryModeBadge(state: UpdateState): string | null {
+  const asset = state.release?.asset;
+  if (!asset) return null;
+  const sizeText = asset.size > 0 ? ` · ${formatUpdateBytes(asset.size)}` : '';
+  if (asset.deliveryMode === 'win-app-incremental') {
+    return `增量更新${sizeText}`;
+  }
+  if (asset.deliveryMode === 'win-full-replace' || asset.deliveryMode === 'mac-dmg-open') {
+    return `全量更新${sizeText}`;
+  }
+  return asset.size > 0 ? formatUpdateBytes(asset.size) : null;
+}
+
 export function describeUpdateStatusLine(state: UpdateState): string {
   const release = state.release;
   const progress = state.progress;
+  const isIncremental = release?.asset?.deliveryMode === 'win-app-incremental';
 
   switch (state.phase) {
     case 'available': {
@@ -29,7 +49,7 @@ export function describeUpdateStatusLine(state: UpdateState): string {
         release?.asset && release.asset.size > 0
           ? `（${formatUpdateBytes(release.asset.size)}）`
           : '';
-      return `当前 v${state.currentVersion}，点击下载更新包${sizeText}`;
+      return `当前 v${state.currentVersion}，点击下载${isIncremental ? '增量' : ''}更新包${sizeText}`;
     }
     case 'downloading': {
       const pctText =
@@ -40,7 +60,9 @@ export function describeUpdateStatusLine(state: UpdateState): string {
         ? `${formatUpdateBytes(progress.receivedBytes)} / ${formatUpdateBytes(progress.totalBytes)}`
         : '';
       const speedText = formatUpdateSpeed(progress?.bytesPerSecond);
-      return [pctText, bytesText, speedText].filter(Boolean).join(' · ');
+      const mirrorLabel =
+        progress?.activeMirrorLabel || formatUpdateMirrorLabel(progress?.activeMirrorId ?? state.activeMirror);
+      return [pctText, bytesText, speedText, mirrorLabel].filter(Boolean).join(' · ');
     }
     case 'paused': {
       const pctText =
@@ -55,9 +77,13 @@ export function describeUpdateStatusLine(state: UpdateState): string {
     case 'verifying':
       return '正在校验安装包完整性（SHA-256）…';
     case 'extracting':
-      return '正在解压安装包并校验核心程序文件…';
+      return isIncremental
+        ? '正在预检并解压增量更新包…'
+        : '正在解压安装包并校验核心程序文件…';
     case 'installing':
-      return '正在退出当前版本并自动替换重启…';
+      return isIncremental
+        ? '正在退出当前版本并执行增量替换重启…'
+        : '正在退出当前版本并自动替换重启…';
     case 'ready':
       if (state.strategy === 'mac-dmg-open') {
         return state.macInstallGuidance ?? '安装包 (.dmg) 已校验完成，点击一键打开并拖入「应用程序」覆盖';
@@ -65,7 +91,9 @@ export function describeUpdateStatusLine(state: UpdateState): string {
       if (!state.canInstall && state.installBlockedReason) {
         return state.installBlockedReason;
       }
-      return '安装包已校验完成，点击立即重启并自动替换当前版本';
+      return isIncremental
+        ? '增量更新包已校验完成，点击立即重启并快速更新（启动失败自动回滚）'
+        : '安装包已校验完成，点击立即重启并自动替换当前版本';
     case 'error':
       return state.error ?? '更新过程出现错误，请重试';
     default:
@@ -76,7 +104,7 @@ export function describeUpdateStatusLine(state: UpdateState): string {
 export interface UpdateBannerProps {
   updateState: UpdateState | null;
   onOpenChangelog: () => void;
-  onStartDownload: () => void;
+  onStartDownload: (options?: { forceFullPackage?: boolean }) => void;
   onPauseDownload: () => void;
   onCancelDownload: () => void;
   onApplyInstall: () => void;
@@ -106,6 +134,8 @@ export function UpdateBanner({
   const phase = updateState.phase;
   const progress = updateState.progress;
   const hasPartialDownload = Boolean(progress && progress.receivedBytes > 0);
+  const canFallbackToFull = Boolean(release?.fallbackFullAsset);
+  const deliveryBadge = formatDeliveryModeBadge(updateState);
   const showProgressTrack =
     phase === 'downloading' ||
     phase === 'paused' ||
@@ -117,6 +147,10 @@ export function UpdateBanner({
     phase === 'verifying' || phase === 'extracting' || phase === 'installing'
       ? 100
       : Math.max(0, Math.min(100, progress?.percent ?? 0));
+
+  const subNotice =
+    updateState.fallbackNotice ??
+    (phase === 'available' ? updateState.incrementalFallbackReason : null);
 
   return (
     <div className="update-banner-stack">
@@ -139,8 +173,10 @@ export function UpdateBanner({
             <div className="update-banner-info">
               <div className="update-banner-title-row">
                 <span className="badge badge-flat">新版本 v{release.version}</span>
+                {deliveryBadge && <span className="badge badge-muted">{deliveryBadge}</span>}
                 <span className="update-banner-status">{describeUpdateStatusLine(updateState)}</span>
               </div>
+              {subNotice && <div className="setting-desc">{subNotice}</div>}
               {phase !== 'error' && updateState.error && (
                 <div className="update-banner-sub-error">{updateState.error}</div>
               )}
@@ -153,13 +189,24 @@ export function UpdateBanner({
 
               {phase === 'available' &&
                 (release.asset ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-accent"
-                    onClick={onStartDownload}
-                  >
-                    下载更新
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-accent"
+                      onClick={() => onStartDownload()}
+                    >
+                      下载更新
+                    </button>
+                    {canFallbackToFull && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onStartDownload({ forceFullPackage: true })}
+                      >
+                        改用全量包
+                      </button>
+                    )}
+                  </>
                 ) : (
                   <button
                     type="button"
@@ -186,10 +233,19 @@ export function UpdateBanner({
                   <button
                     type="button"
                     className="btn btn-sm btn-accent"
-                    onClick={onStartDownload}
+                    onClick={() => onStartDownload()}
                   >
                     继续下载
                   </button>
+                  {canFallbackToFull && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onStartDownload({ forceFullPackage: true })}
+                    >
+                      改用全量包
+                    </button>
+                  )}
                   <button type="button" className="btn btn-sm" onClick={onCancelDownload}>
                     取消
                   </button>
@@ -202,10 +258,19 @@ export function UpdateBanner({
                     <button
                       type="button"
                       className="btn btn-sm btn-accent"
-                      onClick={onStartDownload}
+                      onClick={() => onStartDownload()}
                     >
                       {hasPartialDownload ? '继续下载' : '重试下载'}
                     </button>
+                    {canFallbackToFull && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onStartDownload({ forceFullPackage: true })}
+                      >
+                        改用全量包
+                      </button>
+                    )}
                     {hasPartialDownload && (
                       <button type="button" className="btn btn-sm" onClick={onCancelDownload}>
                         取消

@@ -35,6 +35,7 @@ import type {
   UiZoomToastPayload,
   UninstallCleanupPreview,
   UninstallCleanupResult,
+  UpdateMirrorPreference,
   UpdateState,
   WatchlistAddInput,
   WatchlistItemRow,
@@ -107,6 +108,7 @@ export const IPC_CHANNELS = {
   UPDATE_GET_STATE: 'update:get-state',
   UPDATE_CHECK_NOW: 'update:check-now',
   UPDATE_SET_AUTO_CHECK: 'update:set-auto-check',
+  UPDATE_SET_MIRROR_PREFERENCE: 'update:set-mirror-preference',
   UPDATE_START_DOWNLOAD: 'update:start-download',
   UPDATE_PAUSE_DOWNLOAD: 'update:pause-download',
   UPDATE_CANCEL_DOWNLOAD: 'update:cancel-download',
@@ -199,7 +201,8 @@ export interface PreloadApi {
   getUpdateState(): Promise<UpdateState>;
   checkForUpdates(): Promise<UpdateState>;
   setAutoCheckUpdate(enabled: boolean): Promise<UpdateState>;
-  startUpdateDownload(): Promise<UpdateState>;
+  setUpdateMirrorPreference(preference: UpdateMirrorPreference): Promise<UpdateState>;
+  startUpdateDownload(options?: { forceFullPackage?: boolean }): Promise<UpdateState>;
   pauseUpdateDownload(): Promise<UpdateState>;
   cancelUpdateDownload(): Promise<UpdateState>;
   applyUpdateInstall(): Promise<UpdateState>;

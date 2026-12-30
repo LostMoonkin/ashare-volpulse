@@ -1,11 +1,11 @@
 import { useEffect, type ReactNode } from 'react';
 import type { UpdateState } from '../../../shared/types';
-import { describeUpdateStatusLine, formatUpdateBytes } from './UpdateBanner';
+import { describeUpdateStatusLine, formatDeliveryModeBadge } from './UpdateBanner';
 
 export interface UpdateChangelogModalProps {
   updateState: UpdateState;
   onClose: () => void;
-  onStartDownload: () => void;
+  onStartDownload: (options?: { forceFullPackage?: boolean }) => void;
   onPauseDownload: () => void;
   onCancelDownload: () => void;
   onApplyInstall: () => void;
@@ -246,6 +246,8 @@ export function UpdateChangelogModal({
       : Math.max(0, Math.min(100, progress?.percent ?? 0));
 
   const publishedText = formatPublishedDate(release.publishedAt);
+  const deliveryBadge = formatDeliveryModeBadge(updateState);
+  const canFallbackToFull = Boolean(release.fallbackFullAsset);
 
   return (
     <div
@@ -265,9 +267,7 @@ export function UpdateChangelogModal({
                 发现新版本 v{release.version}
               </h3>
               <span className="badge badge-muted">当前 v{updateState.currentVersion}</span>
-              {release.asset && release.asset.size > 0 && (
-                <span className="badge badge-flat">{formatUpdateBytes(release.asset.size)}</span>
-              )}
+              {deliveryBadge && <span className="badge badge-flat">{deliveryBadge}</span>}
             </div>
             <div className="setting-desc" style={{ marginTop: '4px' }}>
               {release.name !== release.tagName ? `${release.name} · ` : ''}
@@ -343,9 +343,20 @@ export function UpdateChangelogModal({
 
             {phase === 'available' &&
               (release.asset ? (
-                <button type="button" className="btn btn-accent" onClick={onStartDownload}>
-                  下载更新
-                </button>
+                <>
+                  <button type="button" className="btn btn-accent" onClick={() => onStartDownload()}>
+                    下载更新
+                  </button>
+                  {canFallbackToFull && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => onStartDownload({ forceFullPackage: true })}
+                    >
+                      改用全量包
+                    </button>
+                  )}
+                </>
               ) : (
                 <button
                   type="button"
@@ -369,9 +380,18 @@ export function UpdateChangelogModal({
 
             {phase === 'paused' && (
               <>
-                <button type="button" className="btn btn-accent" onClick={onStartDownload}>
+                <button type="button" className="btn btn-accent" onClick={() => onStartDownload()}>
                   继续下载
                 </button>
+                {canFallbackToFull && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onStartDownload({ forceFullPackage: true })}
+                  >
+                    改用全量包
+                  </button>
+                )}
                 <button type="button" className="btn" onClick={onCancelDownload}>
                   取消
                 </button>
@@ -380,9 +400,18 @@ export function UpdateChangelogModal({
 
             {phase === 'error' && (
               <>
-                <button type="button" className="btn btn-accent" onClick={onStartDownload}>
+                <button type="button" className="btn btn-accent" onClick={() => onStartDownload()}>
                   {hasPartialDownload ? '继续下载' : '重试下载'}
                 </button>
+                {canFallbackToFull && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onStartDownload({ forceFullPackage: true })}
+                  >
+                    改用全量包
+                  </button>
+                )}
                 {hasPartialDownload && (
                   <button type="button" className="btn" onClick={onCancelDownload}>
                     取消
