@@ -31,4 +31,4 @@
 | 设置页面子页面拆分 | [设置页面子页面拆分](settings-subpages.md) | 已确认 |
 | 自定义 HTTP 数据源 | [自定义 HTTP 数据源](custom-http-provider.md)（[接入文档](../CUSTOM_PROVIDER.md) · [实施计划](custom-http-provider-plan.md)） | 已实现 |
 | 单文件 JS 插件系统 | [单文件 JS 插件系统](plugin-system.md)（[协议类型](../plugin-sdk/volpulse-plugin.d.ts) · [开发指南](../PLUGIN_GUIDE.md) · [实施计划](plugin-system-plan.md)） | 已实现 |
-| Cloudflare Workers 免费镜像加速与 Windows 增量更新 | [Cloudflare Workers 免费镜像加速与 Windows 应用层增量更新](updater-cloudflare-incremental.md)（[部署与实测指南](../UPDATE_HOSTING.md) · [实施计划](updater-cloudflare-incremental-plan.md)） | 待确认 |
+| Cloudflare Workers 免费镜像加速与 Windows 增量更新 | [Cloudflare Workers 免费镜像加速与 Windows 应用层增量更新](updater-cloudflare-incremental.md)（[部署与实测指南](../UPDATE_HOSTING.md) · [实施计划](updater-cloudflare-incremental-plan.md)） | 已实现 |
