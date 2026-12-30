@@ -21,6 +21,7 @@ electronLanguages:
 npmRebuild: false
 win:
   icon: assets/icons/icon.ico
+  # resources/runtime-meta.json 由 scripts/package-app.mjs 在 win-unpacked 阶段计算指纹后写入，仅打入 Windows 包
   target:
     - target: zip
       arch:
