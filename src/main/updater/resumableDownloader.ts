@@ -546,6 +546,7 @@ export class ResumableDownloadTask {
     let lastError: unknown = null;
     let lastCompletedMirror: UpdateMirrorCandidate = mirrors[0];
     const touchedMirrorIds = new Set<UpdateMirrorId>();
+    let mayBeCrossMirrorStitched = offset > 0 && initialValidatorMirrorId === null;
     if (offset > 0 && initialValidatorMirrorId) {
       touchedMirrorIds.add(initialValidatorMirrorId);
     }
@@ -663,17 +664,53 @@ export class ResumableDownloadTask {
               }
               const cl = Number(response.headers.get('content-length') ?? '');
               if (Number.isFinite(cl) && cl > 0) {
-                totalBytes = Math.floor(cl);
+                const declaredTotal = Math.floor(cl);
+                if (
+                  this.options.expectedSize &&
+                  this.options.expectedSize > 0 &&
+                  declaredTotal !== Math.floor(this.options.expectedSize)
+                ) {
+                  try {
+                    await response.body?.cancel();
+                  } catch {
+                    // ignore
+                  }
+                  throw new MirrorFailoverError(
+                    `服务端返回文件大小与清单不符（声明 ${declaredTotal}，预期 ${this.options.expectedSize}）`,
+                    '文件大小异常'
+                  );
+                }
+                totalBytes = declaredTotal;
               }
               writeFlags = 'w';
             } else {
+              let declaredTotal: number | null = null;
               if (parsedRange.total !== null) {
-                totalBytes = parsedRange.total;
+                declaredTotal = parsedRange.total;
               } else {
                 const cl = Number(response.headers.get('content-length') ?? '');
                 if (Number.isFinite(cl) && cl > 0) {
-                  totalBytes = offset + Math.floor(cl);
+                  declaredTotal = offset + Math.floor(cl);
                 }
+              }
+              if (
+                declaredTotal !== null &&
+                this.options.expectedSize &&
+                this.options.expectedSize > 0 &&
+                declaredTotal !== Math.floor(this.options.expectedSize)
+              ) {
+                try {
+                  await response.body?.cancel();
+                } catch {
+                  // ignore
+                }
+                throw new MirrorFailoverError(
+                  `服务端返回续传总大小与清单不符（声明 ${declaredTotal}，预期 ${this.options.expectedSize}）`,
+                  '文件大小异常'
+                );
+              }
+              if (declaredTotal !== null) {
+                totalBytes = declaredTotal;
               }
               writeFlags = 'a';
             }
@@ -683,7 +720,23 @@ export class ResumableDownloadTask {
             receivedBytes = 0;
             const cl = Number(response.headers.get('content-length') ?? '');
             if (Number.isFinite(cl) && cl > 0) {
-              totalBytes = Math.floor(cl);
+              const declaredTotal = Math.floor(cl);
+              if (
+                this.options.expectedSize &&
+                this.options.expectedSize > 0 &&
+                declaredTotal !== Math.floor(this.options.expectedSize)
+              ) {
+                try {
+                  await response.body?.cancel();
+                } catch {
+                  // ignore
+                }
+                throw new MirrorFailoverError(
+                  `服务端返回文件大小与清单不符（声明 ${declaredTotal}，预期 ${this.options.expectedSize}）`,
+                  '文件大小异常'
+                );
+              }
+              totalBytes = declaredTotal;
             }
             writeFlags = 'w';
           } else {
@@ -731,6 +784,7 @@ export class ResumableDownloadTask {
 
           if (writeFlags === 'w') {
             touchedMirrorIds.clear();
+            mayBeCrossMirrorStitched = false;
           }
           touchedMirrorIds.add(mirror.id);
 
@@ -961,8 +1015,8 @@ export class ResumableDownloadTask {
       safeUnlink(partPath);
       safeUnlink(metaPath);
 
-      // 若本次经多源拼接且尚未单源重试，自动改用最后可用单源从零重试一次
-      if (params.allowSingleMirrorRetry && touchedMirrorIds.size > 1) {
+      // 若本次经多源拼接（或跨重启来源未知续传）且尚未单源重试，自动改用最后可用单源从零重试一次
+      if (params.allowSingleMirrorRetry && (touchedMirrorIds.size > 1 || mayBeCrossMirrorStitched)) {
         return this.runDownloadPass({
           mirrors: [lastCompletedMirror],
           isMultiMirrorMode: true,

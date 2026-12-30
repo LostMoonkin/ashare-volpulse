@@ -26,7 +26,6 @@ jobs:
             package_script: package:win
             artifact_pattern: |
               release/*.zip
-              build/runtime/runtime-meta.json
           - platform: macos
             os: macos-latest
             package_script: package:mac
@@ -71,6 +70,14 @@ jobs:
         with:
           name: release-${{ matrix.platform }}
           path: ${{ matrix.artifact_pattern }}
+          if-no-files-found: error
+
+      - name: Upload Windows runtime metadata
+        if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-runtime-meta
+          path: build/runtime/runtime-meta.json
           if-no-files-found: error
 
   release:

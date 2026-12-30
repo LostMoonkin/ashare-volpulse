@@ -696,4 +696,142 @@ describe('UpdateService end-to-end state machine, mirror failover & delivery sel
     });
     svc.dispose();
   });
+
+  it('immediately rebuilds asset mirrors with new preference on setMirrorPreference and recovers from error state (P1-2)', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv({ writeRuntimeMeta: true });
+    const appZip = Buffer.from('GH_ONLY_INC_ZIP'.repeat(30));
+    const fullZip = Buffer.from('GH_ONLY_FULL_ZIP'.repeat(80));
+    const manifest = createManifestJson({
+      version: '0.5.4',
+      winAppBytes: appZip,
+      winFullBytes: fullZip,
+    });
+
+    const requestedUrls: string[] = [];
+    const fetchMock: FetchLike = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('latest.json')) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      if (url.startsWith('https://github.com/')) {
+        return new Response(appZip, {
+          status: 200,
+          headers: { 'content-length': String(appZip.length) },
+        });
+      }
+      return new Response(null, { status: 500 });
+    };
+
+    const svc = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      pid: 9001,
+      skipInstallWriteProbeForTest: true,
+      fetchImpl: fetchMock,
+    });
+
+    await svc.checkForUpdates({ silent: false });
+    expect(svc.getState().release?.asset?.mirrors?.map((m) => m.id)).toEqual([
+      'cloudflare',
+      'github',
+    ]);
+
+    // 切到 github 后立即生效，startDownload 绝不再请求 Cloudflare
+    const switched = svc.setMirrorPreference('github');
+    expect(switched.mirrorPreference).toBe('github');
+    expect(switched.release?.asset?.mirrors?.map((m) => m.id)).toEqual(['github']);
+
+    requestedUrls.length = 0;
+    const ready = await svc.startDownload();
+    expect(ready.phase).toBe('ready');
+    expect(requestedUrls.every((u) => u.startsWith('https://github.com/'))).toBe(true);
+    svc.dispose();
+  });
+
+  it('purges broken incremental package, switches release to full package on pre-install failure, and clears fallbackNotice on download failure (P2-1, P2-4)', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv({ writeRuntimeMeta: true });
+    const appZip = Buffer.from('BAD_INCREMENTAL_ZIP'.repeat(30));
+    const fullZip = Buffer.from('GOOD_FULL_ZIP_PAYLOAD'.repeat(80));
+    const manifest = createManifestJson({
+      version: '0.5.5',
+      winAppBytes: appZip,
+      winFullBytes: fullZip,
+    });
+
+    let failAllFullDownloads = false;
+    const svc = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      pid: 9002,
+      skipInstallWriteProbeForTest: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('latest.json')) {
+          return new Response(JSON.stringify(manifest), { status: 200 });
+        }
+        if (url.endsWith('-win-x64-app.zip')) {
+          return new Response(appZip, {
+            status: 200,
+            headers: { 'content-length': String(appZip.length) },
+          });
+        }
+        if (url.endsWith('-win-x64.zip')) {
+          if (failAllFullDownloads) {
+            return new Response(null, { status: 503 });
+          }
+          return new Response(fullZip, {
+            status: 200,
+            headers: { 'content-length': String(fullZip.length) },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+      extractIncrementalZip: async () => {
+        throw new Error('增量包包含非白名单文件条目: evil.exe');
+      },
+    });
+
+    await svc.checkForUpdates({ silent: false });
+    const incReady = await svc.startDownload();
+    expect(incReady.phase).toBe('ready');
+    const badIncFile = incReady.downloadedFilePath!;
+    expect(fs.existsSync(badIncFile)).toBe(true);
+
+    // 增量解压预检抛错 -> 立即清坏包、切 state.release 到全量包、phase='error' 且无残留 progress
+    const failedApply = await svc.applyInstall();
+    expect(failedApply.phase).toBe('error');
+    expect(failedApply.downloadedFilePath).toBeNull();
+    expect(failedApply.progress).toBeNull();
+    expect(fs.existsSync(badIncFile)).toBe(false);
+    expect(failedApply.release?.asset?.deliveryMode).toBe('win-full-replace');
+    expect(failedApply.release?.asset?.name).toBe('ashare-volpulse-0.5.5-win-x64.zip');
+
+    // 验证全源下载失败时清除 fallbackNotice（P2-4）
+    failAllFullDownloads = true;
+    const dlErr = await svc.startDownload();
+    expect(dlErr.phase).toBe('error');
+    expect(dlErr.fallbackNotice).toBeNull();
+
+    // 恢复网络后直接重试下载即可拿到全量包，不再死循环回到增量包
+    failAllFullDownloads = false;
+    const fullReady = await svc.startDownload();
+    expect(fullReady.phase).toBe('ready');
+    expect(fullReady.release?.asset?.deliveryMode).toBe('win-full-replace');
+    svc.dispose();
+  });
 });

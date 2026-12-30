@@ -535,4 +535,111 @@ describe('ResumableDownloadTask', () => {
     expect(res.fallbackNotice).toContain('跨源拼接校验不一致');
     expect(fs.readFileSync(res.filePath!).equals(payload)).toBe(true);
   });
+
+  it('fails over immediately when primary mirror declares Content-Length mismatching expectedSize, and retries once after restart with unknown validatorMirrorId (P2-3)', async () => {
+    const targetDir = createTempDir();
+    const payload = Buffer.from('EXACT_SIZE_CHECK_DATA_'.repeat(200));
+    const expectedHash = sha256Hex(payload);
+    const assetName = 'ashare-volpulse-0.5.5-win-x64-app.zip';
+
+    // 1) 主源返回截断长度（与 expectedSize 不符）立即切源到备源
+    let cfCalled = 0;
+    let ghCalled = 0;
+    const task1 = new ResumableDownloadTask({
+      targetDir,
+      version: '0.5.5',
+      assetName,
+      downloadUrl: 'https://updates.19950116.xyz/releases/v0.5.5/pkg.zip',
+      mirrors: [
+        {
+          id: 'cloudflare',
+          label: 'Cloudflare 镜像',
+          url: 'https://updates.19950116.xyz/releases/v0.5.5/pkg.zip',
+        },
+        {
+          id: 'github',
+          label: 'GitHub 官方',
+          url: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.5/pkg.zip',
+        },
+      ],
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: async (input) => {
+        if (String(input).startsWith('https://updates.19950116.xyz/')) {
+          cfCalled += 1;
+          return new Response(Buffer.from('truncated-error-page'), {
+            status: 200,
+            headers: { 'content-length': '20' },
+          });
+        }
+        ghCalled += 1;
+        return new Response(makeChunkedStream(payload, 1024), {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      },
+    });
+    const res1 = await task1.start();
+    expect(res1.status).toBe('completed');
+    expect(cfCalled).toBe(1);
+    expect(ghCalled).toBe(1);
+    expect(res1.activeMirrorId).toBe('github');
+
+    // 2) 跨重启残留未知来源 .part（validatorMirrorId=null）拼接损坏后自动单源从零重试一次
+    const dir2 = createTempDir();
+    const { partPath, metaPath } = getDownloadPaths(dir2, assetName);
+    const badPrefix = Buffer.alloc(1000, 0x00);
+    fs.writeFileSync(partPath, badPrefix);
+    writeDownloadMeta(metaPath, {
+      version: '0.5.5',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.5/pkg.zip',
+      validatorMirrorId: null,
+      etag: null,
+      lastModified: null,
+      totalBytes: payload.length,
+      expectedSha256: expectedHash,
+      verified: false,
+      updatedAt: Date.now(),
+    });
+
+    let retryCalls = 0;
+    const task2 = new ResumableDownloadTask({
+      targetDir: dir2,
+      version: '0.5.5',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.5/pkg.zip',
+      mirrors: [
+        {
+          id: 'github',
+          label: 'GitHub 官方',
+          url: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.5/pkg.zip',
+        },
+      ],
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: async (_input, init) => {
+        retryCalls += 1;
+        const headers = new Headers(init?.headers);
+        if (headers.get('range') === `bytes=${badPrefix.length}-`) {
+          const rest = payload.subarray(badPrefix.length);
+          return new Response(makeChunkedStream(rest, 1024), {
+            status: 206,
+            headers: {
+              'content-range': `bytes ${badPrefix.length}-${payload.length - 1}/${payload.length}`,
+              'content-length': String(rest.length),
+            },
+          });
+        }
+        return new Response(makeChunkedStream(payload, 1024), {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      },
+    });
+    const res2 = await task2.start();
+    expect(res2.status).toBe('completed');
+    expect(retryCalls).toBe(2);
+    expect(fs.readFileSync(res2.filePath!).equals(payload)).toBe(true);
+  });
 });

@@ -274,6 +274,11 @@ export function UpdateChangelogModal({
               {publishedText ? `发布于 ${publishedText}` : release.tagName}
               {release.asset ? ` · 资产 ${release.asset.name}` : ''}
             </div>
+            {(updateState.fallbackNotice || updateState.incrementalFallbackReason) && (
+              <div className="setting-desc" style={{ marginTop: '4px' }}>
+                {updateState.fallbackNotice ?? updateState.incrementalFallbackReason}
+              </div>
+            )}
           </div>
           <button
             type="button"

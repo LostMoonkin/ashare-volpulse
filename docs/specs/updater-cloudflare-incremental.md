@@ -22,7 +22,7 @@
 ## Behavior
 
 ### 1. 默认镜像域名与构建期覆盖保护
-- 客户端内置默认加速域名为 **`https://updates.19950116.xyz`**，同时支持通过构建环境变量 `VOLPULSE_UPDATE_MIRROR_BASE_URL` 覆盖（便于 Fork 仓库自定义域名或本地测试；显式置空时关闭加速镜像）。
+- 客户端内置默认加速域名为 **`https://updates.19950116.xyz`**，同时支持通过构建环境变量 `VOLPULSE_UPDATE_MIRROR_BASE_URL` 覆盖（未设置或留空沿用默认域名；传入 `none` / `off` / `disabled` 显式关闭加速镜像）。
 - 通过纯校验函数 `isConfiguredMirrorBaseUrl(raw)` 判断当前构建是否具备有效镜像域名（仅允许 `https://` 协议、非空域名、排除 `example.com` / `*.example.com` / `*.invalid` / `localhost` / IP 字面量及 `<...>` 占位符片段）。
 - 当某次自定义构建未配置有效镜像域名时：
   - `auto` 模式下**直接跳过 Cloudflare 镜像**（不产生无效 DNS 查询或等待超时），无缝直连 GitHub Release；
@@ -251,7 +251,7 @@ GET /releases/v<semver>/<allowed-asset>
 
 - **Step 0 实测前置**：在 [`docs/UPDATE_HOSTING.md`](../UPDATE_HOSTING.md) 中记录国内网络对 `https://updates.19950116.xyz`（Cloudflare Workers 免费反代）与 GitHub Release 的实测对比结论，并据此校准或确认低速熔断阈值与超时参数。
 - **多源容灾与跨源续传**：
-  - 默认内置 `https://updates.19950116.xyz` 优先，构建期显式置空镜像地址时 `auto` 模式零等待直连 GitHub；
+  - 默认内置 `https://updates.19950116.xyz` 优先，构建期显式传入 `VOLPULSE_UPDATE_MIRROR_BASE_URL=none`（或 `off` / `disabled`）关闭加速镜像时，`auto` 模式零等待直连 GitHub；
   - Cloudflare 返回比 `highestSeenVersion` 更老的版本时，`auto` 模式自动判定陈旧并回退拉取 GitHub `latest.json`；
   - 模拟主源超时 / `503` / `429` / 中途断流或持续低速熔断时，下载器自动切换备源、跨源/重启换源绝不误发旧源 `If-Range`、复用同一 `.part` 通过 `206 Partial Content` 续传并完成 SHA-256 校验；拼接后若 SHA-256 失败则自动单源重试一次；最后一道候选源不触发低速熔断。
 - **Windows 应用层增量打包、指纹决策与防死循环**：

@@ -150,7 +150,9 @@ export function UpdateBanner({
 
   const subNotice =
     updateState.fallbackNotice ??
-    (phase === 'available' ? updateState.incrementalFallbackReason : null);
+    (phase === 'available' || phase === 'paused' || phase === 'ready'
+      ? updateState.incrementalFallbackReason
+      : null);
 
   return (
     <div className="update-banner-stack">

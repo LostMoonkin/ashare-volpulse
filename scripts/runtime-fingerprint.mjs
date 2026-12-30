@@ -39,6 +39,7 @@ export function extractWinBuilderConfigFingerprintInput(yamlText) {
   let capturing = false;
 
   for (const rawLine of lines) {
+    if (/^\s*#/.test(rawLine)) continue;
     const withoutComment = rawLine.replace(/\s+#.*$/, '');
     if (!withoutComment.trim()) continue;
     const isTopLevel = !/^\s/.test(withoutComment);

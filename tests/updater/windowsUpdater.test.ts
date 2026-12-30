@@ -364,6 +364,10 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     expect(script).toContain('mode = "incremental"');
     expect(script).toContain('healthcheck_failed');
     expect(script).toContain('Restore-WhitelistFromRollback');
+    expect(script).toContain('Restore-TreeBestEffort');
+    expect(script).toContain('$null = $newProc.Handle');
+    expect(script).toContain('$residualProcs');
+    expect(script).toContain('$movedNew');
     // 增量脚本绝不能清空整个 $installDir
     expect(script).not.toContain('Get-ChildItem -LiteralPath $installDir -Force | ForEach-Object');
 

@@ -138,7 +138,7 @@ curl.exe -L -o NUL -w "TTFB: %{time_starttransfer}s | Total: %{time_total}s | Sp
 
 相比对象存储方案，Cloudflare Workers 反代模式**不需要配置任何 GitHub Secrets**：
 - 默认构建已内置 `DEFAULT_UPDATE_MIRROR_BASE_URL = 'https://updates.19950116.xyz'`；
-- 如需在某次构建或 Fork 仓库中临时更换/关闭加速域名，可在 GitHub Repository Variables 中设置 `VOLPULSE_UPDATE_MIRROR_BASE_URL`（留空则沿用默认内置域名，传入 `none` 或空字符串覆盖逻辑以实施细节为准）；
+- 如需在某次构建或 Fork 仓库中临时更换/关闭加速域名，可在 GitHub Repository Variables 中设置 `VOLPULSE_UPDATE_MIRROR_BASE_URL`（未设置或留空沿用默认 `https://updates.19950116.xyz`，传入 `none` / `off` / `disabled` 显式关闭加速镜像）；
 - 打 `v*` Tag 触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 后，CI 自动产出全量 `.zip`（内含 `resources/runtime-meta.json`）、Windows 增量 `*-win-x64-app.zip`、macOS `.dmg`、`SHA256SUMS.txt` 与明文 `latest.json` 并发布到 GitHub Release，Cloudflare Worker 自动即时生效。
 
 ---

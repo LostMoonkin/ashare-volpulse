@@ -142,16 +142,21 @@ describe('runtime-fingerprint & patch manifest helper', () => {
         'mac:',
         '  category: finance',
         'win:',
+        '# top-level comment inside win section should not truncate capture',
         '  icon: icon.ico # comment',
+        '  target:',
+        '    - zip',
         'dmg:',
         '  format: UDBZ',
       ].join('\n')
     );
     expect(snippet).toContain('appId: com.test');
     expect(snippet).toContain('win:');
+    expect(snippet).toContain('target:');
     expect(snippet).not.toContain('mac:');
     expect(snippet).not.toContain('dmg:');
     expect(snippet).not.toContain('# comment');
+    expect(snippet).not.toContain('# top-level comment');
   });
 
   it('validates whitelist paths and rejects non-whitelist files in patch staging', () => {

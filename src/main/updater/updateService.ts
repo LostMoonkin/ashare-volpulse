@@ -337,19 +337,69 @@ export class UpdateService {
     }
     this.opts.database.setSetting(SETTING_UPDATE_MIRROR_PREFERENCE, normalized);
 
-    // 若已持有最新清单，同步重算候选下载 URL（无需等下次网络检查）
+    // 若已持有最新清单，使用新偏好 normalized 同步重算候选下载 URL，并在错误态可恢复时退出错误态
     if (this.lastParsedManifest && this.state.hasUpdate && this.state.release) {
       const rebuilt = this.buildReleaseInfoFromManifest(
         this.lastParsedManifest,
         this.lastManifestSource,
-        false
+        false,
+        normalized
       );
+      let nextPhase = this.state.phase;
+      let nextProgress = this.state.progress;
+      let nextDownloadedPath = this.state.downloadedFilePath;
+
+      if (
+        this.state.phase === 'error' &&
+        rebuilt.release.asset &&
+        rebuilt.release.asset.mirrors &&
+        rebuilt.release.asset.mirrors.length > 0
+      ) {
+        const cached = inspectCachedDownload({
+          targetDir: rebuilt.versionDir,
+          version: rebuilt.release.version,
+          assetName: rebuilt.release.asset.name,
+          expectedSize: rebuilt.release.asset.size,
+        });
+        if (cached.status === 'ready') {
+          nextPhase = 'ready';
+          nextDownloadedPath = cached.filePath;
+          nextProgress = {
+            receivedBytes: cached.receivedBytes,
+            totalBytes: cached.totalBytes,
+            percent: 100,
+            bytesPerSecond: 0,
+            resumedFromBytes: cached.receivedBytes,
+          };
+        } else if (cached.status === 'paused') {
+          nextPhase = 'paused';
+          nextDownloadedPath = null;
+          nextProgress = {
+            receivedBytes: cached.receivedBytes,
+            totalBytes: cached.totalBytes,
+            percent:
+              cached.totalBytes && cached.totalBytes > 0
+                ? Math.min(100, Math.round((cached.receivedBytes / cached.totalBytes) * 1000) / 10)
+                : null,
+            bytesPerSecond: 0,
+            resumedFromBytes: cached.receivedBytes,
+          };
+        } else {
+          nextPhase = 'available';
+          nextDownloadedPath = null;
+          nextProgress = null;
+        }
+      }
+
       this.patchState({
         mirrorPreference: normalized,
+        phase: nextPhase,
         release: rebuilt.release,
+        progress: nextProgress,
+        downloadedFilePath: nextDownloadedPath,
         incrementalFallbackReason: rebuilt.release.incrementalFallbackReason ?? null,
         fallbackNotice: null,
-        error: null,
+        error: nextPhase === 'error' ? this.state.error : null,
       });
       return this.getState();
     }
@@ -784,6 +834,7 @@ export class UpdateService {
         phase: 'error',
         progress,
         downloadedFilePath: null,
+        fallbackNotice: null,
         error: errMsg,
       });
       return this.getState();
@@ -929,17 +980,24 @@ export class UpdateService {
       if (isIncremental) {
         const localRuntimeMeta = readLocalRuntimeMeta(this.resourcesDir);
         if (!localRuntimeMeta) {
-          this.setForceFullVersion(release.version);
-          this.patchState({
-            phase: 'error',
-            error: '本地缺少运行时指纹元文件，已锁定改用全量安装包，请重新检查并下载。',
-          });
-          return this.getState();
+          return this.fallbackFromBrokenIncremental(
+            release,
+            stagingDir,
+            '本地缺少运行时指纹元文件，已自动切换为全量安装包，请重新下载。'
+          );
         }
 
         const extractIncFn =
           this.opts.extractIncrementalZip ?? extractAndValidateWindowsIncrementalZip;
-        await extractIncFn(filePath, stagingDir);
+        try {
+          await extractIncFn(filePath, stagingDir);
+        } catch (extractErr: unknown) {
+          return this.fallbackFromBrokenIncremental(
+            release,
+            stagingDir,
+            `增量更新包解压或预检失败（${extractErr instanceof Error ? extractErr.message : String(extractErr)}），已自动切换为全量安装包，请重新下载。`
+          );
+        }
 
         const incValidation = await validateWindowsIncrementalStagingDir({
           stagingDir,
@@ -949,12 +1007,11 @@ export class UpdateService {
           expectedRuntimeFingerprint: localRuntimeMeta.runtimeFingerprint,
         });
         if (!incValidation.valid) {
-          this.setForceFullVersion(release.version);
-          this.patchState({
-            phase: 'error',
-            error: incValidation.reason ?? '增量更新包预校验失败，请改用全量安装包重试。',
-          });
-          return this.getState();
+          return this.fallbackFromBrokenIncremental(
+            release,
+            stagingDir,
+            `${incValidation.reason ?? '增量更新包预校验失败'} 已自动切换为全量安装包，请重新下载。`
+          );
         }
 
         swapCmd = buildWindowsIncrementalSwapCommand({
@@ -1097,9 +1154,11 @@ export class UpdateService {
   private buildReleaseInfoFromManifest(
     manifest: UpdateManifestPayload,
     manifestSource: UpdateMirrorId | null,
-    forceFullPackage: boolean
+    forceFullPackage: boolean,
+    mirrorPreferenceOverride?: UpdateMirrorPreference
   ): { release: ReleaseUpdateInfo; versionDir: string } {
     const versionDir = this.getVersionCacheDir(manifest.version);
+    const effectivePreference = mirrorPreferenceOverride ?? this.state.mirrorPreference;
     const fullEntry = manifest.assets['win-x64'];
     const fullCache = fullEntry
       ? inspectCachedDownload({
@@ -1120,7 +1179,7 @@ export class UpdateService {
       localRuntimeMeta,
       manifest,
       mirrorBaseUrl: this.mirrorBaseUrl,
-      mirrorPreference: this.state.mirrorPreference,
+      mirrorPreference: effectivePreference,
       forceFullVersion: this.forceFullVersion,
       forceFullPackage,
       hasCachedFullPackage,
@@ -1142,6 +1201,46 @@ export class UpdateService {
     };
 
     return { release, versionDir };
+  }
+
+  /** 增量预检或解压失败后彻底清理坏包并同步切为全量资产，杜绝反复点击陷入死循环 */
+  private fallbackFromBrokenIncremental(
+    release: ReleaseUpdateInfo,
+    stagingDir: string,
+    errorMessage: string
+  ): UpdateState {
+    if (release.asset) {
+      this.cleanupCachedAssetFiles(release.version, release.asset.name);
+    }
+    try {
+      if (fs.existsSync(stagingDir)) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore
+    }
+
+    this.setForceFullVersion(release.version);
+
+    const switchedRelease: ReleaseUpdateInfo = release.fallbackFullAsset
+      ? {
+          ...release,
+          asset: release.fallbackFullAsset,
+          fallbackFullAsset: null,
+          incrementalFallbackReason: '增量更新预检失败，已自动切换为全量安装包。',
+        }
+      : release;
+
+    this.patchState({
+      phase: 'error',
+      release: switchedRelease,
+      progress: null,
+      downloadedFilePath: null,
+      fallbackNotice: null,
+      incrementalFallbackReason: switchedRelease.incrementalFallbackReason ?? null,
+      error: errorMessage,
+    });
+    return this.getState();
   }
 
   private setForceFullVersion(version: string | null): void {
