@@ -32,3 +32,4 @@
 | 自定义 HTTP 数据源 | [自定义 HTTP 数据源](custom-http-provider.md)（[接入文档](../CUSTOM_PROVIDER.md) · [实施计划](custom-http-provider-plan.md)） | 已实现 |
 | 单文件 JS 插件系统 | [单文件 JS 插件系统](plugin-system.md)（[协议类型](../plugin-sdk/volpulse-plugin.d.ts) · [开发指南](../PLUGIN_GUIDE.md) · [实施计划](plugin-system-plan.md)） | 已实现 |
 | Cloudflare Workers 免费镜像加速与 Windows 增量更新 | [Cloudflare Workers 免费镜像加速与 Windows 应用层增量更新](updater-cloudflare-incremental.md)（[部署与实测指南](../UPDATE_HOSTING.md) · [实施计划](updater-cloudflare-incremental-plan.md)） | 已实现 |
+| 本地行情留存配置、大盘基线 SDK 扩展与做 T 插件 | [可配置本地行情留存、大盘多日基线插件 SDK 扩展与 ETF 做 T 精确对齐插件](retention-baseline-sdk-fusion-plugin.md) | 实施中 |
