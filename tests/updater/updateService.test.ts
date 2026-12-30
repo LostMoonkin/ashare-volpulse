@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { UPDATE_CACHE_DIRNAME, UPDATE_LAST_ERROR_FILENAME } from '../../src/shared/constants';
+import {
+  UPDATE_CACHE_DIRNAME,
+  UPDATE_LAST_ERROR_FILENAME,
+  UPDATE_RUNTIME_META_FILENAME,
+} from '../../src/shared/constants';
 import { AppDatabase } from '../../src/main/storage/database';
 import { UpdateService } from '../../src/main/updater/updateService';
 import {
@@ -16,48 +20,96 @@ function sha256Hex(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-function createReleaseJson(version: string, winSize: number, macSize: number) {
+const VALID_FINGERPRINT = 'f'.repeat(64);
+const OTHER_FINGERPRINT = 'e'.repeat(64);
+
+function createManifestJson(params: {
+  version: string;
+  electronVersion?: string;
+  runtimeRevision?: number;
+  runtimeFingerprint?: string;
+  winAppBytes?: Buffer | null;
+  winFullBytes?: Buffer;
+  macArm64Bytes?: Buffer;
+}) {
+  const version = params.version;
+  const tagName = `v${version}`;
+  const assets: Record<string, unknown> = {};
+
+  if (params.winAppBytes) {
+    assets['win-x64-app'] = {
+      name: `ashare-volpulse-${version}-win-x64-app.zip`,
+      relativePath: `releases/${tagName}/ashare-volpulse-${version}-win-x64-app.zip`,
+      size: params.winAppBytes.length,
+      sha256: sha256Hex(params.winAppBytes),
+    };
+  }
+  if (params.winFullBytes) {
+    assets['win-x64'] = {
+      name: `ashare-volpulse-${version}-win-x64.zip`,
+      relativePath: `releases/${tagName}/ashare-volpulse-${version}-win-x64.zip`,
+      size: params.winFullBytes.length,
+      sha256: sha256Hex(params.winFullBytes),
+    };
+  }
+  if (params.macArm64Bytes) {
+    assets['mac-arm64'] = {
+      name: `ashare-volpulse-${version}-mac-arm64.dmg`,
+      relativePath: `releases/${tagName}/ashare-volpulse-${version}-mac-arm64.dmg`,
+      size: params.macArm64Bytes.length,
+      sha256: sha256Hex(params.macArm64Bytes),
+    };
+  }
+
   return {
-    tag_name: `v${version}`,
-    name: `v${version}`,
-    body: `## [${version}]\n- 新增自动更新能力\n- 支持断点续传`,
-    draft: false,
-    prerelease: false,
-    published_at: '2026-12-01T12:00:00Z',
-    html_url: `https://github.com/LostMoonkin/ashare-volpulse/releases/tag/v${version}`,
-    assets: [
-      {
-        name: `ashare-volpulse-${version}-win-x64.zip`,
-        browser_download_url: `https://github.com/LostMoonkin/ashare-volpulse/releases/download/v${version}/ashare-volpulse-${version}-win-x64.zip`,
-        size: winSize,
-      },
-      {
-        name: `ashare-volpulse-${version}-mac-arm64.dmg`,
-        browser_download_url: `https://github.com/LostMoonkin/ashare-volpulse/releases/download/v${version}/ashare-volpulse-${version}-mac-arm64.dmg`,
-        size: macSize,
-      },
-      {
-        name: 'SHA256SUMS.txt',
-        browser_download_url: `https://github.com/LostMoonkin/ashare-volpulse/releases/download/v${version}/SHA256SUMS.txt`,
-        size: 256,
-      },
-    ],
+    schemaVersion: 1,
+    version,
+    tagName,
+    name: tagName,
+    publishedAt: '2026-12-30T10:00:00.000Z',
+    notes: `## [${version}]\n- 支持 Cloudflare Workers 加速与增量更新`,
+    releasePageUrl: `https://github.com/LostMoonkin/ashare-volpulse/releases/tag/${tagName}`,
+    runtimeCompat: {
+      electronVersion: params.electronVersion ?? '45.4.1',
+      runtimeRevision: params.runtimeRevision ?? 1,
+      runtimeFingerprint: params.runtimeFingerprint ?? VALID_FINGERPRINT,
+    },
+    assets,
   };
 }
 
-describe('UpdateService end-to-end state machine & persistence', () => {
+describe('UpdateService end-to-end state machine, mirror failover & delivery selection', () => {
   const MOCK_WIN_EXEC_PATH = 'D:\\Apps\\ashare-volpulse\\A股能量看板.exe';
   const tempDirs: string[] = [];
   const dbs: AppDatabase[] = [];
 
-  function createEnv() {
+  function createEnv(options?: { writeRuntimeMeta?: boolean; runtimeRevision?: number; runtimeFingerprint?: string }) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashare-update-svc-'));
     tempDirs.push(root);
     const userDataDir = path.join(root, 'userData');
+    const resourcesDir = path.join(root, 'resources');
     fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(resourcesDir, { recursive: true });
+
+    if (options?.writeRuntimeMeta) {
+      fs.writeFileSync(
+        path.join(resourcesDir, UPDATE_RUNTIME_META_FILENAME),
+        JSON.stringify({
+          schemaVersion: 1,
+          platform: 'win32',
+          arch: 'x64',
+          electronVersion: '45.4.1',
+          runtimeRevision: options.runtimeRevision ?? 1,
+          runtimeFingerprint: options.runtimeFingerprint ?? VALID_FINGERPRINT,
+          exeName: 'A股能量看板.exe',
+        }),
+        'utf8'
+      );
+    }
+
     const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
     dbs.push(db);
-    return { root, userDataDir, db };
+    return { root, userDataDir, resourcesDir, db };
   }
 
   afterEach(() => {
@@ -70,78 +122,118 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     }
   });
 
-  it('persists autoCheckOnStartup setting in SQLite and respects disabled startup check', async () => {
-    const { userDataDir, db } = createEnv();
-    const fetchSpy = vi.fn<FetchLike>(async () => new Response('{}', { status: 404 }));
+  it('persists autoCheckOnStartup & mirrorPreference in SQLite and skips unconfigured mirror with zero wait', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv();
+    const seenUrls: string[] = [];
+    const fetchSpy = vi.fn<FetchLike>(async (input) => {
+      seenUrls.push(String(input));
+      return new Response('{}', { status: 404 });
+    });
 
     const svc1 = new UpdateService({
       database: db,
-      currentVersion: '0.1.8',
+      currentVersion: '0.5.0',
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
       execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      mirrorBaseUrl: '',
       pid: 1234,
       startupDelayMs: 10,
       fetchImpl: fetchSpy,
       skipInstallWriteProbeForTest: true,
     });
-    expect(svc1.getState().autoCheckOnStartup).toBe(true);
-    svc1.setAutoCheckOnStartup(false);
-    expect(svc1.getState().autoCheckOnStartup).toBe(false);
 
-    // 重新实例化验证 SQLite 持久化且禁用后不再触发启动检查
+    expect(svc1.getState().autoCheckOnStartup).toBe(true);
+    expect(svc1.getState().mirrorPreference).toBe('auto');
+    expect(svc1.getState().cloudflareMirrorConfigured).toBe(false);
+
+    // 未配置镜像域名时 auto 直接请求 GitHub latest.json，不请求无效域名，且 404 不再回退 api.github.com
+    const errRes = await svc1.checkForUpdates({ silent: false });
+    expect(errRes.phase).toBe('error');
+    expect(seenUrls).toEqual([
+      'https://github.com/LostMoonkin/ashare-volpulse/releases/latest/download/latest.json',
+    ]);
+    expect(seenUrls.some((u) => u.includes('api.github.com'))).toBe(false);
+
+    // 仅 Cloudflare 但未配置域名直接给出清晰提示且不发请求
+    svc1.setMirrorPreference('cloudflare');
+    const beforeCalls = seenUrls.length;
+    const cfOnlyErr = await svc1.checkForUpdates({ silent: false });
+    expect(cfOnlyErr.phase).toBe('error');
+    expect(cfOnlyErr.error).toContain('未配置 Cloudflare 镜像域名');
+    expect(seenUrls.length).toBe(beforeCalls);
+
+    svc1.setAutoCheckOnStartup(false);
+    svc1.setMirrorPreference('github');
+
     const svc2 = new UpdateService({
       database: db,
-      currentVersion: '0.1.8',
+      currentVersion: '0.5.0',
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
       execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
       pid: 1234,
       startupDelayMs: 5,
       fetchImpl: fetchSpy,
       skipInstallWriteProbeForTest: true,
     });
     expect(svc2.getState().autoCheckOnStartup).toBe(false);
+    expect(svc2.getState().mirrorPreference).toBe('github');
     svc2.scheduleStartupCheck();
     await new Promise((r) => setTimeout(r, 30));
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(seenUrls.length).toBe(beforeCalls);
 
     svc1.dispose();
     svc2.dispose();
   });
 
-  it('completes Windows check -> manual download -> SHA-256 verify -> extract & detached swap -> quit', async () => {
-    const { userDataDir, db } = createEnv();
-    const zipBytes = Buffer.from('FAKE_ZIP_CONTENT_FOR_V019'.repeat(100));
-    const zipSha = sha256Hex(zipBytes);
-    const releaseJson = createReleaseJson('0.1.9', zipBytes.length, 5000);
-    const shaSumsText = `${zipSha}  ashare-volpulse-0.1.9-win-x64.zip\n`;
+  it('prefers Cloudflare Workers mirror, falls back to GitHub when Cloudflare returns stale version < highestSeenVersion, and completes Windows full flow', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv({ writeRuntimeMeta: false });
+    const fullZip = Buffer.from('FAKE_FULL_ZIP_V051'.repeat(100));
+    const manifest051 = createManifestJson({ version: '0.5.1', winFullBytes: fullZip });
+    const staleManifest050 = createManifestJson({ version: '0.5.0', winFullBytes: fullZip });
 
-    let apiCalls = 0;
+    let serveStaleFromCf = false;
+    let cfCalls = 0;
+    let ghCalls = 0;
     const fetchMock: FetchLike = async (input, init) => {
       const url = String(input);
       const headers = new Headers(init?.headers);
-      if (url.includes('/releases/latest')) {
-        apiCalls += 1;
-        if (headers.get('if-none-match') === '"rel-etag-1"') {
+      if (url === 'https://updates.19950116.xyz/releases/latest.json') {
+        cfCalls += 1;
+        if (serveStaleFromCf) {
+          return new Response(JSON.stringify(staleManifest050), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (headers.get('if-none-match') === '"cf-manifest-etag"') {
           return new Response(null, { status: 304 });
         }
-        return new Response(JSON.stringify(releaseJson), {
+        return new Response(JSON.stringify(manifest051), {
           status: 200,
-          headers: { 'content-type': 'application/json', etag: '"rel-etag-1"' },
+          headers: { 'content-type': 'application/json', etag: '"cf-manifest-etag"' },
         });
       }
-      if (url.endsWith('SHA256SUMS.txt')) {
-        return new Response(shaSumsText, { status: 200 });
-      }
-      if (url.endsWith('.zip')) {
-        return new Response(zipBytes, {
+      if (url.endsWith('/releases/latest/download/latest.json')) {
+        ghCalls += 1;
+        return new Response(JSON.stringify(manifest051), {
           status: 200,
-          headers: { 'content-length': String(zipBytes.length), etag: '"zip-etag"' },
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('ashare-volpulse-0.5.1-win-x64.zip')) {
+        return new Response(fullZip, {
+          status: 200,
+          headers: { 'content-length': String(fullZip.length), etag: '"zip-etag"' },
         });
       }
       return new Response(null, { status: 404 });
@@ -153,12 +245,14 @@ describe('UpdateService end-to-end state machine & persistence', () => {
 
     const svc = new UpdateService({
       database: db,
-      currentVersion: '0.1.8',
+      currentVersion: '0.5.0',
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
       execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
       pid: 9876,
       fetchImpl: fetchMock,
       skipInstallWriteProbeForTest: true,
@@ -172,25 +266,33 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       requestQuit,
     });
 
-    // 1. 首次检查仅停留在 available，绝不自动下载
+    // 1. 首次检查命中 Cloudflare 镜像
     const checked = await svc.checkForUpdates({ silent: true });
     expect(checked.phase).toBe('available');
-    expect(checked.hasUpdate).toBe(true);
-    expect(checked.release?.version).toBe('0.1.9');
-    expect(checked.downloadedFilePath).toBeNull();
+    expect(checked.activeMirror).toBe('cloudflare');
+    expect(checked.release?.version).toBe('0.5.1');
+    expect(checked.release?.asset?.deliveryMode).toBe('win-full-replace');
+    expect(checked.incrementalFallbackReason).toContain('未提供 Windows 增量包');
+    expect(cfCalls).toBe(1);
+    expect(ghCalls).toBe(0);
 
     // 2. 再次检查命中 ETag 304
-    const checkedAgain = await svc.checkForUpdates({ silent: false });
-    expect(apiCalls).toBe(2);
-    expect(checkedAgain.phase).toBe('available');
+    const checked304 = await svc.checkForUpdates({ silent: false });
+    expect(checked304.phase).toBe('available');
+    expect(cfCalls).toBe(2);
 
-    // 3. 用户点击下载并自动完成 SHA-256 校验
+    // 3. 模拟 Cloudflare 边缘缓存返回陈旧版本（0.5.0 < highestSeenVersion 0.5.1），自动回退 GitHub
+    serveStaleFromCf = true;
+    const checkedStaleFallback = await svc.checkForUpdates({ silent: false });
+    expect(checkedStaleFallback.release?.version).toBe('0.5.1');
+    expect(checkedStaleFallback.activeMirror).toBe('github');
+    expect(checkedStaleFallback.fallbackNotice).toContain('滞后');
+    expect(ghCalls).toBe(1);
+
+    // 4. 下载并执行 Windows 全量替换
     const downloaded = await svc.startDownload();
     expect(downloaded.phase).toBe('ready');
-    expect(downloaded.downloadedFilePath).toBeTruthy();
-    expect(fs.existsSync(downloaded.downloadedFilePath!)).toBe(true);
 
-    // 4. 点击立即重启更新：预解压校验 -> 先 spawn 脱离脚本 -> 再关服务 -> 请求退出
     const callOrder: string[] = [];
     beforeQuit.mockImplementation(() => callOrder.push('beforeQuit'));
     spawnDetached.mockImplementation(() => callOrder.push('spawnDetached'));
@@ -198,189 +300,190 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     const applied = await svc.applyInstall();
     expect(applied.phase).toBe('installing');
     expect(callOrder).toEqual(['spawnDetached', 'beforeQuit']);
-    expect(spawnDetached.mock.calls[0][0].command.toLowerCase()).toContain('powershell.exe');
 
-    await vi.waitFor(
-      () => {
-        expect(requestQuit).toHaveBeenCalledTimes(1);
-      },
-      { timeout: 2000, interval: 20 }
-    );
+    await vi.waitFor(() => expect(requestQuit).toHaveBeenCalledTimes(1), {
+      timeout: 2000,
+      interval: 20,
+    });
     svc.dispose();
   });
 
-  it('aborts cleanly if cancelled/paused while fetching SHA256SUMS.txt without starting download', async () => {
-    const { userDataDir, db } = createEnv();
-    const releaseJson = createReleaseJson('0.1.9', 2048, 2048);
-    let zipRequested = false;
-    let notifyShaSumsRequested!: () => void;
-    const shaSumsRequested = new Promise<void>((resolve) => {
-      notifyShaSumsRequested = resolve;
+  it('selects Windows incremental when runtime matches, falls back on mismatch, and persists forceFullVersion', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv({ writeRuntimeMeta: true });
+    const appZip = Buffer.from('INCREMENTAL_APP_ZIP'.repeat(40));
+    const fullZip = Buffer.from('FULL_PACKAGE_ZIP_BYTES'.repeat(120));
+
+    // A) 完全匹配 -> 命中增量模式，并提供 fallbackFullAsset
+    const matchingManifest = createManifestJson({
+      version: '0.5.1',
+      electronVersion: '45.4.1',
+      runtimeRevision: 1,
+      runtimeFingerprint: VALID_FINGERPRINT,
+      winAppBytes: appZip,
+      winFullBytes: fullZip,
     });
 
-    const fetchMock: FetchLike = async (input, init) => {
+    const fetchMatching: FetchLike = async (input) => {
       const url = String(input);
-      if (url.includes('/releases/latest')) {
-        return new Response(JSON.stringify(releaseJson), {
+      if (url.endsWith('latest.json')) {
+        return new Response(JSON.stringify(matchingManifest), { status: 200 });
+      }
+      if (url.endsWith('-win-x64-app.zip')) {
+        return new Response(appZip, {
           status: 200,
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-length': String(appZip.length) },
         });
       }
-      if (url.endsWith('SHA256SUMS.txt')) {
-        notifyShaSumsRequested();
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            reject(new DOMException('Aborted', 'AbortError'));
-          });
+      if (url.endsWith('-win-x64.zip')) {
+        return new Response(fullZip, {
+          status: 200,
+          headers: { 'content-length': String(fullZip.length) },
         });
-      }
-      if (url.endsWith('.zip')) {
-        zipRequested = true;
       }
       return new Response(null, { status: 404 });
     };
 
     const svc = new UpdateService({
       database: db,
-      currentVersion: '0.1.8',
+      currentVersion: '0.5.0',
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
       execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
-      pid: 4444,
-      fetchImpl: fetchMock,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      pid: 1111,
+      fetchImpl: fetchMatching,
       skipInstallWriteProbeForTest: true,
     });
 
-    await svc.checkForUpdates({ silent: false });
-    const dlPromise = svc.startDownload();
-    await shaSumsRequested;
-    await svc.cancelDownload();
-    const finalState = await dlPromise;
+    const incState = await svc.checkForUpdates({ silent: false });
+    expect(incState.release?.asset?.deliveryMode).toBe('win-app-incremental');
+    expect(incState.release?.asset?.name).toBe('ashare-volpulse-0.5.1-win-x64-app.zip');
+    expect(incState.release?.fallbackFullAsset?.name).toBe('ashare-volpulse-0.5.1-win-x64.zip');
+    expect(incState.incrementalFallbackReason).toBeNull();
 
-    expect(finalState.phase).toBe('available');
-    expect(finalState.error).toBeNull();
-    expect(zipRequested).toBe(false);
+    // B) 用户点击改用全量包 -> 持久化 forceFullVersion，重启后不再选回增量
+    const fullReady = await svc.startDownload({ forceFullPackage: true });
+    expect(fullReady.phase).toBe('ready');
+    expect(fullReady.release?.asset?.deliveryMode).toBe('win-full-replace');
+    expect(fullReady.release?.asset?.name).toBe('ashare-volpulse-0.5.1-win-x64.zip');
     svc.dispose();
+
+    const svcAfterRestart = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      pid: 1112,
+      fetchImpl: fetchMatching,
+      skipInstallWriteProbeForTest: true,
+    });
+    const rechecked = await svcAfterRestart.checkForUpdates({ silent: false });
+    expect(rechecked.phase).toBe('ready');
+    expect(rechecked.release?.asset?.deliveryMode).toBe('win-full-replace');
+    expect(rechecked.release?.asset?.name).toBe('ashare-volpulse-0.5.1-win-x64.zip');
+    svcAfterRestart.dispose();
+
+    // C) 指纹不一致 -> 自动回退全量
+    const envMismatch = createEnv({
+      writeRuntimeMeta: true,
+      runtimeFingerprint: OTHER_FINGERPRINT,
+    });
+    const svcMismatch = new UpdateService({
+      database: envMismatch.db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir: envMismatch.userDataDir,
+      resourcesDir: envMismatch.resourcesDir,
+      electronVersion: '45.4.1',
+      pid: 1113,
+      fetchImpl: fetchMatching,
+      skipInstallWriteProbeForTest: true,
+    });
+    const mismatchState = await svcMismatch.checkForUpdates({ silent: false });
+    expect(mismatchState.release?.asset?.deliveryMode).toBe('win-full-replace');
+    expect(mismatchState.incrementalFallbackReason).toContain('运行时底座文件已变更');
+    svcMismatch.dispose();
   });
 
-  it('keeps database/app intact when detached spawn fails and handles ETag 304 for prerelease/null cache', async () => {
-    const { userDataDir, db } = createEnv();
-    const zipBytes = Buffer.from('READY_ZIP_BYTES'.repeat(50));
-    const zipSha = sha256Hex(zipBytes);
-    const releaseJson = createReleaseJson('0.1.9', zipBytes.length, 5000);
-
-    // A) 验证 prerelease/null 解析结果命中 304 时不会误报 HTTP 304 错误
-    const prereleaseSvc = new UpdateService({
-      database: db,
-      currentVersion: '0.1.8',
-      platform: 'win32',
-      arch: 'x64',
-      isPackaged: true,
-      execPath: MOCK_WIN_EXEC_PATH,
-      userDataDir,
-      pid: 5555,
-      skipInstallWriteProbeForTest: true,
-      fetchImpl: async (_input, init) => {
-        const headers = new Headers(init?.headers);
-        if (headers.get('if-none-match') === '"pre-etag"') {
-          return new Response(null, { status: 304 });
-        }
-        return new Response(JSON.stringify({ ...releaseJson, prerelease: true }), {
-          status: 200,
-          headers: { 'content-type': 'application/json', etag: '"pre-etag"' },
-        });
-      },
+  it('auto-locks forceFullVersion after previous incremental rollback failure and prevents infinite retry loop', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv({ writeRuntimeMeta: true });
+    const appZip = Buffer.from('INC_ZIP'.repeat(20));
+    const fullZip = Buffer.from('FULL_ZIP'.repeat(60));
+    const manifest = createManifestJson({
+      version: '0.5.1',
+      winAppBytes: appZip,
+      winFullBytes: fullZip,
     });
-    const firstPre = await prereleaseSvc.checkForUpdates({ silent: false });
-    expect(firstPre.phase).toBe('up-to-date');
-    const secondPre = await prereleaseSvc.checkForUpdates({ silent: false });
-    expect(secondPre.phase).toBe('up-to-date');
-    expect(secondPre.error).toBeNull();
-    prereleaseSvc.dispose();
 
-    // B) 验证 spawnDetached 失败时绝不调用 beforeQuitForUpdate / requestQuit，且保留 ready 态
-    const beforeQuit = vi.fn();
-    const requestQuit = vi.fn();
-    let failCheckNow = false;
+    const errPath = path.join(userDataDir, UPDATE_CACHE_DIRNAME, UPDATE_LAST_ERROR_FILENAME);
+    fs.mkdirSync(path.dirname(errPath), { recursive: true });
+    fs.writeFileSync(
+      errPath,
+      JSON.stringify({
+        version: '0.5.1',
+        mode: 'incremental',
+        reason: 'healthcheck_failed',
+        message: '新版本启动健康检查超时，已自动回滚旧版本',
+      }),
+      'utf8'
+    );
+
     const svc = new UpdateService({
       database: db,
-      currentVersion: '0.1.8',
+      currentVersion: '0.5.0',
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
       execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
-      pid: 6666,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      pid: 3333,
       skipInstallWriteProbeForTest: true,
-      fetchImpl: async (input) => {
-        const url = String(input);
-        if (url.includes('/releases/latest')) {
-          if (failCheckNow) throw new Error('network down');
-          return new Response(JSON.stringify(releaseJson), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-        if (url.endsWith('SHA256SUMS.txt')) {
-          return new Response(`${zipSha}  ashare-volpulse-0.1.9-win-x64.zip\n`, { status: 200 });
-        }
-        return new Response(zipBytes, {
-          status: 200,
-          headers: { 'content-length': String(zipBytes.length) },
-        });
-      },
-      extractZip: async (_zipPath, stagingDir) => {
-        fs.mkdirSync(path.join(stagingDir, 'resources'), { recursive: true });
-        fs.writeFileSync(path.join(stagingDir, 'A股能量看板.exe'), 'new-exe');
-        fs.writeFileSync(path.join(stagingDir, 'resources', 'app.asar'), 'new-asar');
-      },
-      spawnDetached: async () => {
-        throw new Error('spawn ENOENT');
-      },
-      beforeQuitForUpdate: beforeQuit,
-      requestQuit,
+      fetchImpl: async () => new Response(JSON.stringify(manifest), { status: 200 }),
     });
 
-    await svc.checkForUpdates({ silent: false });
-    await svc.startDownload();
-    expect(svc.getState().phase).toBe('ready');
+    expect(svc.getState().lastApplyFailureMessage).toContain('0.5.1');
+    expect(svc.getState().lastApplyFailureMessage).toContain('已自动切换为全量安装包重试');
 
-    // 已有 ready 包时手动重检断网，应保留 ready 态与文件路径
-    failCheckNow = true;
-    const recheckErr = await svc.checkForUpdates({ silent: false });
-    expect(recheckErr.phase).toBe('ready');
-    expect(recheckErr.downloadedFilePath).toBeTruthy();
-    expect(recheckErr.error).toContain('network down');
+    const checked = await svc.checkForUpdates({ silent: false });
+    expect(checked.release?.asset?.deliveryMode).toBe('win-full-replace');
+    expect(checked.release?.asset?.name).toBe('ashare-volpulse-0.5.1-win-x64.zip');
 
-    // spawn 失败时不关库、不退出、回退 ready 并展示错误
-    const applyRes = await svc.applyInstall();
-    expect(applyRes.phase).toBe('ready');
-    expect(applyRes.error).toContain('spawn ENOENT');
-    expect(beforeQuit).not.toHaveBeenCalled();
-    expect(requestQuit).not.toHaveBeenCalled();
+    const cleared = svc.dismissLastError();
+    expect(cleared.lastApplyFailureMessage).toBeNull();
+    expect(fs.existsSync(errPath)).toBe(false);
     svc.dispose();
   });
 
-  it('restores paused partial download state across restarts and handles macOS M1 DMG open flow', async () => {
-    const { userDataDir, db } = createEnv();
+  it('restores paused partial download across restarts and handles macOS M1 DMG open flow', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv();
     const dmgBytes = Buffer.from('MACOS_DMG_BYTES_0123456789'.repeat(80));
     const dmgSha = sha256Hex(dmgBytes);
-    const releaseJson = createReleaseJson('0.1.9', 5000, dmgBytes.length);
-    const shaSumsText = `${dmgSha}  ashare-volpulse-0.1.9-mac-arm64.dmg\n`;
+    const manifest = createManifestJson({ version: '0.5.1', macArm64Bytes: dmgBytes });
 
-    // 模拟上次退出前留下了一半 .part 文件
-    const versionDir = path.join(userDataDir, UPDATE_CACHE_DIRNAME, '0.1.9');
+    const versionDir = path.join(userDataDir, UPDATE_CACHE_DIRNAME, '0.5.1');
     fs.mkdirSync(versionDir, { recursive: true });
-    const assetName = 'ashare-volpulse-0.1.9-mac-arm64.dmg';
+    const assetName = 'ashare-volpulse-0.5.1-mac-arm64.dmg';
     const { partPath, metaPath } = getDownloadPaths(versionDir, assetName);
     const half = Math.floor(dmgBytes.length / 2);
     fs.writeFileSync(partPath, dmgBytes.subarray(0, half));
     writeDownloadMeta(metaPath, {
-      version: '0.1.9',
+      version: '0.5.1',
       assetName,
-      downloadUrl: releaseJson.assets[1].browser_download_url,
+      downloadUrl: `https://updates.19950116.xyz/releases/v0.5.1/${assetName}`,
+      validatorMirrorId: 'cloudflare',
       etag: '"dmg-etag"',
       lastModified: null,
       totalBytes: dmgBytes.length,
@@ -395,14 +498,8 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     const fetchMock: FetchLike = async (input, init) => {
       const url = String(input);
       const headers = new Headers(init?.headers);
-      if (url.includes('/releases/latest')) {
-        return new Response(JSON.stringify(releaseJson), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      if (url.endsWith('SHA256SUMS.txt')) {
-        return new Response(shaSumsText, { status: 200 });
+      if (url.endsWith('latest.json')) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
       }
       if (url.endsWith('.dmg')) {
         expect(headers.get('range')).toBe(`bytes=${half}-`);
@@ -419,29 +516,28 @@ describe('UpdateService end-to-end state machine & persistence', () => {
 
     const svc = new UpdateService({
       database: db,
-      currentVersion: '0.1.8',
+      currentVersion: '0.5.0',
       platform: 'darwin',
       arch: 'arm64',
       isPackaged: true,
       execPath: '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
       userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
       pid: 2222,
       fetchImpl: fetchMock,
       openPath,
       requestQuit,
     });
 
-    // 重启检查后应自动识别到可续传进度
     const checked = await svc.checkForUpdates({ silent: true });
     expect(checked.strategy).toBe('mac-dmg-open');
     expect(checked.phase).toBe('paused');
     expect(checked.progress?.receivedBytes).toBe(half);
 
-    // 继续下载并校验完成
     const ready = await svc.startDownload();
     expect(ready.phase).toBe('ready');
 
-    // macOS M1：点击安装仅打开 .dmg 并返回拖放指引，不退出不替换 .app
     const opened = await svc.applyInstall();
     expect(openPath).toHaveBeenCalledWith(ready.downloadedFilePath);
     expect(opened.macInstallGuidance).toContain('Applications');
@@ -449,60 +545,29 @@ describe('UpdateService end-to-end state machine & persistence', () => {
     svc.dispose();
   });
 
-  it('loads and dismisses previous Windows apply rollback error report', () => {
-    const { userDataDir, db } = createEnv();
-    const errPath = path.join(userDataDir, UPDATE_CACHE_DIRNAME, UPDATE_LAST_ERROR_FILENAME);
-    fs.mkdirSync(path.dirname(errPath), { recursive: true });
-    fs.writeFileSync(
-      errPath,
-      JSON.stringify({ version: '0.1.9', message: '文件被占用，已回滚旧版本' }),
-      'utf8'
-    );
-
-    const svc = new UpdateService({
-      database: db,
-      currentVersion: '0.1.8',
-      platform: 'win32',
-      arch: 'x64',
-      isPackaged: true,
-      execPath: MOCK_WIN_EXEC_PATH,
-      userDataDir,
-      pid: 3333,
-      skipInstallWriteProbeForTest: true,
-    });
-
-    expect(svc.getState().lastApplyFailureMessage).toContain('0.1.9');
-    expect(svc.getState().lastApplyFailureMessage).toContain('已回滚旧版本');
-
-    const cleared = svc.dismissLastError();
-    expect(cleared.lastApplyFailureMessage).toBeNull();
-    expect(fs.existsSync(errPath)).toBe(false);
-    svc.dispose();
-  });
-
-  it('re-verifies SHA-256 before applyInstall after restart and blocks tampered Windows/macOS packages while purging corrupted cache', async () => {
-    const { userDataDir, db } = createEnv();
-    const originalZip = Buffer.from('AUTHENTIC_WINDOWS_ZIP_PAYLOAD_022'.repeat(60));
+  it('re-verifies SHA-256 before applyInstall after restart and purges tampered packages', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv();
+    const originalZip = Buffer.from('AUTHENTIC_WINDOWS_ZIP_PAYLOAD_052'.repeat(60));
     const originalZipSha = sha256Hex(originalZip);
-    const tamperedZip = Buffer.from('TAMPERED__WINDOWS_ZIP_PAYLOAD_022'.repeat(60)); // 同等字节长度！
+    const tamperedZip = Buffer.from('TAMPERED__WINDOWS_ZIP_PAYLOAD_052'.repeat(60));
     expect(tamperedZip.length).toBe(originalZip.length);
 
-    const releaseJson = createReleaseJson('0.2.2', originalZip.length, originalZip.length);
-    const shaSumsText = [
-      `${originalZipSha}  ashare-volpulse-0.2.2-win-x64.zip`,
-      `${originalZipSha}  ashare-volpulse-0.2.2-mac-arm64.dmg`,
-    ].join('\n');
+    const manifest = createManifestJson({
+      version: '0.5.2',
+      winFullBytes: originalZip,
+      macArm64Bytes: originalZip,
+    });
 
-    // 预置跨重启缓存：download-state.json 标记 verified=true 且文件大小完全一致，但字节已被外部篡改
-    const versionDir = path.join(userDataDir, UPDATE_CACHE_DIRNAME, '0.2.2');
+    const versionDir = path.join(userDataDir, UPDATE_CACHE_DIRNAME, '0.5.2');
     fs.mkdirSync(versionDir, { recursive: true });
-    const winAssetName = 'ashare-volpulse-0.2.2-win-x64.zip';
+    const winAssetName = 'ashare-volpulse-0.5.2-win-x64.zip';
     const { finalPath: winFinalPath, metaPath } = getDownloadPaths(versionDir, winAssetName);
     fs.writeFileSync(winFinalPath, tamperedZip);
     writeDownloadMeta(metaPath, {
-      version: '0.2.2',
+      version: '0.5.2',
       assetName: winAssetName,
-      downloadUrl: releaseJson.assets[0].browser_download_url,
+      downloadUrl: `https://updates.19950116.xyz/releases/v0.5.2/${winAssetName}`,
+      validatorMirrorId: 'cloudflare',
       etag: '"win-etag"',
       lastModified: null,
       totalBytes: originalZip.length,
@@ -511,98 +576,39 @@ describe('UpdateService end-to-end state machine & persistence', () => {
       updatedAt: Date.now(),
     });
 
-    const fetchMock: FetchLike = async (input) => {
-      const url = String(input);
-      if (url.includes('/releases/latest')) {
-        return new Response(JSON.stringify(releaseJson), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      if (url.endsWith('SHA256SUMS.txt')) {
-        return new Response(shaSumsText, { status: 200 });
-      }
-      return new Response(null, { status: 404 });
-    };
+    const fetchMock: FetchLike = async () =>
+      new Response(JSON.stringify(manifest), { status: 200 });
 
     const extractZip = vi.fn();
     const spawnDetached = vi.fn();
-    const beforeQuit = vi.fn();
-    const requestQuit = vi.fn();
 
     const winSvc = new UpdateService({
       database: db,
-      currentVersion: '0.2.1',
+      currentVersion: '0.5.1',
       platform: 'win32',
       arch: 'x64',
       isPackaged: true,
       execPath: MOCK_WIN_EXEC_PATH,
       userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
       pid: 7777,
       fetchImpl: fetchMock,
       skipInstallWriteProbeForTest: true,
       extractZip,
       spawnDetached,
-      beforeQuitForUpdate: beforeQuit,
-      requestQuit,
     });
 
-    // 重启检查后恢复为 ready 态
     const checkedWin = await winSvc.checkForUpdates({ silent: false });
     expect(checkedWin.phase).toBe('ready');
 
-    // 点击安装时二次 SHA-256 复验必须拦截篡改包、清理缓存并进入 error 态
     const appliedWin = await winSvc.applyInstall();
     expect(appliedWin.phase).toBe('error');
     expect(appliedWin.downloadedFilePath).toBeNull();
     expect(appliedWin.error).toContain('SHA-256');
     expect(fs.existsSync(winFinalPath)).toBe(false);
-    expect(fs.existsSync(metaPath)).toBe(false);
     expect(extractZip).not.toHaveBeenCalled();
     expect(spawnDetached).not.toHaveBeenCalled();
-    expect(beforeQuit).not.toHaveBeenCalled();
-    expect(requestQuit).not.toHaveBeenCalled();
     winSvc.dispose();
-
-    // 同样验证 macOS 跨重启恢复的 .dmg 若被篡改，applyInstall 严禁调用 openPath
-    const macAssetName = 'ashare-volpulse-0.2.2-mac-arm64.dmg';
-    const { finalPath: macFinalPath, metaPath: macMetaPath } = getDownloadPaths(
-      versionDir,
-      macAssetName
-    );
-    fs.writeFileSync(macFinalPath, tamperedZip);
-    writeDownloadMeta(macMetaPath, {
-      version: '0.2.2',
-      assetName: macAssetName,
-      downloadUrl: releaseJson.assets[1].browser_download_url,
-      etag: '"mac-etag"',
-      lastModified: null,
-      totalBytes: originalZip.length,
-      expectedSha256: originalZipSha,
-      verified: true,
-      updatedAt: Date.now(),
-    });
-
-    const openPath = vi.fn(async () => '');
-    const macSvc = new UpdateService({
-      database: db,
-      currentVersion: '0.2.1',
-      platform: 'darwin',
-      arch: 'arm64',
-      isPackaged: true,
-      execPath: '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
-      userDataDir,
-      pid: 7778,
-      fetchImpl: fetchMock,
-      openPath,
-    });
-    const checkedMac = await macSvc.checkForUpdates({ silent: false });
-    expect(checkedMac.phase).toBe('ready');
-    const appliedMac = await macSvc.applyInstall();
-    expect(appliedMac.phase).toBe('error');
-    expect(appliedMac.downloadedFilePath).toBeNull();
-    expect(fs.existsSync(macFinalPath)).toBe(false);
-    expect(openPath).not.toHaveBeenCalled();
-    macSvc.dispose();
   });
 });

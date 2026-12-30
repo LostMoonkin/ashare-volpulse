@@ -1,7 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { UpdateDownloadProgress } from '../../shared/types';
+import {
+  LOW_SPEED_THRESHOLD_BYTES_PER_SEC,
+  LOW_SPEED_WARMUP_MS,
+  LOW_SPEED_WINDOW_MS,
+  MIRROR_CONNECT_TIMEOUT_MS,
+} from '../../shared/constants';
+import type {
+  UpdateDownloadProgress,
+  UpdateMirrorCandidate,
+  UpdateMirrorId,
+} from '../../shared/types';
 import { isSafeExternalHttpsUrl } from './releaseUtils';
 
 export type FetchLike = typeof globalThis.fetch;
@@ -10,6 +20,8 @@ export interface DownloadStateMeta {
   version: string;
   assetName: string;
   downloadUrl: string;
+  /** 记录 etag/lastModified 归属的镜像源 ID；跨源/换源续传时绝不误发旧源 If-Range */
+  validatorMirrorId?: UpdateMirrorId | null;
   etag: string | null;
   lastModified: string | null;
   totalBytes: number | null;
@@ -46,12 +58,20 @@ export interface ResumableDownloadOptions {
   version: string;
   assetName: string;
   downloadUrl: string;
+  /** 有序候选下载镜像列表（缺省时退化为单源 downloadUrl） */
+  mirrors?: readonly UpdateMirrorCandidate[];
   expectedSize?: number | null;
   expectedSha256: string;
   userAgent?: string;
   fetchImpl?: FetchLike;
   /** 仅用于本地 127.0.0.1 单元测试；生产默认严格要求 https:// */
   allowInsecureHttpForTest?: boolean;
+  /** 可注入超时与低速熔断参数（便于单测毫秒级验证） */
+  connectTimeoutMs?: number;
+  lowSpeedWarmupMs?: number;
+  lowSpeedWindowMs?: number;
+  lowSpeedThresholdBytesPerSec?: number;
+  nowFn?: () => number;
   onProgress?: (progress: UpdateDownloadProgress) => void;
   onVerifying?: () => void;
 }
@@ -61,6 +81,8 @@ export interface ResumableDownloadResult {
   filePath?: string;
   receivedBytes: number;
   totalBytes: number | null;
+  activeMirrorId?: UpdateMirrorId | null;
+  fallbackNotice?: string | null;
 }
 
 const META_FILENAME = 'download-state.json';
@@ -98,6 +120,11 @@ export function parseContentRange(header: string | null | undefined): ParsedCont
   return null;
 }
 
+function normalizeMirrorId(raw: unknown): UpdateMirrorId | null {
+  if (raw === 'cloudflare' || raw === 'github') return raw;
+  return null;
+}
+
 export function readDownloadMeta(metaPath: string): DownloadStateMeta | null {
   try {
     if (!fs.existsSync(metaPath)) return null;
@@ -108,6 +135,7 @@ export function readDownloadMeta(metaPath: string): DownloadStateMeta | null {
       version: raw.version,
       assetName: raw.assetName,
       downloadUrl: typeof raw.downloadUrl === 'string' ? raw.downloadUrl : '',
+      validatorMirrorId: normalizeMirrorId(raw.validatorMirrorId),
       etag: typeof raw.etag === 'string' && raw.etag.trim() ? raw.etag.trim() : null,
       lastModified:
         typeof raw.lastModified === 'string' && raw.lastModified.trim()
@@ -219,13 +247,29 @@ function isAllowedDownloadUrl(raw: string, allowInsecureHttpForTest: boolean): b
   }
 }
 
-/** 仅使用强 ETag 或 Last-Modified 作为 If-Range（RFC 9110 禁止弱 ETag） */
-function resolveIfRangeHeader(meta: DownloadStateMeta | null): string | null {
+/** 仅当校验头归属当前镜像源（或传统单 URL 模式）时才返回 If-Range（RFC 9110 禁止弱 ETag） */
+function resolveIfRangeHeaderForMirror(
+  meta: DownloadStateMeta | null,
+  currentMirrorId: UpdateMirrorId,
+  isMultiMirrorMode: boolean
+): string | null {
   if (!meta) return null;
+  if (isMultiMirrorMode) {
+    if (meta.validatorMirrorId !== currentMirrorId) {
+      return null;
+    }
+  } else if (meta.validatorMirrorId && meta.validatorMirrorId !== currentMirrorId) {
+    return null;
+  }
   if (meta.etag && !meta.etag.startsWith('W/') && !meta.etag.startsWith('w/')) {
     return meta.etag;
   }
   return meta.lastModified;
+}
+
+/** 判断 HTTP 状态码是否可切换至下一候选镜像 */
+function isFailoverHttpStatus(status: number): boolean {
+  return status === 403 || status === 404 || status === 408 || status === 429 || status >= 500;
 }
 
 /** 手动跟随 3xx 重定向，确保 GitHub Release -> CDN 跳转时始终保留 Range 与 If-Range 请求头 */
@@ -318,8 +362,17 @@ function safeUnlink(filePath: string): void {
   }
 }
 
+class MirrorFailoverError extends Error {
+  readonly shortReason: string;
+  constructor(message: string, shortReason: string) {
+    super(message);
+    this.name = 'MirrorFailoverError';
+    this.shortReason = shortReason;
+  }
+}
+
 /**
- * 支持 HTTP Range 断点续传、暂停/恢复/取消与 SHA-256 完整性校验的下载任务控制器。
+ * 支持多镜像容灾、低速熔断、HTTP Range 跨源无缝续传与 SHA-256 完整性校验的下载任务控制器。
  */
 export class ResumableDownloadTask {
   private readonly options: ResumableDownloadOptions;
@@ -363,9 +416,26 @@ export class ResumableDownloadTask {
     safeUnlink(metaPath);
   }
 
+  private resolveMirrors(): { mirrors: UpdateMirrorCandidate[]; isMultiMirrorMode: boolean } {
+    if (this.options.mirrors && this.options.mirrors.length > 0) {
+      return {
+        mirrors: [...this.options.mirrors],
+        isMultiMirrorMode: true,
+      };
+    }
+    return {
+      mirrors: [
+        {
+          id: 'github',
+          label: 'GitHub 官方',
+          url: this.options.downloadUrl,
+        },
+      ],
+      isMultiMirrorMode: false,
+    };
+  }
+
   private async execute(): Promise<ResumableDownloadResult> {
-    const fetchImpl = this.options.fetchImpl ?? globalThis.fetch;
-    const allowInsecureHttp = Boolean(this.options.allowInsecureHttpForTest);
     const expectedSha256 = this.options.expectedSha256.trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
       throw new Error('缺少有效的 SHA-256 校验值，无法执行安全下载。');
@@ -393,10 +463,51 @@ export class ResumableDownloadTask {
           filePath: finalPath,
           receivedBytes: size,
           totalBytes: size,
+          activeMirrorId: existingMeta.validatorMirrorId ?? null,
         };
       }
       safeUnlink(finalPath);
     }
+
+    const { mirrors, isMultiMirrorMode } = this.resolveMirrors();
+    return this.runDownloadPass({
+      mirrors,
+      isMultiMirrorMode,
+      expectedSha256,
+      allowSingleMirrorRetry: true,
+      initialFallbackNotice: null,
+      partPath,
+      finalPath,
+      metaPath,
+    });
+  }
+
+  private async runDownloadPass(params: {
+    mirrors: UpdateMirrorCandidate[];
+    isMultiMirrorMode: boolean;
+    expectedSha256: string;
+    allowSingleMirrorRetry: boolean;
+    initialFallbackNotice: string | null;
+    partPath: string;
+    finalPath: string;
+    metaPath: string;
+  }): Promise<ResumableDownloadResult> {
+    const fetchImpl = this.options.fetchImpl ?? globalThis.fetch;
+    const allowInsecureHttp = Boolean(this.options.allowInsecureHttpForTest);
+    const nowFn = this.options.nowFn ?? Date.now;
+    const connectTimeoutMs = this.options.connectTimeoutMs ?? MIRROR_CONNECT_TIMEOUT_MS;
+    const lowSpeedWarmupMs = this.options.lowSpeedWarmupMs ?? LOW_SPEED_WARMUP_MS;
+    const lowSpeedWindowMs = this.options.lowSpeedWindowMs ?? LOW_SPEED_WINDOW_MS;
+    const lowSpeedThreshold =
+      this.options.lowSpeedThresholdBytesPerSec ?? LOW_SPEED_THRESHOLD_BYTES_PER_SEC;
+
+    const { partPath, finalPath, metaPath, expectedSha256, mirrors, isMultiMirrorMode } = params;
+
+    const existingMeta = readDownloadMeta(metaPath);
+    const metaMatches =
+      existingMeta !== null &&
+      existingMeta.version === this.options.version &&
+      existingMeta.assetName === this.options.assetName;
 
     let offset = 0;
     if (fs.existsSync(partPath)) {
@@ -417,223 +528,408 @@ export class ResumableDownloadTask {
     let activeMeta: DownloadStateMeta = {
       version: this.options.version,
       assetName: this.options.assetName,
-      downloadUrl: this.options.downloadUrl,
+      downloadUrl: mirrors[0].url,
+      validatorMirrorId: metaMatches ? (existingMeta.validatorMirrorId ?? null) : null,
       etag: metaMatches ? existingMeta.etag : null,
       lastModified: metaMatches ? existingMeta.lastModified : null,
       totalBytes,
       expectedSha256,
       verified: false,
-      updatedAt: Date.now(),
+      updatedAt: nowFn(),
     };
 
+    const initialValidatorMirrorId = activeMeta.validatorMirrorId ?? null;
     let resumedFromBytes = offset;
     let receivedBytes = offset;
-    let skipNetworkTransfer = false;
-    let writeFlags: 'a' | 'w' = 'w';
-    let response: Response;
+    let fallbackNotice: string | null = params.initialFallbackNotice;
+    let completedTransfer = false;
+    let lastError: unknown = null;
+    let lastCompletedMirror: UpdateMirrorCandidate = mirrors[0];
+    const touchedMirrorIds = new Set<UpdateMirrorId>();
+    if (offset > 0 && initialValidatorMirrorId) {
+      touchedMirrorIds.add(initialValidatorMirrorId);
+    }
 
-    const performRequest = async (reqOffset: number): Promise<Response> => {
-      const headers: Record<string, string> = {
-        'User-Agent': this.options.userAgent ?? 'ashare-volpulse-updater',
+    for (let mirrorIdx = 0; mirrorIdx < mirrors.length; mirrorIdx++) {
+      const mirror = mirrors[mirrorIdx];
+      const hasFallbackMirror = mirrorIdx < mirrors.length - 1;
+      const nextMirror = hasFallbackMirror ? mirrors[mirrorIdx + 1] : null;
+      lastCompletedMirror = mirror;
+
+      // 每次切源前重新同步磁盘实际偏移
+      if (fs.existsSync(partPath)) {
+        const stat = fs.statSync(partPath);
+        offset = stat.isFile() ? stat.size : 0;
+      } else {
+        offset = 0;
+      }
+      receivedBytes = offset;
+      resumedFromBytes = offset;
+
+      const attemptController = new AbortController();
+      const attemptAbortState: { reason: 'none' | 'connect_timeout' | 'low_speed' } = {
+        reason: 'none',
       };
-      if (reqOffset > 0) {
-        headers.Range = `bytes=${reqOffset}-`;
-        const ifRange = resolveIfRangeHeader(activeMeta);
-        if (ifRange) {
-          headers['If-Range'] = ifRange;
-        }
+      const onParentAbort = () => attemptController.abort();
+      if (this.controller.signal.aborted) {
+        attemptController.abort();
+      } else {
+        this.controller.signal.addEventListener('abort', onParentAbort, { once: true });
       }
-      return fetchWithRedirects({
-        url: this.options.downloadUrl,
-        headers,
-        signal: this.controller.signal,
-        fetchImpl,
-        allowInsecureHttpForTest: allowInsecureHttp,
-      });
-    };
 
-    try {
-      response = await performRequest(offset);
-
-      // 416 处理：如果服务端声明总长度刚好等于本地已下字节数，则说明已下载完整，直接进入校验；否则重置重下
-      if (response.status === 416 && offset > 0) {
-        const parsed416 = parseContentRange(response.headers.get('content-range'));
+      const performRequest = async (reqOffset: number): Promise<Response> => {
+        const headers: Record<string, string> = {
+          'User-Agent': this.options.userAgent ?? 'ashare-volpulse-updater',
+        };
+        if (reqOffset > 0) {
+          headers.Range = `bytes=${reqOffset}-`;
+          const ifRange = resolveIfRangeHeaderForMirror(activeMeta, mirror.id, isMultiMirrorMode);
+          if (ifRange) {
+            headers['If-Range'] = ifRange;
+          }
+        }
+        const connectTimer =
+          connectTimeoutMs > 0
+            ? setTimeout(() => {
+                if (attemptAbortState.reason === 'none') {
+                  attemptAbortState.reason = 'connect_timeout';
+                  attemptController.abort();
+                }
+              }, connectTimeoutMs)
+            : null;
         try {
-          await response.body?.cancel();
-        } catch {
-          // ignore
+          return await fetchWithRedirects({
+            url: mirror.url,
+            headers,
+            signal: attemptController.signal,
+            fetchImpl,
+            allowInsecureHttpForTest: allowInsecureHttp,
+          });
+        } finally {
+          if (connectTimer) clearTimeout(connectTimer);
         }
-        if (parsed416?.total !== null && parsed416?.total === offset) {
-          totalBytes = parsed416.total;
-          skipNetworkTransfer = true;
-        } else {
-          safeUnlink(partPath);
-          offset = 0;
-          resumedFromBytes = 0;
-          receivedBytes = 0;
-          response = await performRequest(0);
-        }
-      }
+      };
 
-      if (!skipNetworkTransfer) {
-        if (response.status === 206) {
-          const parsedRange = parseContentRange(response.headers.get('content-range'));
-          if (!parsedRange || parsedRange.start !== offset) {
-            // Range 偏移与预期不符，安全回退从头重下，防止拼出损坏包
-            try {
-              await response.body?.cancel();
-            } catch {
-              // ignore
-            }
+      let skipNetworkTransfer = false;
+      let writeFlags: 'a' | 'w' = 'w';
+      let response: Response | null = null;
+      let lowSpeedTimer: ReturnType<typeof setInterval> | null = null;
+
+      try {
+        response = await performRequest(offset);
+
+        // 416 处理：若总长刚好等于本地偏移说明已完整，直接进入校验；否则重置重下
+        if (response.status === 416 && offset > 0) {
+          const parsed416 = parseContentRange(response.headers.get('content-range'));
+          try {
+            await response.body?.cancel();
+          } catch {
+            // ignore
+          }
+          if (parsed416?.total !== null && parsed416?.total === offset) {
+            totalBytes = parsed416.total;
+            skipNetworkTransfer = true;
+          } else {
             safeUnlink(partPath);
             offset = 0;
             resumedFromBytes = 0;
             receivedBytes = 0;
             response = await performRequest(0);
-            if (response.status !== 200) {
-              throw new Error(`断点续传回退重下失败（HTTP ${response.status}）`);
+          }
+        }
+
+        if (!skipNetworkTransfer) {
+          if (response.status === 206) {
+            const parsedRange = parseContentRange(response.headers.get('content-range'));
+            if (!parsedRange || parsedRange.start !== offset) {
+              try {
+                await response.body?.cancel();
+              } catch {
+                // ignore
+              }
+              safeUnlink(partPath);
+              offset = 0;
+              resumedFromBytes = 0;
+              receivedBytes = 0;
+              response = await performRequest(0);
+              if (response.status !== 200) {
+                if (isFailoverHttpStatus(response.status)) {
+                  throw new MirrorFailoverError(
+                    `断点续传回退重下失败（HTTP ${response.status}）`,
+                    `返回 HTTP ${response.status}`
+                  );
+                }
+                throw new Error(`断点续传回退重下失败（HTTP ${response.status}）`);
+              }
+              const cl = Number(response.headers.get('content-length') ?? '');
+              if (Number.isFinite(cl) && cl > 0) {
+                totalBytes = Math.floor(cl);
+              }
+              writeFlags = 'w';
+            } else {
+              if (parsedRange.total !== null) {
+                totalBytes = parsedRange.total;
+              } else {
+                const cl = Number(response.headers.get('content-length') ?? '');
+                if (Number.isFinite(cl) && cl > 0) {
+                  totalBytes = offset + Math.floor(cl);
+                }
+              }
+              writeFlags = 'a';
             }
+          } else if (response.status === 200) {
+            offset = 0;
+            resumedFromBytes = 0;
+            receivedBytes = 0;
             const cl = Number(response.headers.get('content-length') ?? '');
             if (Number.isFinite(cl) && cl > 0) {
               totalBytes = Math.floor(cl);
             }
             writeFlags = 'w';
           } else {
-            if (parsedRange.total !== null) {
-              totalBytes = parsedRange.total;
-            } else {
-              const cl = Number(response.headers.get('content-length') ?? '');
-              if (Number.isFinite(cl) && cl > 0) {
-                totalBytes = offset + Math.floor(cl);
+            const status = response.status;
+            try {
+              await response.body?.cancel();
+            } catch {
+              // ignore
+            }
+            if (isFailoverHttpStatus(status)) {
+              throw new MirrorFailoverError(
+                `安装包下载请求失败（HTTP ${status}）`,
+                status === 429 ? '请求限流（HTTP 429）' : `返回 HTTP ${status}`
+              );
+            }
+            throw new Error(`安装包下载请求失败（HTTP ${status}）`);
+          }
+        }
+
+        if (!skipNetworkTransfer) {
+          const respEtag = response.headers.get('etag');
+          const respLastMod = response.headers.get('last-modified');
+          const isFreshFullDownload = writeFlags === 'w';
+          const sameValidatorMirror = activeMeta.validatorMirrorId === mirror.id;
+          activeMeta = {
+            ...activeMeta,
+            downloadUrl: mirror.url,
+            validatorMirrorId: mirror.id,
+            etag:
+              isFreshFullDownload || !sameValidatorMirror
+                ? respEtag?.trim() || null
+                : respEtag?.trim() || activeMeta.etag,
+            lastModified:
+              isFreshFullDownload || !sameValidatorMirror
+                ? respLastMod?.trim() || null
+                : respLastMod?.trim() || activeMeta.lastModified,
+            totalBytes,
+            updatedAt: nowFn(),
+          };
+          writeDownloadMeta(metaPath, activeMeta);
+
+          if (!response.body) {
+            throw new MirrorFailoverError('下载响应体为空，无法写入安装包。', '响应体为空');
+          }
+
+          if (writeFlags === 'w') {
+            touchedMirrorIds.clear();
+          }
+          touchedMirrorIds.add(mirror.id);
+
+          const writeStream = fs.createWriteStream(partPath, { flags: writeFlags });
+          const reader = response.body.getReader();
+
+          let lastEmitAt = 0;
+          const transferStartAt = nowFn();
+          let speedWindowStartAt = transferStartAt;
+          let speedWindowBytes = 0;
+          let currentSpeed = 0;
+          const rollingSamples: Array<{ at: number; bytes: number }> = [];
+
+          const emitProgress = (force: boolean) => {
+            const now = nowFn();
+            if (!force && now - lastEmitAt < PROGRESS_THROTTLE_MS) return;
+            const elapsedMs = now - speedWindowStartAt;
+            if (elapsedMs >= 300) {
+              currentSpeed = Math.round((speedWindowBytes * 1000) / elapsedMs);
+              speedWindowStartAt = now;
+              speedWindowBytes = 0;
+            } else if (force && elapsedMs > 0 && speedWindowBytes > 0) {
+              currentSpeed = Math.round((speedWindowBytes * 1000) / elapsedMs);
+            }
+            lastEmitAt = now;
+            const percent =
+              totalBytes && totalBytes > 0
+                ? Math.min(100, Math.round((receivedBytes / totalBytes) * 1000) / 10)
+                : null;
+            this.options.onProgress?.({
+              receivedBytes,
+              totalBytes,
+              percent,
+              bytesPerSecond: currentSpeed,
+              resumedFromBytes,
+              activeMirrorId: mirror.id,
+              activeMirrorLabel: mirror.label,
+              fallbackNotice,
+            });
+          };
+
+          // 仅当存在后续备选镜像时启用低速熔断看门狗（最后一道源永不因低速中止）
+          if (hasFallbackMirror && lowSpeedWindowMs > 0 && lowSpeedThreshold > 0) {
+            const checkIntervalMs = Math.min(500, Math.max(25, Math.floor(lowSpeedWindowMs / 4)));
+            lowSpeedTimer = setInterval(() => {
+              const now = nowFn();
+              const elapsedSinceStart = now - transferStartAt;
+              if (elapsedSinceStart < lowSpeedWarmupMs + lowSpeedWindowMs) {
+                return;
+              }
+              const cutoff = now - lowSpeedWindowMs;
+              while (rollingSamples.length > 0 && rollingSamples[0].at < cutoff) {
+                rollingSamples.shift();
+              }
+              let windowBytes = 0;
+              for (const s of rollingSamples) {
+                windowBytes += s.bytes;
+              }
+              const avgBps = (windowBytes * 1000) / lowSpeedWindowMs;
+              if (avgBps < lowSpeedThreshold && attemptAbortState.reason === 'none') {
+                attemptAbortState.reason = 'low_speed';
+                attemptController.abort();
+              }
+            }, checkIntervalMs);
+          }
+
+          emitProgress(true);
+
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                await writeChunkWithBackpressure(writeStream, value);
+                receivedBytes += value.byteLength;
+                speedWindowBytes += value.byteLength;
+                rollingSamples.push({ at: nowFn(), bytes: value.byteLength });
+                emitProgress(false);
               }
             }
-            writeFlags = 'a';
+            await closeWriteStream(writeStream);
+          } catch (streamErr) {
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            await closeWriteStream(writeStream);
+            throw streamErr;
+          } finally {
+            if (lowSpeedTimer) {
+              clearInterval(lowSpeedTimer);
+              lowSpeedTimer = null;
+            }
           }
-        } else if (response.status === 200) {
-          // 服务端不支持 Range 或 If-Range 不匹配，清空 .part 从 0 重下
-          offset = 0;
-          resumedFromBytes = 0;
-          receivedBytes = 0;
-          const cl = Number(response.headers.get('content-length') ?? '');
-          if (Number.isFinite(cl) && cl > 0) {
-            totalBytes = Math.floor(cl);
-          }
-          writeFlags = 'w';
-        } else {
-          try {
-            await response.body?.cancel();
-          } catch {
-            // ignore
-          }
-          throw new Error(`安装包下载请求失败（HTTP ${response.status}）`);
+
+          emitProgress(true);
         }
-      }
-    } catch (err) {
-      if (this.stopIntent === 'pause') {
-        return { status: 'paused', receivedBytes, totalBytes };
-      }
-      if (this.stopIntent === 'cancel') {
-        safeUnlink(partPath);
-        safeUnlink(metaPath);
-        return { status: 'cancelled', receivedBytes: 0, totalBytes };
-      }
-      throw err;
-    }
 
-    if (!skipNetworkTransfer) {
-      const respEtag = response.headers.get('etag');
-      const respLastMod = response.headers.get('last-modified');
-      const isFreshFullDownload = writeFlags === 'w';
-      activeMeta = {
-        ...activeMeta,
-        etag: isFreshFullDownload
-          ? respEtag?.trim() || null
-          : respEtag?.trim() || activeMeta.etag,
-        lastModified: isFreshFullDownload
-          ? respLastMod?.trim() || null
-          : respLastMod?.trim() || activeMeta.lastModified,
-        totalBytes,
-        updatedAt: Date.now(),
-      };
-      writeDownloadMeta(metaPath, activeMeta);
-
-      if (!response.body) {
-        throw new Error('下载响应体为空，无法写入安装包。');
-      }
-
-      const writeStream = fs.createWriteStream(partPath, { flags: writeFlags });
-      const reader = response.body.getReader();
-
-      let lastEmitAt = 0;
-      let speedWindowStartAt = Date.now();
-      let speedWindowBytes = 0;
-      let currentSpeed = 0;
-
-      const emitProgress = (force: boolean) => {
-        const now = Date.now();
-        if (!force && now - lastEmitAt < PROGRESS_THROTTLE_MS) return;
-        const elapsedMs = now - speedWindowStartAt;
-        if (elapsedMs >= 300) {
-          currentSpeed = Math.round((speedWindowBytes * 1000) / elapsedMs);
-          speedWindowStartAt = now;
-          speedWindowBytes = 0;
-        } else if (force && elapsedMs > 0 && speedWindowBytes > 0) {
-          currentSpeed = Math.round((speedWindowBytes * 1000) / elapsedMs);
-        }
-        lastEmitAt = now;
-        const percent =
-          totalBytes && totalBytes > 0
-            ? Math.min(100, Math.round((receivedBytes / totalBytes) * 1000) / 10)
-            : null;
-        this.options.onProgress?.({
-          receivedBytes,
-          totalBytes,
-          percent,
-          bytesPerSecond: currentSpeed,
-          resumedFromBytes,
-        });
-      };
-
-      emitProgress(true);
-
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            await writeChunkWithBackpressure(writeStream, value);
-            receivedBytes += value.byteLength;
-            speedWindowBytes += value.byteLength;
-            emitProgress(false);
+        // 流结束但字节不足且有备选源时，尝试切源续传剩余字节
+        if (
+          this.stopIntent === 'none' &&
+          totalBytes !== null &&
+          totalBytes > 0 &&
+          fs.existsSync(partPath)
+        ) {
+          const currentDiskSize = fs.statSync(partPath).size;
+          if (currentDiskSize < totalBytes && hasFallbackMirror) {
+            throw new MirrorFailoverError(
+              `下载连接提前结束（已收到 ${currentDiskSize}/${totalBytes} 字节）`,
+              '传输中断'
+            );
           }
         }
-        await closeWriteStream(writeStream);
+
+        completedTransfer = true;
+        break;
       } catch (err) {
-        try {
-          await reader.cancel();
-        } catch {
-          // ignore
+        if (lowSpeedTimer) {
+          clearInterval(lowSpeedTimer);
+          lowSpeedTimer = null;
         }
-        await closeWriteStream(writeStream);
-
         if (this.stopIntent === 'pause') {
-          activeMeta = { ...activeMeta, updatedAt: Date.now() };
+          activeMeta = { ...activeMeta, updatedAt: nowFn() };
           writeDownloadMeta(metaPath, activeMeta);
-          return { status: 'paused', receivedBytes, totalBytes };
+          return {
+            status: 'paused',
+            receivedBytes,
+            totalBytes,
+            activeMirrorId: mirror.id,
+            fallbackNotice,
+          };
         }
         if (this.stopIntent === 'cancel') {
           safeUnlink(partPath);
           safeUnlink(metaPath);
-          return { status: 'cancelled', receivedBytes: 0, totalBytes };
+          return {
+            status: 'cancelled',
+            receivedBytes: 0,
+            totalBytes,
+            activeMirrorId: null,
+            fallbackNotice: null,
+          };
         }
-        throw err;
-      }
 
-      emitProgress(true);
+        lastError =
+          attemptAbortState.reason === 'connect_timeout'
+            ? new MirrorFailoverError('连接镜像源超时', '连接超时')
+            : attemptAbortState.reason === 'low_speed'
+              ? new MirrorFailoverError('当前镜像下载速度持续过低', '下载较慢')
+              : err;
+
+        if (hasFallbackMirror && nextMirror) {
+          const shortReason =
+            lastError instanceof MirrorFailoverError ? lastError.shortReason : '连接异常';
+          // 切源前显式落盘，且清空旧校验头归属以防误发 If-Range
+          activeMeta = {
+            ...activeMeta,
+            validatorMirrorId: null,
+            etag: null,
+            lastModified: null,
+            updatedAt: nowFn(),
+          };
+          writeDownloadMeta(metaPath, activeMeta);
+          fallbackNotice = `${mirror.label}${shortReason}，已自动切换至${nextMirror.label}继续续传`;
+          this.options.onProgress?.({
+            receivedBytes,
+            totalBytes,
+            percent:
+              totalBytes && totalBytes > 0
+                ? Math.min(100, Math.round((receivedBytes / totalBytes) * 1000) / 10)
+                : null,
+            bytesPerSecond: 0,
+            resumedFromBytes: receivedBytes,
+            activeMirrorId: nextMirror.id,
+            activeMirrorLabel: nextMirror.label,
+            fallbackNotice,
+          });
+          continue;
+        }
+
+        throw lastError;
+      } finally {
+        this.controller.signal.removeEventListener('abort', onParentAbort);
+      }
+    }
+
+    if (!completedTransfer) {
+      throw lastError ?? new Error('全部更新镜像源均下载失败，请稍后重试。');
     }
 
     if (this.stopIntent === 'pause') {
-      return { status: 'paused', receivedBytes, totalBytes };
+      return {
+        status: 'paused',
+        receivedBytes,
+        totalBytes,
+        activeMirrorId: lastCompletedMirror.id,
+        fallbackNotice,
+      };
     }
     if (this.stopIntent === 'cancel') {
       safeUnlink(partPath);
@@ -664,6 +960,21 @@ export class ResumableDownloadTask {
     if (actualSha256 !== expectedSha256) {
       safeUnlink(partPath);
       safeUnlink(metaPath);
+
+      // 若本次经多源拼接且尚未单源重试，自动改用最后可用单源从零重试一次
+      if (params.allowSingleMirrorRetry && touchedMirrorIds.size > 1) {
+        return this.runDownloadPass({
+          mirrors: [lastCompletedMirror],
+          isMultiMirrorMode: true,
+          expectedSha256,
+          allowSingleMirrorRetry: false,
+          initialFallbackNotice: `跨源拼接校验不一致，已自动改用${lastCompletedMirror.label}重新下载`,
+          partPath,
+          finalPath,
+          metaPath,
+        });
+      }
+
       throw new Error('安装包 SHA-256 校验失败，已清理损坏文件，请重新下载。');
     }
 
@@ -672,9 +983,10 @@ export class ResumableDownloadTask {
     const finalSize = fs.statSync(finalPath).size;
     writeDownloadMeta(metaPath, {
       ...activeMeta,
+      validatorMirrorId: lastCompletedMirror.id,
       totalBytes: finalSize,
       verified: true,
-      updatedAt: Date.now(),
+      updatedAt: nowFn(),
     });
 
     return {
@@ -682,6 +994,8 @@ export class ResumableDownloadTask {
       filePath: finalPath,
       receivedBytes: finalSize,
       totalBytes: finalSize,
+      activeMirrorId: lastCompletedMirror.id,
+      fallbackNotice,
     };
   }
 }

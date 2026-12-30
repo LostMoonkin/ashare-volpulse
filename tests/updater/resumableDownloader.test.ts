@@ -277,4 +277,262 @@ describe('ResumableDownloadTask', () => {
     await expect(badHashTask.start()).rejects.toThrow(/SHA-256/);
     expect(fs.existsSync(partPath)).toBe(false);
   });
+
+  it('fails over across mirrors on HTTP 503/mid-stream drop, isolates validatorMirrorId If-Range across restarts, and stitches seamlessly', async () => {
+    const targetDir = createTempDir();
+    const payload = Buffer.from('MULTI_MIRROR_RESUMABLE_DATA_'.repeat(300));
+    const expectedHash = sha256Hex(payload);
+    const assetName = 'ashare-volpulse-0.5.0-win-x64.zip';
+    const split1 = 2000;
+    const split2 = 5000;
+
+    // 预置重启前来自 github 的 .part + validatorMirrorId='github' + etag
+    const { partPath, metaPath, finalPath } = getDownloadPaths(targetDir, assetName);
+    fs.writeFileSync(partPath, payload.subarray(0, split1));
+    writeDownloadMeta(metaPath, {
+      version: '0.5.0',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.0/pkg.zip',
+      validatorMirrorId: 'github',
+      etag: '"github-only-etag"',
+      lastModified: null,
+      totalBytes: payload.length,
+      expectedSha256: expectedHash,
+      verified: false,
+      updatedAt: Date.now(),
+    });
+
+    const seenReqs: Array<{ url: string; range: string | null; ifRange: string | null }> = [];
+    const fetchMock: FetchLike = async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      seenReqs.push({
+        url,
+        range: headers.get('range'),
+        ifRange: headers.get('if-range'),
+      });
+
+      if (url.startsWith('https://updates.19950116.xyz/')) {
+        // 跨重启换源至 Cloudflare 时绝不能携带 GitHub 的旧 If-Range
+        expect(headers.get('range')).toBe(`bytes=${split1}-`);
+        expect(headers.get('if-range')).toBeNull();
+        // 传输到 split2 后模拟中途断流（首轮 pull 交付数据，次轮 pull 模拟断连）
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(new Uint8Array(payload.subarray(split1, split2)));
+              return;
+            }
+            controller.error(new Error('socket hang up'));
+          },
+        });
+        return new Response(stream, {
+          status: 206,
+          headers: {
+            'content-range': `bytes ${split1}-${payload.length - 1}/${payload.length}`,
+            'content-length': String(payload.length - split1),
+            etag: '"cf-etag"',
+          },
+        });
+      }
+
+      // 切回 GitHub 续传剩余字节，同样不能携带 CF 的 If-Range
+      expect(headers.get('range')).toBe(`bytes=${split2}-`);
+      expect(headers.get('if-range')).toBeNull();
+      const rest = payload.subarray(split2);
+      return new Response(makeChunkedStream(rest, 1024), {
+        status: 206,
+        headers: {
+          'content-range': `bytes ${split2}-${payload.length - 1}/${payload.length}`,
+          'content-length': String(rest.length),
+          etag: '"github-only-etag"',
+        },
+      });
+    };
+
+    const task = new ResumableDownloadTask({
+      targetDir,
+      version: '0.5.0',
+      assetName,
+      downloadUrl: 'https://updates.19950116.xyz/releases/v0.5.0/ashare-volpulse-0.5.0-win-x64.zip',
+      mirrors: [
+        {
+          id: 'cloudflare',
+          label: 'Cloudflare 镜像',
+          url: 'https://updates.19950116.xyz/releases/v0.5.0/ashare-volpulse-0.5.0-win-x64.zip',
+        },
+        {
+          id: 'github',
+          label: 'GitHub 官方',
+          url: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.0/ashare-volpulse-0.5.0-win-x64.zip',
+        },
+      ],
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: fetchMock,
+    });
+
+    const res = await task.start();
+    expect(res.status).toBe('completed');
+    expect(res.activeMirrorId).toBe('github');
+    expect(res.fallbackNotice).toContain('GitHub 官方');
+    expect(seenReqs).toHaveLength(2);
+    expect(fs.readFileSync(finalPath).equals(payload)).toBe(true);
+  });
+
+  it('triggers low-speed circuit breaker when fallback mirror exists, and never trips on the last mirror', async () => {
+    const targetDir = createTempDir();
+    const payload = Buffer.from('LOW_SPEED_FALLBACK_TEST_'.repeat(200));
+    const expectedHash = sha256Hex(payload);
+    const assetName = 'ashare-volpulse-0.5.0-win-x64-app.zip';
+
+    let cfHit = 0;
+    let ghHit = 0;
+    const fetchMock: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('https://updates.19950116.xyz/')) {
+        cfHit += 1;
+        // 发送极少字节后挂起，触发低速熔断
+        const slowStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(payload.subarray(0, 128)));
+            init?.signal?.addEventListener('abort', () => {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+            });
+          },
+        });
+        return new Response(slowStream, {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      }
+      ghHit += 1;
+      // 最后一个源即使慢速也绝不能触发熔断，应完整下完
+      const headers = new Headers(init?.headers);
+      const start = headers.get('range') ? 128 : 0;
+      const rest = payload.subarray(start);
+      return new Response(makeChunkedStream(rest, 512, 15), {
+        status: start > 0 ? 206 : 200,
+        headers:
+          start > 0
+            ? {
+                'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}`,
+                'content-length': String(rest.length),
+              }
+            : { 'content-length': String(payload.length) },
+      });
+    };
+
+    const task = new ResumableDownloadTask({
+      targetDir,
+      version: '0.5.0',
+      assetName,
+      downloadUrl: 'https://updates.19950116.xyz/releases/v0.5.0/ashare-volpulse-0.5.0-win-x64-app.zip',
+      mirrors: [
+        {
+          id: 'cloudflare',
+          label: 'Cloudflare 镜像',
+          url: 'https://updates.19950116.xyz/releases/v0.5.0/ashare-volpulse-0.5.0-win-x64-app.zip',
+        },
+        {
+          id: 'github',
+          label: 'GitHub 官方',
+          url: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.0/ashare-volpulse-0.5.0-win-x64-app.zip',
+        },
+      ],
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: fetchMock,
+      lowSpeedWarmupMs: 40,
+      lowSpeedWindowMs: 80,
+      lowSpeedThresholdBytesPerSec: 100 * 1024,
+    });
+
+    const res = await task.start();
+    expect(res.status).toBe('completed');
+    expect(cfHit).toBe(1);
+    expect(ghHit).toBe(1);
+    expect(res.activeMirrorId).toBe('github');
+    expect(res.fallbackNotice).toContain('下载较慢');
+  });
+
+  it('automatically retries once from a single mirror when cross-mirror stitched file fails SHA-256', async () => {
+    const targetDir = createTempDir();
+    const payload = Buffer.from('AUTHENTIC_PAYLOAD_BYTES_'.repeat(200));
+    const corruptedFirstHalf = Buffer.from('CORRUPTED_PAYLOAD_BYTES_'.repeat(100));
+    const expectedHash = sha256Hex(payload);
+    const assetName = 'ashare-volpulse-0.5.0-win-x64-app.zip';
+    const split = corruptedFirstHalf.length;
+
+    let ghCalls = 0;
+    const fetchMock: FetchLike = async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.startsWith('https://updates.19950116.xyz/')) {
+        // 第一源发了损坏的前半段后断流
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(new Uint8Array(corruptedFirstHalf));
+              return;
+            }
+            controller.error(new Error('reset'));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      }
+
+      ghCalls += 1;
+      if (headers.get('range') === `bytes=${split}-`) {
+        const rest = payload.subarray(split);
+        return new Response(makeChunkedStream(rest, 1024), {
+          status: 206,
+          headers: {
+            'content-range': `bytes ${split}-${payload.length - 1}/${payload.length}`,
+            'content-length': String(rest.length),
+          },
+        });
+      }
+      // 单源自动从零重试返回完整正确文件
+      return new Response(makeChunkedStream(payload, 1024), {
+        status: 200,
+        headers: { 'content-length': String(payload.length) },
+      });
+    };
+
+    const task = new ResumableDownloadTask({
+      targetDir,
+      version: '0.5.0',
+      assetName,
+      downloadUrl: 'https://updates.19950116.xyz/releases/v0.5.0/ashare-volpulse-0.5.0-win-x64-app.zip',
+      mirrors: [
+        {
+          id: 'cloudflare',
+          label: 'Cloudflare 镜像',
+          url: 'https://updates.19950116.xyz/releases/v0.5.0/ashare-volpulse-0.5.0-win-x64-app.zip',
+        },
+        {
+          id: 'github',
+          label: 'GitHub 官方',
+          url: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.0/ashare-volpulse-0.5.0-win-x64-app.zip',
+        },
+      ],
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: fetchMock,
+    });
+
+    const res = await task.start();
+    expect(res.status).toBe('completed');
+    expect(ghCalls).toBe(2);
+    expect(res.fallbackNotice).toContain('跨源拼接校验不一致');
+    expect(fs.readFileSync(res.filePath!).equals(payload)).toBe(true);
+  });
 });

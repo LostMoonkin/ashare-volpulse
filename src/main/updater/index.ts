@@ -29,6 +29,12 @@ export {
   readDownloadMeta,
   writeDownloadMeta,
 } from './resumableDownloader';
+export {
+  readLocalRuntimeMeta,
+  resolveUpdateDeliverySelection,
+  type LocalRuntimeMeta,
+  type UpdateDeliverySelection,
+} from './runtimeMeta';
 export { UpdateService, type UpdateServiceOptions } from './updateService';
 export {
   buildWindowsSwapCommand,
