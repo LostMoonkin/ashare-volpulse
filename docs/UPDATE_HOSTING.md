@@ -112,20 +112,25 @@ curl.exe -o NUL -w "TTFB: %{time_starttransfer}s | Total: %{time_total}s | Speed
 curl.exe -L -o NUL -w "TTFB: %{time_starttransfer}s | Total: %{time_total}s | Speed: %{speed_download} B/s`n" https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.4.0/ashare-volpulse-0.4.0-win-x64.zip
 ```
 
-### 实测记录表（测完后回填）
+### 实测记录表（2026-12-30 电信纯直连实测）
 
-| 运营商 | 时段 | 源 | TLS 成功 | TTFB (s) | 135.5 MB 均速 (KB/s) | 206 Range | 备注 |
+| 运营商 | 时段 / 测试机 | 源 | TLS 成功 | TTFB (s) | 135.5 MB 均速 (KB/s) | 206 Range | 备注 |
 | --- | --- | --- | :---: | :---: | :---: | :---: | --- |
-| 电信 | 白天 | Worker / GitHub | 待测 | 待测 | 待测 | 待测 | — |
-| 电信 | 晚高峰 | Worker / GitHub | 待测 | 待测 | 待测 | 待测 | — |
-| 联通 | 白天 | Worker / GitHub | 待测 | 待测 | 待测 | 待测 | — |
-| 联通 | 晚高峰 | Worker / GitHub | 待测 | 待测 | 待测 | 待测 | — |
-| 移动 | 白天 | Worker / GitHub | 待测 | 待测 | 待测 | 待测 | — |
-| 移动 | 晚高峰 | Worker / GitHub | 待测 | 待测 | 待测 | 待测 | — |
+| 电信（纯直连） | 白天 11:30 / Windows | `updates.19950116.xyz` | 通过 | `0.78` | **`3,044`**（46.7s 完） | `206` 通过 | `CF-RAY: AMS`，峰值 `3.48 MiB/s`，约 **30x** 提速 |
+| 电信（纯直连） | 白天 11:30 / Windows | GitHub 直连 | 通过 | — | `99.3`（预计 23m17s） | — | 21s 仅完成 1%（2.09 MB） |
+| 电信（纯直连） | 白天 11:35 / Linux (`pve`) | `updates.19950116.xyz` | 通过 | `0.76` | **`6,021`**（23.6s 完） | `HTTP/2 206` 通过 | `CF-RAY: AMS`，峰值 `8.13 MB/s`，约 **135x** 提速 |
+| 电信（纯直连） | 白天 11:35 / Linux (`pve`) | GitHub 直连 | 通过 | `0.91` | `44.5`（预计 53m12s） | — | 30s 超时仅下 1.34 MB，末尾跌至 `22.8 KB/s` |
+| 电信（纯直连） | 晚高峰 | Worker / GitHub | 待补测 | 待补测 | 待补测 | 待补测 | 后续按需补测 |
+| 联通 / 移动 | — | Worker / GitHub | 暂无节点 | 暂无节点 | 暂无节点 | 暂无节点 | 维护者无联通/移动节点，后续结合社区用户反馈补充；任一运营商若遇低速或异常，客户端自动熔断回退 GitHub 续传 |
 
-### 参数校准依据
-- 根据实测结果确认或微调客户端默认参数（当前基准值：Cloudflare 清单超时 `8s`、GitHub 清单超时 `12s`、下载首包超时 `12s`、低速熔断 `15s < 30 KB/s`）；
-- **解耦结论**：即使个别运营商晚高峰 Worker 相对 GitHub 提速幅度有限，**Windows `app.asar` 增量更新（135.5 MB → ~0.55 MB）本身完全不依赖镜像源**，独立实施即可将 Windows 日常更新体积削减 99.6%。
+> 同时已验证：非白名单路径 `/releases/v0.4.0/not-allowed.txt` 稳定返回 `404`；135.5 MB 流式透传全程零断流、零 CPU/内存超限。
+
+### 参数校准结论
+- 实测 TTFB 仅 `0.76–0.78s`、均速 `3–6 MB/s`，确认沿用基准默认参数无需放宽或收紧：
+  - Cloudflare 清单超时 `8_000 ms`、GitHub 清单超时 `12_000 ms`；
+  - 下载连接/首包超时 `12_000 ms`；
+  - 低速熔断：预热 `6_000 ms` 后连续 `15_000 ms` 均速 `< 30 KB/s`（`30_720 B/s`）切换备源（最后一道源不触发熔断）；
+- **解耦结论**：即使部分联通/移动用户在晚高峰下 Worker 相对 GitHub 提速幅度有限，**Windows `app.asar` 增量更新（135.5 MB → ~0.55 MB）本身完全不依赖镜像源**，独立实施即可将 Windows 日常更新体积削减 99.6%。
 
 ---
 
