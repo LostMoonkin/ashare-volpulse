@@ -163,6 +163,38 @@ export interface PluginSymbolView {
 }
 
 /**
+ * 沪深两市近 5 日完整历史交易日同期均值基线 DTO（严格早于当前交易日，零前视泄露）
+ */
+export interface PluginMarketTotalMultiDayBaseline {
+  /** 实际参与同期均值的完整历史交易日数（通常 2..5） */
+  readonly sampleDays: number;
+  /** 目标样本日数（默认 5） */
+  readonly targetDays: number;
+  /** 实际参与均值的样本交易日（YYYY-MM-DD） */
+  readonly sampleDates: readonly string[];
+  /** 样本日 09:25 集合竞价均值（元）；任一样本日缺竞价锚点时为 null */
+  readonly avgAuctionTurnoverCny: number | null;
+  /** 样本日两市全天成交额均值（元） */
+  readonly avgFullDayTurnoverCny: number | null;
+  /** 完整 240 分钟（minuteIndex 0..239）两市同期均值序列 */
+  readonly series: readonly Readonly<PluginMarketTotalBarPoint>[];
+}
+
+/**
+ * 沪深两市近 10 日完整历史交易日分时累计占比预测模板 DTO（严格早于当前交易日，零前视泄露）
+ */
+export interface PluginMarketTotalPredictionProfile {
+  /** 实际参与构建预测模板的完整历史交易日数（通常 2..10） */
+  readonly sampleDays: number;
+  /** 样本日两市全天成交额均值（元） */
+  readonly avgFullDayTurnoverCny: number;
+  /** 贝叶斯收缩先验强度 λ（默认 0.12） */
+  readonly priorStrength: number;
+  /** 长度固定 240 的分时累计成交额占比数组（索引 0..239 对应 minuteIndex 0..239，缺失为 null） */
+  readonly minuteShares: readonly (number | null)[];
+}
+
+/**
  * 沪深两市总成交额聚合 DTO（000001.SH + 399106.SZ，不含北证）
  */
 export interface PluginMarketTotalView {
@@ -183,6 +215,10 @@ export interface PluginMarketTotalView {
   /** 今日截至当前帧的两市分钟聚合序列（回放模式严格防前视截断） */
   readonly todaySeries: readonly Readonly<PluginMarketTotalBarPoint>[];
   readonly prevSeries: readonly Readonly<PluginMarketTotalBarPoint>[];
+  /** 两市近 5 个完整历史交易日同期均值基线（样本不足 2 日或不可用时为 null） */
+  readonly baseline5d?: Readonly<PluginMarketTotalMultiDayBaseline> | null;
+  /** 两市近 10 个完整历史交易日分时占比预测模板（样本不足 2 日或不可用时为 null） */
+  readonly predictionProfile10d?: Readonly<PluginMarketTotalPredictionProfile> | null;
   readonly degraded: boolean;
 }
 

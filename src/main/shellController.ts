@@ -200,6 +200,7 @@ export function applyMonitorConfigToScheduler(
   }
   if (!rt.scheduler) return;
   rt.scheduler.updateBaselineMode(config.baselineMode);
+  rt.scheduler.updateRetentionTradingDays(config.retentionTradingDays);
   rt.scheduler.updateEnabledCoreIndices(config.enabledCoreIndices);
   rt.scheduler.updateEnabledOptionalIndices(config.enabledOptionalIndices);
   rt.scheduler.updatePollingInterval(config.pollingIntervalSec);

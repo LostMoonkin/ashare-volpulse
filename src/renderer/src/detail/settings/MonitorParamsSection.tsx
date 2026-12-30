@@ -71,6 +71,7 @@ export function reconcileMonitorParamsDraft(
         baselineMode: nextConfig.baselineMode,
         enabledCoreIndices: nextConfig.enabledCoreIndices,
         enabledOptionalIndices: nextConfig.enabledOptionalIndices,
+        retentionTradingDays: nextConfig.retentionTradingDays,
       },
       numDraft: currentNumDraft,
     };

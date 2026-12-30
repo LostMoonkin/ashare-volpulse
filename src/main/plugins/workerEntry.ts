@@ -225,6 +225,8 @@ let syncedBars: WorkerSyncBarsPayload = {
     auctionTurnoverCny: null,
     prevAuctionTurnoverCny: null,
     prevFullDayTurnoverCny: null,
+    baseline5d: null,
+    predictionProfile10d: null,
   },
 };
 let latestMarketSummary: PluginMarketSummary | null = null;
@@ -517,6 +519,19 @@ function buildFrozenLiveViews(frame: WorkerLiveFrameInput): {
     metrics: frame.marketTotal.metrics ? { ...frame.marketTotal.metrics } : null,
     todaySeries: syncedBars.marketTotal.todaySeries.map((b) => ({ ...b })),
     prevSeries: syncedBars.marketTotal.prevSeries.map((b) => ({ ...b })),
+    baseline5d: syncedBars.marketTotal.baseline5d
+      ? {
+          ...syncedBars.marketTotal.baseline5d,
+          sampleDates: [...syncedBars.marketTotal.baseline5d.sampleDates],
+          series: syncedBars.marketTotal.baseline5d.series.map((b) => ({ ...b })),
+        }
+      : null,
+    predictionProfile10d: syncedBars.marketTotal.predictionProfile10d
+      ? {
+          ...syncedBars.marketTotal.predictionProfile10d,
+          minuteShares: [...syncedBars.marketTotal.predictionProfile10d.minuteShares],
+        }
+      : null,
     degraded: frame.marketTotal.degraded,
   };
 
@@ -986,10 +1001,26 @@ async function handleRunReplayDay(
     return b;
   };
 
+  const replayMarketExtras = {
+    baseline5d: payload.marketTotalBaseline5d
+      ? deepFreeze({
+          ...payload.marketTotalBaseline5d,
+          sampleDates: [...payload.marketTotalBaseline5d.sampleDates],
+          series: payload.marketTotalBaseline5d.series.map((b) => ({ ...b })),
+        })
+      : null,
+    predictionProfile10d: payload.marketTotalPredictionProfile10d
+      ? deepFreeze({
+          ...payload.marketTotalPredictionProfile10d,
+          minuteShares: [...payload.marketTotalPredictionProfile10d.minuteShares],
+        })
+      : null,
+  };
+
   for (const step of payload.steps) {
     // 严格防前视构造每帧独立冻结 DTO
     const frozenMarketTotal = deepFreeze(
-      buildTruncatedReplayMarketTotalView(step.marketTotal, step.stepIndex)
+      buildTruncatedReplayMarketTotalView(step.marketTotal, step.stepIndex, replayMarketExtras)
     );
     const frozenIndices = deepFreeze(
       payload.indices.map((item) => {

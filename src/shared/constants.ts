@@ -288,8 +288,11 @@ export const SETTING_CALENDAR_SYNC_DATE = 'calendar.lastSyncedDate';
 /** SQLite 中记录最近一次已完成盘后收盘分时终态校正的标的集合 */
 export const SETTING_POST_CLOSE_RECONCILED = 'collector.postCloseReconciled';
 
-/** SQLite 滚动保留交易日数 */
+/** SQLite 滚动保留交易日数配置边界（null 表示无限保留） */
 export const DEFAULT_RETENTION_TRADING_DAYS = 30;
+export const MIN_RETENTION_TRADING_DAYS = 5;
+export const MAX_RETENTION_TRADING_DAYS = 3650;
+export const RETENTION_TRADING_DAYS_PRESETS = [30, 60, 120, 250] as const;
 
 /** 同花顺环境变量名 */
 export const HITHINK_API_KEY_ENV = 'HITHINK_FINANCE_API_KEY';

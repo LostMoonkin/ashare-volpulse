@@ -59,6 +59,7 @@ function makeMonitorConfig(): MonitorConfig {
     cooldownMinutes: 5,
     enabledCoreIndices: ['000001.SH', '399001.SZ', '399006.SZ', '000680.SH'],
     enabledOptionalIndices: [],
+    retentionTradingDays: 30,
   };
 }
 

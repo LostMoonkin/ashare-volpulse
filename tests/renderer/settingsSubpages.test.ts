@@ -78,6 +78,7 @@ function makeMonitorConfig(overrides?: Partial<MonitorConfig>): MonitorConfig {
     cooldownMinutes: 5,
     enabledCoreIndices: ['000001.SH', '399001.SZ', '399006.SZ', '000680.SH'],
     enabledOptionalIndices: [],
+    retentionTradingDays: 30,
     marketThresholds: {
       turnoverMilestonesYi: [10000, 12000],
       predictedAboveYi: 15000,

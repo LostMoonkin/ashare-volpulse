@@ -4,8 +4,11 @@ import {
   CORE_INDEX_SYMBOLS,
   DEFAULT_BASELINE_MODE,
   DEFAULT_POLLING_INTERVAL_SEC,
+  DEFAULT_RETENTION_TRADING_DAYS,
   MAX_POLLING_INTERVAL_SEC,
+  MAX_RETENTION_TRADING_DAYS,
   MIN_POLLING_INTERVAL_SEC,
+  MIN_RETENTION_TRADING_DAYS,
   SETTING_MONITOR_CONFIG,
   normalizeEnabledCoreIndices,
   normalizeEnabledOptionalIndices,
@@ -38,6 +41,7 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   cooldownMinutes: 5,
   enabledCoreIndices: [...CORE_INDEX_SYMBOLS],
   enabledOptionalIndices: [],
+  retentionTradingDays: DEFAULT_RETENTION_TRADING_DAYS,
   marketThresholds: {
     turnoverMilestonesYi: [],
     predictedAboveYi: null,
@@ -75,6 +79,23 @@ function normalizeBaselineMode(value: unknown, fallback: BaselineMode): Baseline
     return value as BaselineMode;
   }
   return fallback;
+}
+
+export function normalizeRetentionTradingDays(
+  value: unknown,
+  fallback: number | null = DEFAULT_RETENTION_TRADING_DAYS
+): number | null {
+  if (value === null) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const rounded = Math.round(value);
+    return Math.max(MIN_RETENTION_TRADING_DAYS, Math.min(MAX_RETENTION_TRADING_DAYS, rounded));
+  }
+  if (fallback === null) return null;
+  if (typeof fallback === 'number' && Number.isFinite(fallback)) {
+    const rounded = Math.round(fallback);
+    return Math.max(MIN_RETENTION_TRADING_DAYS, Math.min(MAX_RETENTION_TRADING_DAYS, rounded));
+  }
+  return DEFAULT_RETENTION_TRADING_DAYS;
 }
 
 /** 校验并规范化监控与告警全局配置 */
@@ -134,6 +155,10 @@ export function sanitizeMonitorConfig(
     enabledOptionalIndices: Array.isArray(src.enabledOptionalIndices)
       ? normalizeEnabledOptionalIndices(src.enabledOptionalIndices)
       : normalizeEnabledOptionalIndices(base.enabledOptionalIndices),
+    retentionTradingDays:
+      'retentionTradingDays' in src
+        ? normalizeRetentionTradingDays(src.retentionTradingDays, base.retentionTradingDays)
+        : normalizeRetentionTradingDays(base.retentionTradingDays, DEFAULT_RETENTION_TRADING_DAYS),
     marketThresholds: sanitizeMarketThresholdRules(
       src.marketThresholds,
       base.marketThresholds ?? DEFAULT_MARKET_THRESHOLD_RULES

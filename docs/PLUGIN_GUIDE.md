@@ -156,7 +156,9 @@ configSchema: {
 - **`slotIndex`**：`0..240` 对应 ECharts 241 槽位（`0 → "09:25"`、`1 → "09:30"`、`240 → "15:00"`）。
 
 ### 6.2 `evaluate(ctx)` 行情快照速查
-- `ctx.marketTotal`：沪深两市总成交额（`cumTurnoverCny`、`shTurnoverCny`、`szTurnoverCny`、`auctionTurnoverCny`、`prevAuctionTurnoverCny`、`prevFullDayTurnoverCny`、`metrics`、`todaySeries`、`prevSeries`、`degraded`）。
+- `ctx.marketTotal`：沪深两市总成交额（`cumTurnoverCny`、`shTurnoverCny`、`szTurnoverCny`、`auctionTurnoverCny`、`prevAuctionTurnoverCny`、`prevFullDayTurnoverCny`、`metrics`、`todaySeries`、`prevSeries`、`baseline5d`、`predictionProfile10d`、`degraded`）。
+  - `baseline5d`（可选，样本不足 2 日为 `null`）：本地 SQLite 最近 2–5 个完整历史交易日的两市同期均值基线（`sampleDays`、`targetDays`、`sampleDates`、`avgAuctionTurnoverCny`、`avgFullDayTurnoverCny`、`series`），复盘模式下严格仅含 `< tradeDate` 历史日。
+  - `predictionProfile10d`（可选，样本不足 2 日为 `null`）：本地 SQLite 最近 2–10 个完整历史交易日的两市分时占比预测模板（`sampleDays`、`avgFullDayTurnoverCny`、`priorStrength` 默认 `0.12`、长度 240 的 `minuteShares` 累计占比数组），复盘模式下严格仅含 `< tradeDate` 历史日。
 - `ctx.indices` / `ctx.watchlist`：每个元素为 `PluginSymbolView`（`symbol`、`name`、`isIndex`、`quote`、`metrics`、`auctionTurnoverCny`、`prevAuctionTurnoverCny`、`prevFullDayTurnoverCny`、`todaySeries`、`prevSeries`、`degraded`）。
 - `ctx.metrics`（存在时）：含 `volumeState`（`EXPANDING`/`FLAT`/`SHRINKING`/`UNAVAILABLE`）、`cumRatio`、`cumRatioPct`、`predictedFullDayTurnoverCny`、`slope`、`windowMultiple`、`windowDeviationPct`、`slopeWindow`。
 
@@ -191,7 +193,7 @@ configSchema: {
 
 ---
 
-## 8. 官方完整 Demo 套件（4 个开箱即用示例）
+## 8. 官方完整 Demo 套件（5 个开箱即用示例）
 
 全部源码位于 [`examples/plugins/`](../examples/plugins/README.md)（打包版位于安装目录 `resources/examples/plugins/`），并均经过真实子进程自动化回归测试：
 
@@ -201,6 +203,7 @@ configSchema: {
 | [`feishu-webhook-forwarder.js`](../examples/plugins/feishu-webhook-forwarder.js) | ESM | 仅实盘 | `onAlert` 全系统告警转发 + `type: 'secret'` 加密保存飞书 Webhook URL + `fetch` 外发 + 每日本地日志 |
 | [`market-auction-pulse.js`](../examples/plugins/market-auction-pulse.js) | ESM | 实盘 + 复盘 | `scope: ['market_total', 'indices']` + `09:25` 竞价信号（`allowAuctionSignals` / `oncePerDay`）+ `select`/`string` 控件 + `calcMa` 副图叠加 + `calcVolumePriceQuadrant` 指数胶囊 |
 | [`lifecycle-schedule-report.cjs`](../examples/plugins/lifecycle-schedule-report.cjs) | CJS | 仅实盘 | CommonJS `module.exports` + `onInit`/`onDayStart`/`onConfigChange`/`onSchedule`/`onDispose` 完整生命周期 + `ctx.state` vs `ctx.store` 跨日隔离 + 定时写入 JSONL 简报 |
+| [`etf-fusion-t-trade.js`](../examples/plugins/etf-fusion-t-trade.js) | ESM | 实盘 + 复盘 | 精确对齐 `fusion-12.28` 互斥做 T（ETF 正 T `#4249` / 反 T `#258665` / 低开修复 `#15470` / 个股 `#4249`）与 `same_freq` 预设 + 消费 `marketTotal.baseline5d` 与 `predictionProfile10d` + 跨日持仓持久化 |
 
 ### 示例 1 节选：自选股分时均价线（VWAP）做T提醒（[`vwap-t-trade.js`](../examples/plugins/vwap-t-trade.js)）
 

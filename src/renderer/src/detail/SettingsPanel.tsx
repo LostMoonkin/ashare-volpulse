@@ -38,7 +38,12 @@ import {
   hasPluginAttentionNeeded,
   hasUnsavedPluginConfigDrafts,
 } from './settings/PluginsSection';
-import { RetentionStatsSection } from './settings/RetentionStatsSection';
+import {
+  RetentionStatsSection,
+  hasUnsavedRetentionDraft,
+  toRetentionDraft,
+  type RetentionPolicyDraft,
+} from './settings/RetentionStatsSection';
 import {
   ThresholdRulesSection,
   hasUnsavedThresholdDraft,
@@ -185,6 +190,14 @@ export function SettingsPanel({
     Record<string, PluginConfigValues>
   >({});
   const [retention, setRetention] = useState<DatabaseRetentionStats | null>(null);
+  const [retentionDraft, setRetentionDraft] = useState<RetentionPolicyDraft | null>(
+    monitorConfig ? toRetentionDraft(monitorConfig.retentionTradingDays) : null
+  );
+  const retentionDraftRef = useRef<RetentionPolicyDraft | null>(retentionDraft);
+  retentionDraftRef.current = retentionDraft;
+  const prevRetentionDaysRef = useRef<number | null | undefined>(
+    monitorConfig?.retentionTradingDays
+  );
 
   const selectSubPage = useCallback(
     (next: SettingsSubPage) => {
@@ -240,6 +253,16 @@ export function SettingsPanel({
     );
     thresholdDraftRef.current = reconciledThreshold;
     setThresholdDraft(reconciledThreshold);
+
+    if (
+      retentionDraftRef.current === null ||
+      prevRetentionDaysRef.current !== effectiveConfig.retentionTradingDays
+    ) {
+      prevRetentionDaysRef.current = effectiveConfig.retentionTradingDays;
+      const nextRetentionDraft = toRetentionDraft(effectiveConfig.retentionTradingDays);
+      retentionDraftRef.current = nextRetentionDraft;
+      setRetentionDraft(nextRetentionDraft);
+    }
   }, [effectiveConfig]);
 
   useEffect(() => {
@@ -421,12 +444,17 @@ export function SettingsPanel({
     customProviderConfig,
     customProviderDraft
   );
+  const retentionDirty = hasUnsavedRetentionDraft(
+    effectiveConfig?.retentionTradingDays,
+    retentionDraft
+  );
   const pluginsDirty = hasUnsavedPluginConfigDrafts(pluginsSnapshot, pluginConfigDrafts);
   const pluginsAttention = hasPluginAttentionNeeded(pluginsSnapshot);
   const navIndicators = resolveSettingsNavIndicators({
     monitorDirty,
     thresholdsDirty,
     customProviderDirty,
+    retentionDirty,
     pluginsDirty,
     pluginsAttention,
     bossKeyConflict: Boolean(bossKeyFeedback?.conflictMessage),
@@ -585,6 +613,20 @@ export function SettingsPanel({
 
               <RetentionStatsSection
                 retention={retention}
+                committedRetentionDays={effectiveConfig?.retentionTradingDays}
+                draft={retentionDraft}
+                saving={savingMonitor}
+                onDraftChange={(next) => {
+                  retentionDraftRef.current = next;
+                  setRetentionDraft(next);
+                }}
+                onSaveRetention={async (days) => {
+                  const next = toRetentionDraft(days);
+                  await applyMonitorPatch({ retentionTradingDays: days });
+                  prevRetentionDaysRef.current = days;
+                  retentionDraftRef.current = next;
+                  setRetentionDraft(next);
+                }}
                 onRefresh={loadStorageAndSecret}
               />
 

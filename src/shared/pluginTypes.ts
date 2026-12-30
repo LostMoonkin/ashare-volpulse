@@ -101,6 +101,22 @@ export interface PluginSymbolView {
   readonly degraded: boolean;
 }
 
+export interface PluginMarketTotalMultiDayBaseline {
+  readonly sampleDays: number;
+  readonly targetDays: number;
+  readonly sampleDates: readonly string[];
+  readonly avgAuctionTurnoverCny: number | null;
+  readonly avgFullDayTurnoverCny: number | null;
+  readonly series: readonly Readonly<PluginMarketTotalBarPoint>[];
+}
+
+export interface PluginMarketTotalPredictionProfile {
+  readonly sampleDays: number;
+  readonly avgFullDayTurnoverCny: number;
+  readonly priorStrength: number;
+  readonly minuteShares: readonly (number | null)[];
+}
+
 export interface PluginMarketTotalView {
   readonly symbol: 'MARKET_TOTAL';
   readonly name: string;
@@ -115,6 +131,8 @@ export interface PluginMarketTotalView {
   readonly metrics: Readonly<PluginEnergyMetricsView> | null;
   readonly todaySeries: readonly Readonly<PluginMarketTotalBarPoint>[];
   readonly prevSeries: readonly Readonly<PluginMarketTotalBarPoint>[];
+  readonly baseline5d?: Readonly<PluginMarketTotalMultiDayBaseline> | null;
+  readonly predictionProfile10d?: Readonly<PluginMarketTotalPredictionProfile> | null;
   readonly degraded: boolean;
 }
 

@@ -8,6 +8,8 @@ import type {
   PluginMarketPhase,
   PluginMarketSummary,
   PluginMarketTotalBarPoint,
+  PluginMarketTotalMultiDayBaseline,
+  PluginMarketTotalPredictionProfile,
   PluginModuleFormat,
   PluginQuoteView,
   PluginSecretsMap,
@@ -42,6 +44,8 @@ export interface WorkerSyncedMarketTotalSeries {
   readonly auctionTurnoverCny: number | null;
   readonly prevAuctionTurnoverCny: number | null;
   readonly prevFullDayTurnoverCny: number | null;
+  readonly baseline5d?: PluginMarketTotalMultiDayBaseline | null;
+  readonly predictionProfile10d?: PluginMarketTotalPredictionProfile | null;
 }
 
 export interface WorkerSyncBarsPayload {
@@ -145,6 +149,10 @@ export interface WorkerReplayDayRequest {
   readonly indices: readonly WorkerReplaySymbolDayData[];
   readonly watchlist: readonly WorkerReplaySymbolDayData[];
   readonly steps: readonly WorkerReplayStepFrameInput[];
+  /** 严格早于 tradeDate 的两市近 5 日同期均值基线（防前视泄露） */
+  readonly marketTotalBaseline5d?: PluginMarketTotalMultiDayBaseline | null;
+  /** 严格早于 tradeDate 的两市近 10 日分时占比预测模板（防前视泄露） */
+  readonly marketTotalPredictionProfile10d?: PluginMarketTotalPredictionProfile | null;
 }
 
 export interface WorkerValidateModuleResponse {

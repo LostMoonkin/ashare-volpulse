@@ -1,3 +1,11 @@
+import {
+  MULTI_DAY_BASELINE_TARGET_DAYS,
+  type MultiDayBaselineResult,
+} from '../core/baselineEngine';
+import {
+  DEFAULT_PREDICTION_PRIOR_STRENGTH,
+  type IntradayPredictionProfile,
+} from '../core/energyEngine';
 import { resolvePrevClose } from '../core/volumePriceQuadrant';
 import { pluginMinuteIndexToLabel } from './pluginHelpers';
 import type {
@@ -5,6 +13,8 @@ import type {
   PluginEnergyMetricsView,
   PluginMarketSummary,
   PluginMarketTotalBarPoint,
+  PluginMarketTotalMultiDayBaseline,
+  PluginMarketTotalPredictionProfile,
   PluginMarketTotalView,
   PluginQuoteView,
   PluginSymbolView,
@@ -101,8 +111,69 @@ export function mapSymbolSnapshotToPluginView(snap: SymbolEnergySnapshot): Plugi
   };
 }
 
+/** 将核心两市多日同期均值基线映射为只读插件 DTO（不足 2 日或空序列返回 null） */
+export function mapMultiDayBaselineToPluginDto(
+  result: MultiDayBaselineResult | null | undefined,
+  targetDays = MULTI_DAY_BASELINE_TARGET_DAYS
+): PluginMarketTotalMultiDayBaseline | null {
+  if (!result || result.sampleDays < 2 || result.bars.length === 0) {
+    return null;
+  }
+  return {
+    sampleDays: result.sampleDays,
+    targetDays,
+    sampleDates: [...result.sampleDates],
+    avgAuctionTurnoverCny:
+      typeof result.auctionTurnover === 'number' && Number.isFinite(result.auctionTurnover)
+        ? result.auctionTurnover
+        : null,
+    avgFullDayTurnoverCny:
+      typeof result.fullDayTurnover === 'number' && Number.isFinite(result.fullDayTurnover)
+        ? result.fullDayTurnover
+        : null,
+    series: result.bars.map((bar) => ({
+      minuteIndex: bar.minuteIndex,
+      cumTurnoverCny: bar.cumTurnover,
+      barTurnoverCny: bar.barTurnover,
+    })),
+  };
+}
+
+/** 将核心两市多日分时占比预测模板映射为只读插件 DTO（不足 2 日或无有效均额返回 null） */
+export function mapPredictionProfileToPluginDto(
+  profile: IntradayPredictionProfile | null | undefined
+): PluginMarketTotalPredictionProfile | null {
+  if (
+    !profile ||
+    profile.sampleDays < 2 ||
+    !Number.isFinite(profile.avgFullDayTurnover) ||
+    profile.avgFullDayTurnover <= 0
+  ) {
+    return null;
+  }
+  const minuteShares: Array<number | null> = new Array(240).fill(null);
+  for (let k = 0; k < 240; k++) {
+    const share = profile.minuteShares.get(k);
+    if (typeof share === 'number' && Number.isFinite(share) && share > 0 && share <= 1) {
+      minuteShares[k] = share;
+    }
+  }
+  return {
+    sampleDays: profile.sampleDays,
+    avgFullDayTurnoverCny: profile.avgFullDayTurnover,
+    priorStrength: DEFAULT_PREDICTION_PRIOR_STRENGTH,
+    minuteShares,
+  };
+}
+
 /** 将内部 MarketTotalState 映射为独立 ABI DTO（剔除 shReference / baselineMeta / degradedReason） */
-export function mapMarketTotalToPluginView(total: MarketTotalState): PluginMarketTotalView {
+export function mapMarketTotalToPluginView(
+  total: MarketTotalState,
+  extras?: {
+    readonly baseline5d?: PluginMarketTotalMultiDayBaseline | null;
+    readonly predictionProfile10d?: PluginMarketTotalPredictionProfile | null;
+  }
+): PluginMarketTotalView {
   return {
     symbol: 'MARKET_TOTAL',
     name: total.name,
@@ -117,6 +188,8 @@ export function mapMarketTotalToPluginView(total: MarketTotalState): PluginMarke
     metrics: total.metrics ? mapMetricsToPluginEnergyMetricsView(total.metrics) : null,
     todaySeries: total.todaySeries.map(mapMarketTotalBarToPluginPoint),
     prevSeries: total.prevSeries.map(mapMarketTotalBarToPluginPoint),
+    baseline5d: extras?.baseline5d ?? null,
+    predictionProfile10d: extras?.predictionProfile10d ?? null,
     degraded: total.degraded,
   };
 }
@@ -261,7 +334,11 @@ export function buildTruncatedReplaySymbolView(
  */
 export function buildTruncatedReplayMarketTotalView(
   total: MarketTotalState,
-  stepIndex: number
+  stepIndex: number,
+  extras?: {
+    readonly baseline5d?: PluginMarketTotalMultiDayBaseline | null;
+    readonly predictionProfile10d?: PluginMarketTotalPredictionProfile | null;
+  }
 ): PluginMarketTotalView {
   const maxMinuteIndex = stepIndex - 1;
   const truncatedTodaySeries =
@@ -285,6 +362,8 @@ export function buildTruncatedReplayMarketTotalView(
     metrics: total.metrics ? mapMetricsToPluginEnergyMetricsView(total.metrics) : null,
     todaySeries: truncatedTodaySeries,
     prevSeries: total.prevSeries.map(mapMarketTotalBarToPluginPoint),
+    baseline5d: extras?.baseline5d ?? null,
+    predictionProfile10d: extras?.predictionProfile10d ?? null,
     degraded: total.degraded,
   };
 }

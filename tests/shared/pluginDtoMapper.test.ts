@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   buildTruncatedReplayMarketTotalView,
   buildTruncatedReplaySymbolView,
+  mapMultiDayBaselineToPluginDto,
+  mapPredictionProfileToPluginDto,
   mapSymbolSnapshotToPluginView,
 } from '../../src/shared/pluginDtoMapper';
 import { createPluginHelpers } from '../../src/shared/pluginHelpers';
@@ -151,5 +153,70 @@ describe('pluginDtoMapper', () => {
     expect(
       buildTruncatedReplayMarketTotalView(marketTotal, 2).todaySeries.map((b) => b.minuteIndex)
     ).toEqual([0, 1]);
+  });
+
+  it('maps 5-day baseline and 10-day prediction profile to frozen-ready plugin DTOs and returns null when samples < 2', () => {
+    expect(mapMultiDayBaselineToPluginDto(null)).toBeNull();
+    expect(
+      mapMultiDayBaselineToPluginDto({
+        sampleDays: 1,
+        sampleDates: ['2026-12-24'],
+        bars: [{ minuteIndex: 0, cumTurnover: 50e8, barTurnover: 50e8 }],
+        auctionTurnover: 10e8,
+        fullDayTurnover: 10000e8,
+      })
+    ).toBeNull();
+
+    const b5 = mapMultiDayBaselineToPluginDto({
+      sampleDays: 3,
+      sampleDates: ['2026-12-22', '2026-12-23', '2026-12-24'],
+      bars: [
+        { minuteIndex: 0, cumTurnover: 50e8, barTurnover: 40e8 },
+        { minuteIndex: 239, cumTurnover: 12000e8, barTurnover: 60e8 },
+      ],
+      auctionTurnover: 10e8,
+      fullDayTurnover: 12000e8,
+    });
+    expect(b5).toEqual({
+      sampleDays: 3,
+      targetDays: 5,
+      sampleDates: ['2026-12-22', '2026-12-23', '2026-12-24'],
+      avgAuctionTurnoverCny: 10e8,
+      avgFullDayTurnoverCny: 12000e8,
+      series: [
+        { minuteIndex: 0, cumTurnoverCny: 50e8, barTurnoverCny: 40e8 },
+        { minuteIndex: 239, cumTurnoverCny: 12000e8, barTurnoverCny: 60e8 },
+      ],
+    });
+
+    expect(mapPredictionProfileToPluginDto(null)).toBeNull();
+    expect(
+      mapPredictionProfileToPluginDto({
+        sampleDays: 1,
+        avgFullDayTurnover: 12000e8,
+        avgAuctionShare: 0.01,
+        minuteShares: new Map([[0, 0.02]]),
+      })
+    ).toBeNull();
+
+    const shares = new Map<number, number>();
+    shares.set(0, 0.01);
+    shares.set(119, 0.55);
+    shares.set(239, 1);
+    const p10 = mapPredictionProfileToPluginDto({
+      sampleDays: 5,
+      avgFullDayTurnover: 15000e8,
+      avgAuctionShare: 0.008,
+      minuteShares: shares,
+    });
+    expect(p10).not.toBeNull();
+    expect(p10!.sampleDays).toBe(5);
+    expect(p10!.avgFullDayTurnoverCny).toBe(15000e8);
+    expect(p10!.priorStrength).toBe(0.12);
+    expect(p10!.minuteShares).toHaveLength(240);
+    expect(p10!.minuteShares[0]).toBe(0.01);
+    expect(p10!.minuteShares[1]).toBeNull();
+    expect(p10!.minuteShares[119]).toBe(0.55);
+    expect(p10!.minuteShares[239]).toBe(1);
   });
 });

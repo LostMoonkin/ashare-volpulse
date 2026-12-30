@@ -523,4 +523,103 @@ export default {
     freshController.dispose();
     freshController2.dispose();
   });
+
+  it('exposes strictly anti-look-ahead marketTotal.baseline5d and predictionProfile10d in REPLAY (excluding replay date and future dates)', async () => {
+    const root = makeTempDir('volpulse-replay-mt-baseline-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+
+    const dates = ['2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26'];
+    db.upsertTradingDays(dates.map((date) => ({ date, isOpen: true })));
+    db.upsertWatchlistItem({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: null,
+    });
+    for (const date of dates) {
+      seedReplayDay(db, date, false);
+    }
+
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+    hostsToDispose.push(host);
+
+    const reportPath = path.join(root, 'baseline-probe.json');
+    const pluginPath = path.join(root, 'mt-baseline-probe.js');
+    fs.writeFileSync(
+      pluginPath,
+      `
+import fs from 'node:fs';
+export default {
+  apiVersion: 1,
+  id: 'test.mt-baseline-probe',
+  name: '大盘基线SDK探针',
+  version: '1.0.0',
+  description: '验证复盘模式大盘5日基线与10日预测模板防前视及深冻结',
+  scope: ['market_total'],
+  supportsReplay: true,
+  evaluate(ctx) {
+    if (ctx.slotIndex === 10) {
+      const b5 = ctx.marketTotal.baseline5d;
+      const p10 = ctx.marketTotal.predictionProfile10d;
+      fs.writeFileSync(${JSON.stringify(reportPath)}, JSON.stringify({
+        hasB5: Boolean(b5),
+        b5SampleDays: b5?.sampleDays ?? null,
+        b5SampleDates: b5?.sampleDates ?? [],
+        b5SeriesLen: b5?.series?.length ?? 0,
+        b5Frozen: Boolean(b5 && Object.isFrozen(b5) && Object.isFrozen(b5.series)),
+        hasP10: Boolean(p10),
+        p10SampleDays: p10?.sampleDays ?? null,
+        p10PriorStrength: p10?.priorStrength ?? null,
+        p10SharesLen: p10?.minuteShares?.length ?? 0,
+        p10LastShare: p10?.minuteShares?.[239] ?? null,
+        p10Frozen: Boolean(p10 && Object.isFrozen(p10) && Object.isFrozen(p10.minuteShares)),
+      }), 'utf8');
+    }
+  }
+};
+`,
+      'utf8'
+    );
+
+    const preview = host.previewImportFile(pluginPath);
+    const committed = await host.commitImport(preview.previewToken);
+    expect(committed.ok).toBe(true);
+
+    const controller = new InteractiveReplayController({
+      database: db,
+      getLiveMonitorConfig: () => ({ ...DEFAULT_MONITOR_CONFIG }),
+      pluginHost: host,
+    });
+
+    // 回放 2026-11-25：应仅包含 11-20、11-23、11-24（3 日），绝不包含 11-25 或 11-26
+    await controller.loadDate('2026-11-25');
+    expect(fs.existsSync(reportPath)).toBe(true);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    expect(report.hasB5).toBe(true);
+    expect(report.b5SampleDays).toBe(3);
+    expect(report.b5SampleDates).toEqual(['2026-11-24', '2026-11-23', '2026-11-20']);
+    expect(report.b5SeriesLen).toBe(240);
+    expect(report.b5Frozen).toBe(true);
+    expect(report.hasP10).toBe(true);
+    expect(report.p10SampleDays).toBe(3);
+    expect(report.p10PriorStrength).toBe(0.12);
+    expect(report.p10SharesLen).toBe(240);
+    expect(report.p10LastShare).toBeCloseTo(1, 6);
+    expect(report.p10Frozen).toBe(true);
+
+    controller.dispose();
+  });
 });

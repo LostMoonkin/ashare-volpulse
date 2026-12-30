@@ -4,7 +4,6 @@ import { getShanghaiParts } from '../core/tradingClock';
 import {
   APP_USER_MODEL_ID,
   DATABASE_FILENAME,
-  DEFAULT_RETENTION_TRADING_DAYS,
   ENCRYPTED_CUSTOM_PROVIDER_TOKEN_FILENAME,
   ENCRYPTED_KEY_FILENAME,
   ENCRYPTED_PLUGIN_SECRETS_FILENAME,
@@ -106,9 +105,12 @@ async function initServices(): Promise<void> {
 
   const database = new AppDatabase(dbPath);
   runtime.database = database;
-  if (!replayCliOptions) {
+  runtime.monitorSettingsStore = new MonitorSettingsStore(database);
+  const initialMonitorConfig = runtime.monitorSettingsStore.load();
+
+  if (!replayCliOptions && initialMonitorConfig.retentionTradingDays !== null) {
     const todayShanghai = getShanghaiParts(Date.now()).dateStr;
-    database.pruneOlderThanTradingDays(DEFAULT_RETENTION_TRADING_DAYS, todayShanghai);
+    database.pruneOlderThanTradingDays(initialMonitorConfig.retentionTradingDays, todayShanghai);
   }
 
   const secretStore = new SecretStore({
@@ -150,9 +152,6 @@ async function initServices(): Promise<void> {
 
   runtime.settingsStore = new ShellSettingsStore(database);
   runtime.shellSettings = runtime.settingsStore.load();
-
-  runtime.monitorSettingsStore = new MonitorSettingsStore(database);
-  const initialMonitorConfig = runtime.monitorSettingsStore.load();
 
   runtime.watchlistService = new WatchlistService(database);
 
@@ -355,6 +354,7 @@ async function initServices(): Promise<void> {
       initialCustomProviderConfig,
       configuredIntervalSec: initialMonitorConfig.pollingIntervalSec,
       baselineMode: initialMonitorConfig.baselineMode,
+      retentionTradingDays: initialMonitorConfig.retentionTradingDays,
       enabledCoreIndices: initialMonitorConfig.enabledCoreIndices,
       enabledOptionalIndices: initialMonitorConfig.enabledOptionalIndices,
       energyConfig,

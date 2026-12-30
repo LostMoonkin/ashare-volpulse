@@ -552,6 +552,8 @@ export interface MonitorConfig {
   enabledCoreIndices: CoreIndexSymbol[];
   /** 设置中开启展示的可选扩展指数（上证50 / 沪深300 / 中证1000 / 科创50），默认为空（全部关闭） */
   enabledOptionalIndices: OptionalIndexSymbol[];
+  /** 本地 SQLite 滚动保留的开市交易日数（默认 30，支持自定义 5–3650，null 表示无限保留不自动清理） */
+  retentionTradingDays: number | null;
   /** 两市总成交额里程碑与全天预测阈值提醒规则（不纳入复盘回放参数） */
   marketThresholds?: MarketThresholdRules;
   /** 受管核心/可选扩展指数的价格与涨跌幅阈值提醒规则（不纳入复盘回放参数） */

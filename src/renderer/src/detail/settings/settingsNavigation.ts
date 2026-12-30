@@ -45,6 +45,7 @@ export function resolveSettingsNavIndicators(input: {
   monitorDirty: boolean;
   thresholdsDirty: boolean;
   customProviderDirty?: boolean;
+  retentionDirty?: boolean;
   pluginsDirty?: boolean;
   pluginsAttention?: boolean;
   bossKeyConflict: boolean;
@@ -67,9 +68,11 @@ export function resolveSettingsNavIndicators(input: {
         : null,
     system: input.customProviderDirty
       ? { tone: 'warn', label: '自定义数据源有未保存草稿' }
-      : input.hasUpdate
-        ? { tone: 'accent', label: '发现可用新版本' }
-        : null,
+      : input.retentionDirty
+        ? { tone: 'warn', label: '行情留存设置有未保存草稿' }
+        : input.hasUpdate
+          ? { tone: 'accent', label: '发现可用新版本' }
+          : null,
   };
 }
 
