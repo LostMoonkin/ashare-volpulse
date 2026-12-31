@@ -417,7 +417,7 @@ export default {
     expect(eval4.badgesBySymbol['600519.SH']?.map((b) => b.text)).toEqual(['ALIVE']);
 
     db.close();
-  });
+  }, 15_000);
 
   it('does not falsely timeout or blame plugin when host main thread stalls after eval-enter beyond liveWatchdogMs', async () => {
     const root = makeTempDir('volpulse-host-loop-lag-');

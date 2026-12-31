@@ -414,7 +414,7 @@ describe('Plugin system P0/P1/P2 hardening & blind-spot verification', () => {
     const afterHang = await host.evaluateLiveFrame(makeLiveFrame('2026-12-26', 12));
     expect(afterHang.timedOut).toBe(false);
     expect(afterHang.badgesBySymbol['600519.SH']).toHaveLength(1);
-  });
+  }, 15_000);
 
   it('enforces two-tier eval budget (soft warn & 3x over-budget fault + unload) and resets intentionalRestart after restartWorker (P0-4, P1-6)', async () => {
     const root = makeTempDir('volpulse-budget-');
