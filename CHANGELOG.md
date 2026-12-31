@@ -2,6 +2,31 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **多源更新镜像与 Windows 轻量增量更新**：
+  - **多源下载与低速熔断切源**：新增基于 Cloudflare Workers 的专属单仓库备用镜像作为额外更新通道，支持多下载源自动故障转移、单次连接超时快速切换与低速熔断（持续低于阈值自动切源续传），遇限流或不可用时无缝回退 GitHub 官方源。
+  - **Windows `app.asar` 级增量更新与 20 秒健康自愈回滚**：打包流水线自动计算 Electron 运行时指纹（`runtime-meta.json`）、生成统一更新清单 `latest.json` 与仅包含核心应用资源的轻量增量包（`-win-x64-app.zip`）；客户端在运行时指纹匹配时优先走轻量增量更新，退出前先做预解压校验，替换时在同卷原子切换并在启动后执行 20 秒健康检查，启动异常自动回滚旧版且绝不触碰 SQLite 与用户配置。
+  - **更新源偏好与强制全量控制**：设置页「应用更新」与更新提示条新增更新源偏好切换（自动优选 / 镜像优先 / GitHub 直连）、增量/全量模式展示与「强制全量更新」兜底入口。
+- **可配置本地行情留存策略**：
+  - 在「设置 → 数据与系统」新增本地历史行情保存天数设置，支持快捷档位（`30 / 60 / 120 / 250` 交易日）、自定义 `5–3650` 个交易日及**无限保留**（跳过启动与盘后自动滚动清理）；改短保留天数不在保存瞬间删除历史数据，防止误操作丢数。
+- **插件 SDK 扩展与官方 ETF 融合做 T 策略插件**：
+  - 向下兼容 `apiVersion: 1`，在 `ctx.marketTotal` 新增只读 `baseline5d`（两市近 5 日同期均值基线）与 `predictionProfile10d`（两市近 10 日分时占比预测模板），复盘回放严格排除当日及未来日期防止前视泄露。
+  - 新增官方开箱单文件策略插件 [`examples/plugins/etf-fusion-t-trade.js`](examples/plugins/etf-fusion-t-trade.js)，实现 ETF 正 T / 反 T / 低开修复与个股做 T 融合策略，支持实盘跨日持仓持久化与单日复盘验证。
+
+### Fixed
+- **插件实盘看门狗防误杀与连续 3 次熔断加固**：修复主进程偶发事件循环卡顿超过看门狗阈值时，因 `timers` 阶段先于 IPC 消费导致的误归因与单次永久 `FAULTED` 问题；将默认实盘看门狗阈值从 `500ms` 放宽至 `2000ms`，引入主线程延迟感知与两段式 I/O 排空宽限，并将实盘看门狗熔断门槛改为连续 `3` 次超时（偶发超时重启后下一帧成功自动清零故障计数；生命周期钩子保持单次超时熔断）。
+- **插件进程退出与空闲回收竞态修复**：修复应用退出关闭 SQLite 时插件子进程退出回调访问已关闭数据库引发的 `database is not open` 异常；卸载最后一个活跃插件后自动优雅回收空闲常驻子进程，恢复零开销懒启动态。
+
+### 升级与回退说明
+- **升级（从 `v0.4.0` 及更早版本升级）**：支持平滑无损原地升级，完整保留历史分时、告警记录、自选股、已安装插件及加密凭据。从 `v0.4.0` 升级至 `v0.5.0` 仍使用旧版全量安装包；升级到 `v0.5.0` 之后，后续在运行时指纹一致的版本迭代将自动启用 Windows 轻量增量更新与多源镜像切换。
+- **回退至 `v0.4.0`**：本版本未引入破坏性 SQLite 表结构变更，可直接原地换回 `v0.4.0`（自定义保留天数配置在旧版中将被忽略并回退默认 30 个交易日；依赖新版 `baseline5d` / `predictionProfile10d` 字段的插件需降级处理）。
+
+### Docs & Specs
+- 新增更新镜像部署与实测运维指南 [`docs/UPDATE_HOSTING.md`](docs/UPDATE_HOSTING.md)。
+- 新增规格与实施计划 [`docs/specs/updater-cloudflare-incremental.md`](docs/specs/updater-cloudflare-incremental.md)、[`docs/specs/updater-cloudflare-incremental-plan.md`](docs/specs/updater-cloudflare-incremental-plan.md) 与 [`docs/specs/retention-baseline-sdk-fusion-plugin.md`](docs/specs/retention-baseline-sdk-fusion-plugin.md)，同步更新 [`docs/PLUGIN_GUIDE.md`](docs/PLUGIN_GUIDE.md) 与 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
