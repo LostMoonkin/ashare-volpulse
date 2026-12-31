@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+import { rawFs, resolveRawFs } from '../../src/main/updater/rawFs';
+import { computeFileSha256 } from '../../src/main/updater/resumableDownloader';
 import {
   buildWindowsIncrementalExtractScript,
   buildWindowsIncrementalSwapCommand,
@@ -389,5 +391,26 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     expect(marker.version).toBe('0.5.1');
     expect(marker.pid).toBe(9999);
     expect(marker.readyAt).toBeGreaterThan(0);
+  });
+
+  it('uses rawFs (original-fs in Electron, node:fs fallback in Node) for staging validation and asar hashing', async () => {
+    const resolved = resolveRawFs();
+    expect(typeof resolved.lstatSync).toBe('function');
+    expect(typeof resolved.statSync).toBe('function');
+    expect(typeof resolved.createReadStream).toBe('function');
+    expect(typeof resolved.rmSync).toBe('function');
+    expect(rawFs).toBe(resolved);
+
+    const dir = createTempDir();
+    const asarFile = path.join(dir, 'resources', 'app.asar');
+    fs.mkdirSync(path.dirname(asarFile), { recursive: true });
+    const bytes = Buffer.from('FAKE_ASAR_BINARY_CONTENT');
+    fs.writeFileSync(asarFile, bytes);
+
+    const expectedSha = crypto.createHash('sha256').update(bytes).digest('hex');
+    const actualSha = await computeFileSha256(asarFile);
+    expect(actualSha).toBe(expectedSha);
+    expect(rawFs.lstatSync(asarFile).isFile()).toBe(true);
+    expect(rawFs.lstatSync(asarFile).isDirectory()).toBe(false);
   });
 });

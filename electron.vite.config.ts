@@ -33,7 +33,7 @@ export default defineConfig({
           index: resolve('src/main/index.ts'),
           pluginWorker: resolve('src/main/plugins/workerEntry.ts'),
         },
-        external: ['node:sqlite'],
+        external: ['node:sqlite', 'original-fs'],
       },
     },
   },

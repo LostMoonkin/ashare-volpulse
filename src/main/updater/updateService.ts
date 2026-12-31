@@ -33,6 +33,7 @@ import {
   parseUpdateManifest,
   type UpdateManifestPayload,
 } from './manifestParser';
+import { rawFs } from './rawFs';
 import { compareSemver, isNewerVersion, parseSemver, resolvePlatformStrategy } from './releaseUtils';
 import {
   ResumableDownloadTask,
@@ -1213,8 +1214,8 @@ export class UpdateService {
       this.cleanupCachedAssetFiles(release.version, release.asset.name);
     }
     try {
-      if (fs.existsSync(stagingDir)) {
-        fs.rmSync(stagingDir, { recursive: true, force: true });
+      if (rawFs.existsSync(stagingDir)) {
+        rawFs.rmSync(stagingDir, { recursive: true, force: true });
       }
     } catch {
       // ignore
@@ -1382,16 +1383,16 @@ export class UpdateService {
 
   private cleanupStaleVersionDirs(keepVersion: string | null): void {
     try {
-      if (!fs.existsSync(this.updatesRootDir)) return;
+      if (!rawFs.existsSync(this.updatesRootDir)) return;
       const keepName = keepVersion ? sanitizeVersionDirName(keepVersion) : null;
       const currentPidSuffix = `-${this.opts.pid}`;
-      for (const entry of fs.readdirSync(this.updatesRootDir, { withFileTypes: true })) {
+      for (const entry of rawFs.readdirSync(this.updatesRootDir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         if (keepName && entry.name === keepName) continue;
         if (entry.name.startsWith('backup-') && entry.name.endsWith(currentPidSuffix)) {
           continue;
         }
-        fs.rmSync(path.join(this.updatesRootDir, entry.name), { recursive: true, force: true });
+        rawFs.rmSync(path.join(this.updatesRootDir, entry.name), { recursive: true, force: true });
       }
     } catch {
       // 缓存清理失败不阻断更新检查

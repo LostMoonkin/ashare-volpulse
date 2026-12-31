@@ -7,6 +7,7 @@ import {
   LOW_SPEED_WINDOW_MS,
   MIRROR_CONNECT_TIMEOUT_MS,
 } from '../../shared/constants';
+import { rawFs } from './rawFs';
 import type {
   UpdateDownloadProgress,
   UpdateMirrorCandidate,
@@ -164,11 +165,11 @@ export function writeDownloadMeta(metaPath: string, meta: DownloadStateMeta): vo
   fs.renameSync(tmpPath, metaPath);
 }
 
-/** 计算文件 SHA-256（流式处理，避免大文件占内存） */
+/** 计算文件 SHA-256（流式处理，使用 rawFs 避免 Electron 将 .asar 文件误判为目录） */
 export async function computeFileSha256(filePath: string): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
+    const stream = rawFs.createReadStream(filePath);
     stream.on('data', (chunk) => hash.update(chunk));
     stream.on('error', reject);
     stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));

@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -12,6 +11,7 @@ import {
   UPDATE_STARTUP_HEALTH_FILENAME,
   WINDOWS_INCREMENTAL_WHITELIST_TARGETS,
 } from '../../shared/constants';
+import { rawFs as fs } from './rawFs';
 import { computeFileSha256 } from './resumableDownloader';
 
 const execFileAsync = promisify(execFile);
