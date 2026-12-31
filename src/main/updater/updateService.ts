@@ -44,13 +44,14 @@ import {
 } from './resumableDownloader';
 import { readLocalRuntimeMeta, resolveUpdateDeliverySelection } from './runtimeMeta';
 import {
-  buildWindowsIncrementalSwapCommand,
-  buildWindowsSwapCommand,
+  buildWindowsIncrementalSwapScript,
+  buildWindowsSwapScript,
   checkWindowsInstallEligibility,
   extractAndValidateWindowsIncrementalZip,
   extractWindowsZipToStaging,
   validateWindowsIncrementalStagingDir,
   validateWindowsStagingDir,
+  writeAndBuildWindowsDetachedPsLauncherCommand,
   type DetachedSpawnCommand,
 } from './windowsUpdater';
 
@@ -118,25 +119,58 @@ const DEFAULT_STARTUP_DELAY_MS = 4000;
 const MAC_DMG_GUIDANCE =
   '已打开安装包 (.dmg)，请将「A股能量看板」拖入「应用程序 (Applications)」文件夹完成覆盖替换，然后重新启动应用。';
 
+/**
+ * 执行短生命周期 Windows Start-Process 启动器，由其拉起真正独立脱离的 PowerShell 更新进程：
+ * - 不对 powershell.exe 传入 detached: true，避免 libuv 附带 DETACHED_PROCESS 导致 Windows PowerShell 5.1
+ *   ConsoleHost 在无控制台宿主下静默以退出码 0 夭折；
+ * - 等待外层 Start-Process 启动器以退出码 0 返回后才继续退出主进程；若启动失败直接把 stderr 抛给 UI。
+ */
 function defaultSpawnDetached(cmd: DetachedSpawnCommand): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const child = spawn(cmd.command, cmd.args, {
-      detached: true,
-      stdio: 'ignore',
+      detached: false,
+      stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: true,
     });
-    const onError = (err: Error) => {
-      child.removeListener('spawn', onSpawn);
-      reject(err);
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderr.length < 2000) {
+        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      }
+    });
+
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
     };
-    const onSpawn = () => {
-      child.removeListener('error', onError);
-      child.on('error', () => {});
-      child.unref();
-      resolve();
-    };
-    child.once('error', onError);
-    child.once('spawn', onSpawn);
+
+    const timeoutTimer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // 忽略超时终止异常
+      }
+      finish(new Error('启动更新脚本进程超时（> 15s）'));
+    }, 15_000);
+
+    child.once('error', (err) => finish(err));
+    child.once('exit', (code) => {
+      if (code === 0) {
+        finish();
+      } else {
+        const detail = stderr.trim().slice(0, 300);
+        finish(
+          new Error(`启动更新脚本失败（退出码 ${String(code)}${detail ? `：${detail}` : ''}）`)
+        );
+      }
+    });
   });
 }
 
@@ -1015,7 +1049,8 @@ export class UpdateService {
           );
         }
 
-        swapCmd = buildWindowsIncrementalSwapCommand({
+        const scriptPath = path.join(this.updatesRootDir, `apply-update-${this.opts.pid}.ps1`);
+        const swapScript = buildWindowsIncrementalSwapScript({
           pid: this.opts.pid,
           installDir: eligibility.installDir,
           stagingPayloadDir: stagingDir,
@@ -1026,6 +1061,7 @@ export class UpdateService {
           healthMarkerPath: this.healthMarkerPath,
           targetVersion: release.version,
         });
+        swapCmd = writeAndBuildWindowsDetachedPsLauncherCommand(swapScript, scriptPath);
       } else {
         const extractFn = this.opts.extractZip ?? extractWindowsZipToStaging;
         await extractFn(filePath, stagingDir);
@@ -1039,7 +1075,8 @@ export class UpdateService {
           return this.getState();
         }
 
-        swapCmd = buildWindowsSwapCommand({
+        const scriptPath = path.join(this.updatesRootDir, `apply-update-${this.opts.pid}.ps1`);
+        const swapScript = buildWindowsSwapScript({
           pid: this.opts.pid,
           installDir: eligibility.installDir,
           stagingPayloadDir: validation.payloadDir,
@@ -1049,6 +1086,7 @@ export class UpdateService {
           errorReportPath: this.lastErrorPath,
           targetVersion: release.version,
         });
+        swapCmd = writeAndBuildWindowsDetachedPsLauncherCommand(swapScript, scriptPath);
       }
 
       const spawnFn = this.opts.spawnDetached ?? defaultSpawnDetached;
@@ -1387,6 +1425,12 @@ export class UpdateService {
       const keepName = keepVersion ? sanitizeVersionDirName(keepVersion) : null;
       const currentPidSuffix = `-${this.opts.pid}`;
       for (const entry of rawFs.readdirSync(this.updatesRootDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.startsWith('apply-update-') && entry.name.endsWith('.ps1')) {
+          if (entry.name !== `apply-update-${this.opts.pid}.ps1`) {
+            rawFs.rmSync(path.join(this.updatesRootDir, entry.name), { force: true });
+          }
+          continue;
+        }
         if (!entry.isDirectory()) continue;
         if (keepName && entry.name === keepName) continue;
         if (entry.name.startsWith('backup-') && entry.name.endsWith(currentPidSuffix)) {

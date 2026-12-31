@@ -1164,6 +1164,61 @@ export function buildWindowsIncrementalSwapCommand(
 }
 
 /**
+ * 将完整 Windows 更新替换脚本以 UTF-8 BOM 写入独立 `.ps1` 文件（执行结束自动自清理），
+ * 并返回一个极短的 `Start-Process -WindowStyle Hidden` 启动器命令：
+ * - 避免 Node.js `spawn(..., { detached: true })` 附带 `DETACHED_PROCESS` 导致 Windows PowerShell 5.1
+ *   ConsoleHost 在无控制台宿主下静默以退出码 0 夭折；
+ * - 彻底消除长脚本 `-EncodedCommand` 撞击 Windows `CreateProcess` 32,767 字符命令行长度上限的风险。
+ */
+export function writeAndBuildWindowsDetachedPsLauncherCommand(
+  scriptBody: string,
+  scriptPath: string
+): DetachedSpawnCommand {
+  const diskScriptPath = path.resolve(scriptPath);
+  const psScriptArgPath =
+    process.platform === 'win32' ? path.win32.resolve(scriptPath) : diskScriptPath;
+  if (/["\0\r\n]/.test(psScriptArgPath)) {
+    throw new Error(`非法更新脚本路径：${psScriptArgPath}`);
+  }
+
+  fs.mkdirSync(path.dirname(diskScriptPath), { recursive: true });
+  const selfCleaningScript = [
+    '$__volpulseSelfScriptPath = $PSCommandPath',
+    'try {',
+    scriptBody,
+    '} finally {',
+    '  if ($__volpulseSelfScriptPath) {',
+    '    Remove-Item -LiteralPath $__volpulseSelfScriptPath -Force -ErrorAction SilentlyContinue',
+    '  }',
+    '}',
+  ].join('\r\n');
+  // 必须带 UTF-8 BOM，确保 Windows PowerShell 5.1 按 UTF-8 解析中文路径与日志文案
+  fs.writeFileSync(diskScriptPath, `\uFEFF${selfCleaningScript}`, 'utf8');
+
+  const psExe = resolveWindowsPowerShellExe();
+  const launcherScript = [
+    "$ErrorActionPreference = 'Stop'",
+    `$psExe = '${escapePsSingleQuote(psExe)}'`,
+    `$scriptPath = '${escapePsSingleQuote(psScriptArgPath)}'`,
+    '$argStr = \'-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "\' + $scriptPath + \'"\'',
+    'Start-Process -FilePath $psExe -ArgumentList $argStr -WindowStyle Hidden',
+  ].join('\n');
+  const encoded = Buffer.from(launcherScript, 'utf16le').toString('base64');
+
+  return {
+    command: psExe,
+    args: [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-EncodedCommand',
+      encoded,
+    ],
+  };
+}
+
+/**
  * 主进程核心启动就绪后原子写入启动健康标记，供 Windows 增量更新脚本 20 秒健康检查确认。
  */
 export function writeUpdateStartupHealthMarker(params: {

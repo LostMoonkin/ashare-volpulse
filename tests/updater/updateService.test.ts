@@ -687,9 +687,20 @@ describe('UpdateService end-to-end state machine, mirror failover & delivery sel
     expect(applied.phase).toBe('installing');
     expect(spawnDetached).toHaveBeenCalledTimes(1);
     const cmdArgs = spawnDetached.mock.calls[0][0].args as string[];
-    const decodedScript = Buffer.from(cmdArgs[cmdArgs.length - 1], 'base64').toString('utf16le');
-    expect(decodedScript).toContain('startup-health.json');
-    expect(decodedScript).toContain('Restore-WhitelistFromRollback');
+    const encodedLauncher = cmdArgs[cmdArgs.length - 1];
+    // 短 Start-Process 启动器远小于 Windows CreateProcess 32KB 命令行上限
+    expect(encodedLauncher.length).toBeLessThan(2000);
+    const decodedLauncher = Buffer.from(encodedLauncher, 'base64').toString('utf16le');
+    expect(decodedLauncher).toContain('Start-Process');
+    expect(decodedLauncher).toContain('apply-update-');
+    const pathMatch = /\$scriptPath = '([^']+)'/.exec(decodedLauncher);
+    expect(pathMatch).not.toBeNull();
+    const scriptFilePath = pathMatch![1].replace(/''/g, "'");
+    expect(fs.existsSync(scriptFilePath)).toBe(true);
+    const diskScript = fs.readFileSync(scriptFilePath, 'utf8');
+    expect(diskScript.startsWith('\uFEFF')).toBe(true);
+    expect(diskScript).toContain('startup-health.json');
+    expect(diskScript).toContain('Restore-WhitelistFromRollback');
     await vi.waitFor(() => expect(requestQuit).toHaveBeenCalledTimes(1), {
       timeout: 2000,
       interval: 20,
