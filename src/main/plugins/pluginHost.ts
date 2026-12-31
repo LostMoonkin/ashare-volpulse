@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import {
   PLUGIN_EVAL_BUDGET_MS,
   PLUGIN_EVAL_SOFT_WARN_MS,
@@ -6,6 +7,9 @@ import {
   PLUGIN_MAX_CRASH_RESTARTS,
   PLUGIN_MAX_LOGS_PER_PLUGIN,
   PLUGIN_REPLAY_BATCH_WATCHDOG_MS,
+  PLUGIN_WATCHDOG_HOST_LAG_THRESHOLD_MS,
+  PLUGIN_WATCHDOG_IO_GRACE_MS,
+  PLUGIN_WATCHDOG_MAX_LAG_GRACE_MS,
 } from '../../shared/constants';
 import {
   extractSecretFieldKeys,
@@ -62,6 +66,7 @@ export interface PluginHostOptions {
   readonly liveWatchdogMs?: number;
   readonly lifecycleWatchdogMs?: number;
   readonly replayWatchdogMs?: number;
+  readonly watchdogIoGraceMs?: number;
   readonly evalSoftWarnMs?: number;
   readonly evalBudgetMs?: number;
   readonly maxConsecutiveFaults?: number;
@@ -94,7 +99,7 @@ interface PluginRuntimeState {
 interface PendingRpc {
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout> | null;
+  cancelTimers: () => void;
   kind: 'generic' | 'live' | 'lifecycle';
   expectedSeq?: number;
 }
@@ -119,6 +124,7 @@ export class PluginHost {
   private readonly liveWatchdogMs: number;
   private readonly lifecycleWatchdogMs: number;
   private readonly replayWatchdogMs: number;
+  private readonly watchdogIoGraceMs: number;
   private readonly evalSoftWarnMs: number;
   private readonly evalBudgetMs: number;
   private readonly maxConsecutiveFaults: number;
@@ -163,6 +169,7 @@ export class PluginHost {
     this.liveWatchdogMs = options.liveWatchdogMs ?? PLUGIN_LIVE_FRAME_WATCHDOG_MS;
     this.lifecycleWatchdogMs = options.lifecycleWatchdogMs ?? 8000;
     this.replayWatchdogMs = options.replayWatchdogMs ?? PLUGIN_REPLAY_BATCH_WATCHDOG_MS;
+    this.watchdogIoGraceMs = options.watchdogIoGraceMs ?? PLUGIN_WATCHDOG_IO_GRACE_MS;
     this.evalSoftWarnMs = options.evalSoftWarnMs ?? PLUGIN_EVAL_SOFT_WARN_MS;
     this.evalBudgetMs = options.evalBudgetMs ?? PLUGIN_EVAL_BUDGET_MS;
     this.maxConsecutiveFaults = options.maxConsecutiveFaults ?? PLUGIN_MAX_CONSECUTIVE_FAULTS;
@@ -515,7 +522,7 @@ export class PluginHost {
           const pending = this.pendingRpcs.get(msg.reqId);
           if (!pending) return;
           this.pendingRpcs.delete(msg.reqId);
-          if (pending.timer !== null) clearTimeout(pending.timer);
+          pending.cancelTimers();
           if (msg.ok) {
             pending.resolve(msg.data);
           } else {
@@ -559,7 +566,7 @@ export class PluginHost {
     // 拒绝所有挂起中的 RPC
     for (const [reqId, pending] of this.pendingRpcs.entries()) {
       this.pendingRpcs.delete(reqId);
-      if (pending.timer !== null) clearTimeout(pending.timer);
+      pending.cancelTimers();
       pending.reject(new Error(`插件子进程已退出（code=${String(code)}）`));
     }
 
@@ -615,6 +622,79 @@ export class PluginHost {
     this.emitStateChanged();
   }
 
+  /**
+   * 调度带「I/O 排空宽限 + 主线程事件循环卡顿感知」的两段式看门狗计时器：
+   * 1. 主定时器到期时不立刻强杀（Node/Electron 事件循环中 timers 阶段先于 IPC poll 阶段执行，
+   *    若主线程刚同步阻塞，已抵达 IPC 管道的 eval-leave / response 尚未被消费）；
+   * 2. 先进入宽限窗口（若检测到主线程 timer 明显漂移，则按漂移量有界延长宽限），
+   *    再经 setImmediate 落在当轮 poll 之后做最终确认，确保已就绪 IPC 消息先被消费。
+   */
+  private scheduleWatchdogTimer(
+    timeoutMs: number,
+    onConfirmedTimeout: (hostLagMs: number) => void
+  ): () => void {
+    let cancelled = false;
+    let primaryTimer: ReturnType<typeof setTimeout> | null = null;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    let drainImmediate: ReturnType<typeof setImmediate> | null = null;
+
+    const cancel = (): void => {
+      cancelled = true;
+      if (primaryTimer !== null) {
+        clearTimeout(primaryTimer);
+        primaryTimer = null;
+      }
+      if (graceTimer !== null) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (drainImmediate !== null) {
+        clearImmediate(drainImmediate);
+        drainImmediate = null;
+      }
+    };
+
+    const expectedPrimaryFireAt = performance.now() + timeoutMs;
+    primaryTimer = setTimeout(() => {
+      primaryTimer = null;
+      if (cancelled) return;
+
+      const primaryLagMs = Math.max(0, performance.now() - expectedPrimaryFireAt);
+      const baseGraceMs = Math.min(
+        this.watchdogIoGraceMs,
+        Math.max(15, Math.floor(timeoutMs * 0.25))
+      );
+      const graceMs =
+        primaryLagMs >= PLUGIN_WATCHDOG_HOST_LAG_THRESHOLD_MS
+          ? Math.min(
+              timeoutMs,
+              Math.max(
+                baseGraceMs,
+                Math.min(Math.round(primaryLagMs), PLUGIN_WATCHDOG_MAX_LAG_GRACE_MS)
+              )
+            )
+          : baseGraceMs;
+
+      const expectedGraceFireAt = performance.now() + graceMs;
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (cancelled) return;
+
+        const graceLagMs = Math.max(0, performance.now() - expectedGraceFireAt);
+        const totalHostLagMs = primaryLagMs + graceLagMs;
+
+        // setImmediate 位于 libuv check 阶段，严格在当前轮 poll（IPC 读入）之后执行
+        drainImmediate = setImmediate(() => {
+          drainImmediate = null;
+          if (cancelled) return;
+          onConfirmedTimeout(totalHostLagMs);
+        });
+      }, graceMs);
+    }, timeoutMs);
+
+    return cancel;
+  }
+
   private sendRpc<T>(
     messageFactory: (reqId: number) => HostToWorkerMessage,
     timeoutMs: number,
@@ -629,21 +709,29 @@ export class PluginHost {
     const traceSeq = expectedSeq ?? (kind === 'lifecycle' ? reqId : undefined);
 
     return new Promise<T>((resolve, reject) => {
-      const timer =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              this.pendingRpcs.delete(reqId);
-              if (kind === 'live' || kind === 'lifecycle') {
-                this.triggerWatchdogKill(kind, timeoutMs, traceSeq);
-              }
-              reject(new Error(`插件子进程 ${kind} 看门狗超时（> ${timeoutMs}ms）`));
-            }, timeoutMs)
-          : null;
+      let cancelTimers = (): void => {};
+      if (timeoutMs > 0) {
+        if (kind === 'live' || kind === 'lifecycle') {
+          cancelTimers = this.scheduleWatchdogTimer(timeoutMs, (hostLagMs) => {
+            if (!this.pendingRpcs.has(reqId)) return;
+            this.pendingRpcs.delete(reqId);
+            this.triggerWatchdogKill(kind, timeoutMs, traceSeq, hostLagMs);
+            reject(new Error(`插件子进程 ${kind} 看门狗超时（> ${timeoutMs}ms）`));
+          });
+        } else {
+          const timer = setTimeout(() => {
+            if (!this.pendingRpcs.has(reqId)) return;
+            this.pendingRpcs.delete(reqId);
+            reject(new Error(`插件子进程 ${kind} 看门狗超时（> ${timeoutMs}ms）`));
+          }, timeoutMs);
+          cancelTimers = () => clearTimeout(timer);
+        }
+      }
 
       this.pendingRpcs.set(reqId, {
         resolve: (data) => resolve(data as T),
         reject,
-        timer,
+        cancelTimers,
         kind,
         expectedSeq: traceSeq,
       });
@@ -655,7 +743,8 @@ export class PluginHost {
   private triggerWatchdogKill(
     kind: 'live' | 'lifecycle',
     timeoutMs: number,
-    expectedSeq?: number
+    expectedSeq?: number,
+    hostLagMs = 0
   ): void {
     const trace = this.lastEntered;
     const culpritId =
@@ -667,11 +756,28 @@ export class PluginHost {
 
     if (culpritId) {
       const rt = this.getOrCreateRuntime(culpritId);
-      rt.status = 'FAULTED';
-      rt.consecutiveFaults = this.maxConsecutiveFaults;
       const label = kind === 'live' ? '实盘评估' : '生命周期钩子';
-      rt.lastError = `插件${label}超时触发看门狗熔断（> ${timeoutMs}ms），已跳过加载`;
-      this.appendHostLog(culpritId, 'error', rt.lastError, 'LIVE');
+      const lagHint =
+        hostLagMs >= PLUGIN_WATCHDOG_HOST_LAG_THRESHOLD_MS
+          ? `（期间宿主主线程延迟约 ${Math.round(hostLagMs)}ms）`
+          : '';
+
+      if (kind === 'lifecycle') {
+        rt.status = 'FAULTED';
+        rt.consecutiveFaults = this.maxConsecutiveFaults;
+        rt.lastError = `插件${label}超时触发看门狗熔断（> ${timeoutMs}ms）${lagHint}，已跳过加载`;
+        this.appendHostLog(culpritId, 'error', rt.lastError, 'LIVE');
+      } else {
+        rt.consecutiveFaults += 1;
+        if (rt.consecutiveFaults >= this.maxConsecutiveFaults) {
+          rt.status = 'FAULTED';
+          rt.lastError = `插件${label}连续 ${rt.consecutiveFaults} 次超时触发看门狗熔断（> ${timeoutMs}ms）${lagHint}，已跳过加载`;
+          this.appendHostLog(culpritId, 'error', rt.lastError, 'LIVE');
+        } else {
+          rt.lastError = `插件${label}超时触发看门狗重启（> ${timeoutMs}ms，连续第 ${rt.consecutiveFaults}/${this.maxConsecutiveFaults} 次）${lagHint}`;
+          this.appendHostLog(culpritId, 'warn', rt.lastError, 'LIVE');
+        }
+      }
     }
 
     this.killingForWatchdog = true;
@@ -789,7 +895,9 @@ export class PluginHost {
           const hadNoManifestBefore = rt.manifest === null;
           rt.manifest = item.manifest;
           rt.status = 'ACTIVE';
-          rt.lastError = null;
+          if (rt.consecutiveFaults === 0) {
+            rt.lastError = null;
+          }
           // 持久化最新 manifest_json（兼容旧库自愈）
           const rec = this.database.getInstalledPlugin(item.id);
           const nextManifestJson = JSON.stringify(item.manifest);
@@ -912,7 +1020,7 @@ export class PluginHost {
       };
     }
 
-    // 独立生命周期 RPC 执行异步 onDayStart，绝不放入 500ms 同步帧看门狗内 await
+    // 独立生命周期 RPC 执行异步 onDayStart，绝不放入同步帧看门狗内 await
     if (frame.tradeDate) {
       const needsDayStart = activeNow.filter((id) => {
         const rt = this.runtimeMap.get(id);
@@ -1134,14 +1242,15 @@ export class PluginHost {
       return await new Promise<SparseReplayPluginResult>((resolve) => {
         let settled = false;
         let readyTimer: ReturnType<typeof setTimeout> | null = null;
-        let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+        let cancelWatchdog: (() => void) | null = null;
         const reqId = 1;
 
         const finish = (result: SparseReplayPluginResult): void => {
           if (settled) return;
           settled = true;
           if (readyTimer !== null) clearTimeout(readyTimer);
-          if (watchdogTimer !== null) clearTimeout(watchdogTimer);
+          cancelWatchdog?.();
+          cancelWatchdog = null;
           resolve(result);
         };
 
@@ -1175,7 +1284,7 @@ export class PluginHost {
                 clearTimeout(readyTimer);
                 readyTimer = null;
               }
-              watchdogTimer = setTimeout(() => {
+              cancelWatchdog = this.scheduleWatchdogTimer(this.replayWatchdogMs, () => {
                 const culpritHint = replayEnteredPluginId ? `（涉嫌插件：${replayEnteredPluginId}）` : '';
                 replayTransport.kill();
                 finish({
@@ -1186,7 +1295,7 @@ export class PluginHost {
                   stats: [],
                   error: `复盘插件执行超时触发看门狗（> ${this.replayWatchdogMs}ms）${culpritHint}`,
                 });
-              }, this.replayWatchdogMs);
+              });
 
               replayTransport.postMessage({
                 type: 'run-replay-day',
@@ -1498,7 +1607,7 @@ export class PluginHost {
     this.resetLiveDayStartMarkers();
     for (const [reqId, pending] of this.pendingRpcs.entries()) {
       this.pendingRpcs.delete(reqId);
-      if (pending.timer !== null) clearTimeout(pending.timer);
+      pending.cancelTimers();
       pending.reject(new Error('插件子进程已关闭'));
     }
   }

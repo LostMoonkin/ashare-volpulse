@@ -322,7 +322,7 @@ export default {
     db.close();
   });
 
-  it('kills and auto-restarts worker on infinite loop watchdog, accurately blames culprit without consuming crash quota, and resumes healthy plugin', async () => {
+  it('kills and auto-restarts worker on infinite loop watchdog, faults culprit after 3 consecutive timeouts without consuming crash quota, and resumes healthy plugin', async () => {
     const root = makeTempDir('volpulse-host-watchdog-');
     const userDataDir = path.join(root, 'userData');
     const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
@@ -337,7 +337,8 @@ export default {
       secretStore,
       workerEntryPath: WORKER_ENTRY_PATH,
       transportFactory: createNodeChildProcessTransportFactory(),
-      liveWatchdogMs: 250,
+      liveWatchdogMs: 200,
+      watchdogIoGraceMs: 30,
     });
     hostsToDispose.push(host);
 
@@ -380,21 +381,211 @@ export default {
     await host.commitImport(host.previewImportFile(healthyPath).previewToken);
     await host.commitImport(host.previewImportFile(hangPath).previewToken);
 
+    // 第 1 次看门狗超时：累计 1/3，保持 ACTIVE 并自动重启，不消耗异常崩溃配额
     const eval1 = await host.evaluateLiveFrame(makeLiveFrame());
     expect(eval1.timedOut).toBe(true);
     expect(eval1.stale).toBe(true);
+    const snap1 = host.getSnapshot();
+    expect(snap1.plugins.find((p) => p.id === 'test.hang-loop')?.status).toBe('ACTIVE');
+    expect(snap1.plugins.find((p) => p.id === 'test.hang-loop')?.consecutiveFaults).toBe(1);
+    expect(snap1.plugins.find((p) => p.id === 'test.good-peer')?.status).toBe('ACTIVE');
+    expect(snap1.worker.crashRestartCount).toBe(0);
 
-    // 死循环插件精准被标为 FAULTED，正常插件保持 ACTIVE，且不消耗 crashRestartCount
+    // 等待自动重启后触发第 2 次看门狗超时：累计 2/3，仍保持 ACTIVE
+    await waitFor(() => host.isWorkerRunning(), 4000);
+    const eval2 = await host.evaluateLiveFrame(makeLiveFrame());
+    expect(eval2.timedOut).toBe(true);
+    const snap2 = host.getSnapshot();
+    expect(snap2.plugins.find((p) => p.id === 'test.hang-loop')?.status).toBe('ACTIVE');
+    expect(snap2.plugins.find((p) => p.id === 'test.hang-loop')?.consecutiveFaults).toBe(2);
+    expect(snap2.worker.crashRestartCount).toBe(0);
+
+    // 第 3 次连续超时：精准熔断为 FAULTED，健康插件保持 ACTIVE，且不消耗 crashRestartCount
+    await waitFor(() => host.isWorkerRunning(), 4000);
+    const eval3 = await host.evaluateLiveFrame(makeLiveFrame());
+    expect(eval3.timedOut).toBe(true);
+    const snap3 = host.getSnapshot();
+    expect(snap3.plugins.find((p) => p.id === 'test.hang-loop')?.status).toBe('FAULTED');
+    expect(snap3.plugins.find((p) => p.id === 'test.hang-loop')?.consecutiveFaults).toBe(3);
+    expect(snap3.plugins.find((p) => p.id === 'test.good-peer')?.status).toBe('ACTIVE');
+    expect(snap3.worker.crashRestartCount).toBe(0);
+
+    // 等待看门狗自动重启完成，随后跳过已熔断插件，正常插件立即恢复产出
+    await waitFor(() => host.isWorkerRunning(), 4000);
+    const eval4 = await host.evaluateLiveFrame(makeLiveFrame());
+    expect(eval4.timedOut).toBe(false);
+    expect(eval4.badgesBySymbol['600519.SH']?.map((b) => b.text)).toEqual(['ALIVE']);
+
+    db.close();
+  });
+
+  it('does not falsely timeout or blame plugin when host main thread stalls after eval-enter beyond liveWatchdogMs', async () => {
+    const root = makeTempDir('volpulse-host-loop-lag-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+
+    const baseFactory = createNodeChildProcessTransportFactory();
+    let stallTriggered = false;
+    const stallingFactory: typeof baseFactory = (opts) => {
+      const transport = baseFactory(opts);
+      return {
+        get pid() {
+          return transport.pid;
+        },
+        postMessage(msg) {
+          transport.postMessage(msg);
+        },
+        onMessage(handler) {
+          return transport.onMessage((msg) => {
+            handler(msg);
+            // 精准复现：宿主收到 eval-enter 后同步卡顿 360ms（超过 liveWatchdogMs=200ms），
+            // 而 worker 早已在几十微秒内算完并把 eval-leave/response 写入 IPC 管道
+            if (
+              !stallTriggered &&
+              msg &&
+              typeof msg === 'object' &&
+              (msg as { type?: string; kind?: string }).type === 'eval-enter' &&
+              (msg as { type?: string; kind?: string }).kind === 'live'
+            ) {
+              stallTriggered = true;
+              const blockUntil = Date.now() + 360;
+              while (Date.now() < blockUntil) {
+                // 同步阻塞宿主事件循环
+              }
+            }
+          });
+        },
+        onExit(handler) {
+          return transport.onExit(handler);
+        },
+        onStderr: transport.onStderr
+          ? (handler) => transport.onStderr!(handler)
+          : undefined,
+        kill() {
+          transport.kill();
+        },
+      };
+    };
+
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: stallingFactory,
+      liveWatchdogMs: 200,
+      watchdogIoGraceMs: 40,
+    });
+    hostsToDispose.push(host);
+
+    const fastPluginPath = path.join(root, 'fast-plugin.js');
+    fs.writeFileSync(
+      fastPluginPath,
+      `
+export default {
+  apiVersion: 1,
+  id: 'test.fast-victim',
+  name: '极速正常插件',
+  version: '1.0.0',
+  description: '验证宿主主线程卡顿不会误杀插件',
+  evaluate() {
+    return { badges: { '600519.SH': [{ text: 'FAST_OK', tone: 'up' }] } };
+  }
+};
+`,
+      'utf8'
+    );
+
+    await host.commitImport(host.previewImportFile(fastPluginPath).previewToken);
+    const pidBefore = host.getWorkerHealth().pid;
+    expect(pidBefore).not.toBeNull();
+
+    const evalRes = await host.evaluateLiveFrame(makeLiveFrame());
+    expect(stallTriggered).toBe(true);
+    expect(evalRes.timedOut).toBe(false);
+    expect(evalRes.stale).toBe(false);
+    expect(evalRes.badgesBySymbol['600519.SH']?.map((b) => b.text)).toEqual(['FAST_OK']);
+
+    // Worker 未被误杀（PID 保持不变），插件状态保持 ACTIVE 且故障数为 0
     const snap = host.getSnapshot();
-    expect(snap.plugins.find((p) => p.id === 'test.hang-loop')?.status).toBe('FAULTED');
-    expect(snap.plugins.find((p) => p.id === 'test.good-peer')?.status).toBe('ACTIVE');
-    expect(snap.worker.crashRestartCount).toBe(0);
+    expect(snap.worker.running).toBe(true);
+    expect(snap.worker.pid).toBe(pidBefore);
+    const item = snap.plugins.find((p) => p.id === 'test.fast-victim');
+    expect(item?.status).toBe('ACTIVE');
+    expect(item?.consecutiveFaults).toBe(0);
+    expect(item?.lastError).toBeNull();
 
-    // 等待看门狗自动重启完成，随后正常插件立即恢复产出
+    db.close();
+  });
+
+  it('recovers and clears consecutiveFaults after a transient live watchdog timeout succeeds on the next frame', async () => {
+    const root = makeTempDir('volpulse-host-transient-watchdog-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+      liveWatchdogMs: 200,
+      watchdogIoGraceMs: 30,
+    });
+    hostsToDispose.push(host);
+
+    const onceHangPath = path.join(root, 'once-hang.js');
+    fs.writeFileSync(
+      onceHangPath,
+      `
+import fs from 'node:fs';
+import path from 'node:path';
+export default {
+  apiVersion: 1,
+  id: 'test.once-hang',
+  name: '偶发超时插件',
+  version: '1.0.0',
+  description: '首次触发看门狗后自动重启恢复',
+  evaluate(ctx) {
+    const marker = path.join(ctx.dataDir, 'hung-once.flag');
+    if (!fs.existsSync(marker)) {
+      fs.writeFileSync(marker, '1');
+      while (true) {}
+    }
+    return { badges: { '600519.SH': [{ text: 'RECOVERED', tone: 'up' }] } };
+  }
+};
+`,
+      'utf8'
+    );
+
+    await host.commitImport(host.previewImportFile(onceHangPath).previewToken);
+
+    const eval1 = await host.evaluateLiveFrame(makeLiveFrame());
+    expect(eval1.timedOut).toBe(true);
+    const afterFirst = host.getSnapshot().plugins.find((p) => p.id === 'test.once-hang');
+    expect(afterFirst?.status).toBe('ACTIVE');
+    expect(afterFirst?.consecutiveFaults).toBe(1);
+    expect(afterFirst?.lastError).toContain('连续第 1/3 次');
+
     await waitFor(() => host.isWorkerRunning(), 4000);
     const eval2 = await host.evaluateLiveFrame(makeLiveFrame());
     expect(eval2.timedOut).toBe(false);
-    expect(eval2.badgesBySymbol['600519.SH']?.map((b) => b.text)).toEqual(['ALIVE']);
+    expect(eval2.badgesBySymbol['600519.SH']?.map((b) => b.text)).toEqual(['RECOVERED']);
+
+    const afterSecond = host.getSnapshot().plugins.find((p) => p.id === 'test.once-hang');
+    expect(afterSecond?.status).toBe('ACTIVE');
+    expect(afterSecond?.consecutiveFaults).toBe(0);
+    expect(afterSecond?.lastError).toBeNull();
 
     db.close();
   });

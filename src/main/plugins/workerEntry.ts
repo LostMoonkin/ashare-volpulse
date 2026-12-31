@@ -606,7 +606,7 @@ async function handleEvaluateLiveFrame(
     const rt = loadedPlugins.get(pluginId);
     if (!rt || !rt.spec.enabled) continue;
 
-    // 兜底：若未经独立 run-day-start RPC 直接收到跨日帧，同步清空当日 state 并以非阻塞方式触发 onDayStart，绝不阻塞 500ms 同步帧看门狗
+    // 兜底：若未经独立 run-day-start RPC 直接收到跨日帧，同步清空当日 state 并以非阻塞方式触发 onDayStart，绝不阻塞同步帧看门狗
     if (frame.tradeDate && rt.lastLiveTradeDate !== frame.tradeDate) {
       rt.liveState = {};
       rt.lastLiveTradeDate = frame.tradeDate;
