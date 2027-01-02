@@ -2,6 +2,49 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.5.3] - 2027-01-02
+
+本版本为 `v0.5.2` 全仓安全与稳定性审查的专项加固版，按 6 个核心模块组集中修复高危安全边界、主进程稳定性、行情/复盘计算一致性、插件实盘生效、自动更新/卸载清理及桌面 HUD 交互体验缺陷。
+
+### Security
+- **桌面外壳与 IPC 导航防线加固**：新增 [`navigationGuard`](src/main/windows/navigationGuard.ts) 与 [`senderGuard`](src/main/ipc/senderGuard.ts)，全面拦截未授权 `window.open`、`<webview>`、跨页导航、权限请求及外部文件拖放导航；强化渲染页 CSP（补齐 `object-src 'none'; base-uri 'none'; form-action 'none'`）；为高危 IPC 通道补齐主框架来源校验与全量入参类型/边界钳制；打包态禁止 `ELECTRON_RENDERER_URL` 覆盖入口。
+- **插件导入防 TOCTOU 与网络协议加固**：`PluginImportService.commitImport` 在静态/运行时元信息不符时绑定首次核实的 `(runtimeId, runtimeVersion)` 并加令牌互斥锁，阻断二次确认偷换 ID；`http.ts` 与 `CustomHttpProvider` 禁用跨源重定向（`redirect: 'error'`）并设置 16MB 响应体上限；`fetchSingleManifest` 禁止 `https -> http` 降级重定向。
+- **共享 Windows PowerShell 安全转义与 CI/脚本收敛**：抽离 [`windowsPowerShell.ts`](src/main/utils/windowsPowerShell.ts) 统一绝对路径定位、全量单引号/弯引号（`U+2018–U+201B`）安全编码及 `.ps1 + Start-Process` 脱离启动；收紧 `release.yml` 顶层权限、`timeout-minutes`、`extract-changelog.mjs --strict` 与 4 平台资产齐全强制校验；收敛 `github-issue-bot.mjs` 单仓库最小权限与随机不可信边界防注入。
+
+### Fixed
+- **核心引擎与复盘一致性**：
+  - 昨日收盘全天成交额统一由 `resolvePrevFullDayTurnover` 校验（仅当存在 `minuteIndex === 239` 且 `cumTurnover > 0` 时有效），杜绝残缺历史日扭曲全天预测；
+  - 复盘 `15:00` 收盘帧保持 `AFTERNOON_SESSION` 相位，避免收盘分钟插件信号被静默过滤；首分钟缺集合竞价锚点时保持 `barTurnover: null` 不再误用含竞价累计额；
+  - 复盘引擎补齐 `custom` 数据源与 `399006.SZ` 口径组对齐，消除与实盘口径背离；播放热路径缓存可用插件元数据不再高频读盘算哈希，详情窗隐藏时延迟刷新复盘数据；
+  - `ThresholdAlertEngine` 补齐涨跌幅浮点容差（`1e-9`）与亿元精度换算，修复整点阈值漏触发；修复回放第 0 帧竞价插件告警与并发重算竞态。
+- **数据源、调度器与本地存储**：
+  - 权威今日分钟补齐后自动清理过期 `pendingBars`，`PollingScheduler.stop()` 不再落盘未闭合分钟，防乱序旧快照倒退覆盖；
+  - 无同花顺 API Key 场景下联合 `intraday_bars` 实际录制日计算留存截止日，修复历史行情长期不清理；工作日 `00:00–09:15` 不再空转全量 tick；
+  - 自定义 HTTP 源热切换串行等待在途轮询并引入 `providerGeneration` 代数守卫；腾讯/新浪/东财 >50 标的尾部空分片不再丢弃前序有效批次；新浪停牌/盘前 `price <= 0` 不再误算 `-100%`；
+  - 三套 `safeStorage` 加密密钥库补齐 `writeQueue` 并发串行与原子写，`PluginSecretStore` 解密异常时不再覆盖清空其他插件密钥。
+- **插件运行时与官方示例插件**：
+  - 修复 [`vwap-t-trade.js`](examples/plugins/vwap-t-trade.js) 与 [`market-auction-pulse.js`](examples/plugins/market-auction-pulse.js) 实盘未闭合分钟生效问题；
+  - 修复 [`etf-fusion-t-trade.js`](examples/plugins/etf-fusion-t-trade.js) 已持仓退出被无关 `asset.degraded` 冻结、手工纠价重启/跨日重复注入及双 `B`/`S` 错位标注问题；修复 [`feishu-webhook-forwarder.js`](examples/plugins/feishu-webhook-forwarder.js) 日志容错与 `code === 0` 校验；
+  - `PluginHost` 修复未知归属看门狗死循环、为 `onSchedule` 增加异步超时上限、修复退出/重启/卸载并发竞态与信号配额/冷却水合，且应用退出与更新前严格 `await pluginHost.dispose()`。
+- **自动更新、卸载清理与桌面外壳**：
+  - `ResumableDownloadTask` 补齐写流常驻错误监听防主进程崩溃、最后一道镜像读空闲超时、字节上限与 HTTP 416 大小校验；
+  - Windows 全量更新拦截 OneDrive 重定向已知目录与 `%TEMP%`，回滚失败保留旧备份绝不销毁，健康检查校验新版进程 PID；`UpdateService` 加固 `verifying`/`extracting`/`ready` 取消与异常恢复状态机；
+  - 卸载清理修复 `DETACHED_PROCESS` 静默失效、自启注销失败检测、关库失败中止删库及 Stage 2 重试防僵尸态；
+  - 修复 Windows 中文输入法 `Esc` 消候选框误隐藏详情窗（主进程与渲染层双重过滤 `isComposing`）、详情窗最小化后托盘文案同步、Win11 托盘折叠区零误判、`CmdOrCtrl` 改绑自冲突、系统休眠唤醒恢复轮询及多屏热插拔窗口拉回。
+- **渲染层交互、HUD 布局与暗色高缩放体验**：
+  - 修复 `ReplayConsolePanel` 引导跳转被默认加载覆盖、`Ctrl+Space` 切输入法误触播放、编辑插件参数直点「应用插件参数到实盘」被失焦吞掉及第 0 帧重复发声问题，且 `applyTip` 在抽屉折叠态仍清晰可见；
+  - 修复 `DetailView` 告警查询乱序/未就绪误查全量、迟到 `getShellState()` 覆盖新焦点及新加自选股立即跳图被瞬时打回问题；
+  - `alertSound` 捕齐超时后迟到的 `ctx.resume()` 拒绝；HUD 同 Tick 多告警增加声音节流防削波并免疫时钟回拨；
+  - 将 HUD 标的行插件徽章移出 5 列 Grid 改入独立次行胶囊容器；极简 HUD 冲突/托盘提示改至底部留白叠层零遮挡核心数值；
+  - 彻底解耦 A 股行情方向色（`--color-up`/`--color-down` 红涨绿跌）与 UI 系统状态色（`--color-success`/`--color-danger` 绿成功红错误）；补齐 `color-scheme: dark`、暗色 `<option>`、缺失表单/按钮/空态样式类、技术文本可选中及 125%–150% 高缩放响应式排版与 ECharts 滚动图例。
+
+### 升级与回退说明
+- **升级（从 `v0.5.2` 升级）**：Electron 运行时版本（`45.4.1`）保持不变，Windows 用户可直接通过应用内一键轻量增量更新无损升级，完整保留历史分时、告警、自选股、插件与加密凭据。
+- **回退至 `v0.5.2`**：本版本未引入破坏性 SQLite 表结构变更，可直接原地换回 `v0.5.2`。
+
+### Docs & Specs
+- 新增全仓审查报告 [`docs/AUDIT_REPORT_v0.5.2.md`](docs/AUDIT_REPORT_v0.5.2.md) 与 Phase 1 分组修复 Spec [`docs/specs/audit-v052-bugfixes-and-hardening.md`](docs/specs/audit-v052-bugfixes-and-hardening.md)。
+
 ## [0.5.2] - 2026-12-31
 
 > 注：`v0.5.0` / `v0.5.1` 因 Windows 打包态自动更新链路缺陷已撤回，本版本完整包含自 `v0.4.0` 以来的全部新增功能与修复。若此前已提前下载并安装了 `v0.5.1`，请直接手动下载 `v0.5.2` 全量便携压缩包解压覆盖安装（保留原有本地数据与配置）；升级至 `v0.5.2` 后，后续版本的应用内一键增量/全量重启更新即可正常生效。
