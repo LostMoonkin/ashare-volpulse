@@ -666,7 +666,11 @@ describe('Official example plugins E2E (including feishu onAlert webhook & compi
       isSimulated: false,
     });
 
-    for (let i = 0; i < 40 && webhookHits === 0; i++) {
+    for (let i = 0; i < 60; i++) {
+      const logs = host.getLogs('community.feishu-webhook').map((l) => l.message);
+      if (webhookHits > 0 && logs.some((m) => m.includes('code=19021'))) {
+        break;
+      }
       await new Promise((r) => setTimeout(r, 40));
     }
     expect(webhookHits).toBe(1);

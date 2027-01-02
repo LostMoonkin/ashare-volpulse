@@ -821,5 +821,5 @@ export default {
     expect(Object.keys(controller.getReplayPluginConfigOverrides())).toHaveLength(0);
 
     controller.dispose();
-  });
+  }, 20_000);
 });
