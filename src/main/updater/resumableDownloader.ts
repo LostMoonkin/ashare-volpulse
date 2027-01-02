@@ -517,6 +517,18 @@ export class ResumableDownloadTask {
     // 若已存在最终文件且 SHA-256 校验通过，直接复用
     if (metaMatches && existingMeta.verified && fs.existsSync(finalPath)) {
       const actualHash = await computeFileSha256(finalPath);
+      if (this.getStopIntent() === 'cancel') {
+        safeUnlink(finalPath);
+        safeUnlink(partPath);
+        safeUnlink(metaPath);
+        return {
+          status: 'cancelled',
+          receivedBytes: 0,
+          totalBytes: existingMeta.totalBytes,
+          activeMirrorId: null,
+          fallbackNotice: null,
+        };
+      }
       if (actualHash === expectedSha256) {
         const size = fs.statSync(finalPath).size;
         return {

@@ -413,9 +413,13 @@ export function buildDeferredRemoveScript(
   const safePid = Math.max(1, Math.floor(pid));
   const resolvedDir = path.win32.resolve(userDataDir);
   const trimmedExec = execPath?.trim();
-  const installDir =
+  const candidateInstallDir =
     trimmedExec && /^[a-zA-Z]:\\/.test(trimmedExec)
       ? path.win32.dirname(path.win32.resolve(trimmedExec))
+      : '';
+  const installDir =
+    candidateInstallDir && candidateInstallDir !== path.win32.parse(candidateInstallDir).root
+      ? candidateInstallDir
       : '';
 
   const lines = [

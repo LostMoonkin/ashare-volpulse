@@ -52,7 +52,17 @@ export interface WindowsSwapCommandOptions {
 }
 
 function normalizeWinPathForCompare(p: string): string {
-  return path.win32.resolve(p).toLowerCase();
+  const resolved = path.win32.resolve(p);
+  if (process.platform === 'win32') {
+    try {
+      if (fs.existsSync(resolved)) {
+        return path.win32.resolve(fs.realpathSync.native(resolved)).toLowerCase();
+      }
+    } catch {
+      // 无法解析真实长路径时回退普通规范化路径
+    }
+  }
+  return resolved.toLowerCase();
 }
 
 const KNOWN_ELECTRON_TOP_LEVEL_ENTRIES = new Set([
@@ -180,6 +190,7 @@ export function checkWindowsInstallEligibility(params: {
     homeDir,
     ...userCommonSubDirs,
     ...oneDriveForbiddenDirs,
+    homeDir && homeDir.trim() ? path.win32.join(homeDir, 'AppData', 'Local', 'Temp') : null,
     env.TEMP,
     env.TMP,
     os.tmpdir(),

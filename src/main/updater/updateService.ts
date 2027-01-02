@@ -467,6 +467,9 @@ export class UpdateService {
       let lastErr: unknown = null;
 
       for (let i = 0; i < candidates.length; i++) {
+        if (this.disposed) {
+          return this.getState();
+        }
         const candidate = candidates[i];
         const hasNext = i < candidates.length - 1;
         try {
@@ -490,6 +493,9 @@ export class UpdateService {
           winningSource = candidate.id;
           break;
         } catch (err) {
+          if (this.disposed) {
+            return this.getState();
+          }
           lastErr = err;
           if (hasNext) {
             checkFallbackNotice = `${candidate.label}检查失败，已自动回退至${candidates[i + 1].label}`;
@@ -869,8 +875,13 @@ export class UpdateService {
   }
 
   async cancelDownload(): Promise<UpdateState> {
-    // 正在解压或安装切换阶段拒绝取消，防止抹除下载状态或打断安装流程
-    if (this.state.phase === 'extracting' || this.state.phase === 'installing') {
+    // 正在检查更新、安装前复验（无 activeTask）、解压或安装切换阶段拒绝取消，防止误删安装中文件或破坏状态机
+    if (
+      this.state.phase === 'checking' ||
+      this.state.phase === 'extracting' ||
+      this.state.phase === 'installing' ||
+      (this.state.phase === 'verifying' && !this.activeTask)
+    ) {
       return this.getState();
     }
 
@@ -1227,6 +1238,9 @@ export class UpdateService {
     url: string,
     timeoutMs: number
   ): Promise<UpdateManifestPayload> {
+    if (this.disposed) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const controller = new AbortController();
     this.activeManifestController = controller;
     const timer = setTimeout(() => controller.abort(), timeoutMs);

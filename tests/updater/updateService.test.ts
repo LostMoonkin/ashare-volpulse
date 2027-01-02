@@ -915,8 +915,9 @@ describe('UpdateService end-to-end state machine, mirror failover & delivery sel
     expect(largeRes.error).toContain('安全上限');
     svcLarge.dispose();
 
-    // 4) dispose() 必须中止在途清单请求
+    // 4) dispose() 必须在默认 auto 双源（Cloudflare + GitHub）下中止在途首源请求且绝不回退发起第二源请求
     let abortedSignal = false;
+    let disposeFetchCalls = 0;
     const svcDispose = new UpdateService({
       database: db,
       currentVersion: '0.5.0',
@@ -927,22 +928,24 @@ describe('UpdateService end-to-end state machine, mirror failover & delivery sel
       userDataDir,
       resourcesDir,
       electronVersion: '45.4.1',
-      mirrorBaseUrl: '',
       pid: 4003,
       skipInstallWriteProbeForTest: true,
-      fetchImpl: async (_input, init) =>
-        await new Promise<Response>((_resolve, reject) => {
+      fetchImpl: async (_input, init) => {
+        disposeFetchCalls += 1;
+        return await new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => {
             abortedSignal = true;
             reject(new DOMException('Aborted', 'AbortError'));
           });
-        }),
+        });
+      },
     });
     const pendingCheck = svcDispose.checkForUpdates({ silent: false });
     await new Promise((r) => setTimeout(r, 20));
     svcDispose.dispose();
     await pendingCheck;
     expect(abortedSignal).toBe(true);
+    expect(disposeFetchCalls).toBe(1);
   });
 
   it('handles cancelDownload on ready/extracting, guards applyInstall when busy, recovers macOS openPath throw, and cleans bad full zip', async () => {
@@ -1047,5 +1050,78 @@ describe('UpdateService end-to-end state machine, mirror failover & delivery sel
     expect(macRes.phase).toBe('ready');
     expect(macRes.error).toContain('LaunchServices failed');
     macSvc.dispose();
+
+    // 4) applyInstall() 安装前 verifying 阶段与 checkForUpdates() checking 阶段调用 cancelDownload() 必须无副作用且不删缓存文件
+    let releaseCheckingFetch: (() => void) | null = null;
+    let holdSecondCheck = false;
+    let watchInstallVerifying = false;
+    let verifyingSeen = false;
+    let cancelPromiseDuringVerify: Promise<unknown> | null = null;
+    let guardSvc!: UpdateService;
+    guardSvc = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      isPackaged: true,
+      execPath: '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      mirrorBaseUrl: '',
+      pid: 4012,
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('latest.json')) {
+          if (holdSecondCheck) {
+            await new Promise<void>((r) => {
+              releaseCheckingFetch = r;
+            });
+          }
+          return new Response(JSON.stringify(manifest), { status: 200 });
+        }
+        return new Response(dmgBytes, {
+          status: 200,
+          headers: { 'content-length': String(dmgBytes.length) },
+        });
+      },
+      openPath: async () => '',
+      onStateChange: (s) => {
+        if (watchInstallVerifying && s.phase === 'verifying' && !verifyingSeen) {
+          verifyingSeen = true;
+          cancelPromiseDuringVerify = guardSvc.cancelDownload();
+        }
+      },
+    });
+
+    await guardSvc.checkForUpdates({ silent: false });
+    const readyGuard = await guardSvc.startDownload();
+    expect(readyGuard.phase).toBe('ready');
+    const guardFile = readyGuard.downloadedFilePath!;
+    expect(fs.existsSync(guardFile)).toBe(true);
+
+    // A) checking 期间并发 cancelDownload 不得删除已有缓存或改写 checking 状态
+    holdSecondCheck = true;
+    const recheckPromise = guardSvc.checkForUpdates({ silent: false });
+    await vi.waitFor(() => expect(guardSvc.getState().phase).toBe('checking'), { timeout: 2000 });
+    const cancelDuringCheck = await guardSvc.cancelDownload();
+    expect(cancelDuringCheck.phase).toBe('checking');
+    expect(fs.existsSync(guardFile)).toBe(true);
+    releaseCheckingFetch!();
+    await recheckPromise;
+    expect(guardSvc.getState().phase).toBe('ready');
+
+    // B) applyInstall() 安装前 verifying 期间并发 cancelDownload 不得删除正在复验的 finalPath
+    watchInstallVerifying = true;
+    const appliedGuard = await guardSvc.applyInstall();
+    watchInstallVerifying = false;
+    expect(verifyingSeen).toBe(true);
+    if (cancelPromiseDuringVerify) {
+      await cancelPromiseDuringVerify;
+    }
+    expect(appliedGuard.phase).toBe('ready');
+    expect(appliedGuard.downloadedFilePath).toBe(guardFile);
+    expect(appliedGuard.error).toBeNull();
+    expect(fs.existsSync(guardFile)).toBe(true);
+    guardSvc.dispose();
   });
 });

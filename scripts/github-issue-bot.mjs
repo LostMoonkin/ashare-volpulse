@@ -1321,7 +1321,7 @@ async function run() {
         process.stdout.write(
           [
             `[DRY-RUN] 未写入 GitHub。`,
-            `目标: ${repoFullName}#${detail.number} (${detail.title})`,
+            `目标: ${repoFullName}#${detail.number} (${stripControlChars(detail.title)})`,
             `发布身份: ${identity.botLogin}`,
             '--- PREVIEW BODY ---',
             normalizedBody,
@@ -1443,7 +1443,7 @@ async function run() {
         printJson(preview);
       } else {
         process.stdout.write(
-          `[DRY-RUN] 未写入 GitHub。拟以 ${identity.botLogin} 身份将 ${repoFullName}#${detail.number} (${detail.title}) 状态从 ${detail.state} 改为 ${targetState}（reason: ${targetReason}）\n`,
+          `[DRY-RUN] 未写入 GitHub。拟以 ${identity.botLogin} 身份将 ${repoFullName}#${detail.number} (${stripControlChars(detail.title)}) 状态从 ${detail.state} 改为 ${targetState}（reason: ${targetReason}）\n`,
         );
       }
       return;

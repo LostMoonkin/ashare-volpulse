@@ -189,6 +189,8 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     const escapedInstall = installDir.replace(/'/g, "''");
     const escapedBackup = backupDir.replace(/'/g, "''");
     const lockedPath = path.join(installDir, 'a_locked.dll').replace(/'/g, "''");
+    const resultMarkerPath = path.join(nestedRoot, 'restore-result.txt');
+    const escapedResultMarker = resultMarkerPath.replace(/'/g, "''");
 
     const testPs = [
       "$ErrorActionPreference = 'Stop'",
@@ -201,7 +203,8 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
       '} catch {}',
       `$fs = [System.IO.File]::Open('${lockedPath}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)`,
       'try {',
-      `  Restore-FromBackup $backupArg '${escapedInstall}'`,
+      `  $restoredOk = Restore-FromBackup $backupArg '${escapedInstall}'`,
+      `  [System.IO.File]::WriteAllText('${escapedResultMarker}', [string]$restoredOk, [System.Text.UTF8Encoding]::new($false))`,
       '} finally {',
       '  $fs.Dispose()',
       '}',
@@ -214,6 +217,7 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
       { windowsHide: true, timeout: 15_000 }
     );
 
+    expect(fs.readFileSync(resultMarkerPath, 'utf8')).toBe('False');
     expect(fs.readFileSync(path.join(installDir, 'z_app.exe'), 'utf8')).toBe('old-app-exe');
     expect(fs.readFileSync(path.join(installDir, 'resources', 'app.asar'), 'utf8')).toBe(
       'old-app-asar'
