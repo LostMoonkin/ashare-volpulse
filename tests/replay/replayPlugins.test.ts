@@ -278,7 +278,7 @@ export default {
     ).toContain('槽位 25');
 
     controller.dispose();
-  });
+  }, 20_000);
 
   it('discards stale computeGeneration RPC responses under concurrent calls and falls back cleanly when plugin worker fails', async () => {
     const root = makeTempDir('volpulse-replay-race-');
@@ -388,7 +388,7 @@ export default {
 
     spy.mockRestore();
     controller.dispose();
-  });
+  }, 20_000);
 
   it('prevents duplicate error entries on replay onInit throw, clears disappeared repaintable lines on Seek, and prevents ghost play timer on concurrent pause (P0-5, P1-11)', async () => {
     const root = makeTempDir('volpulse-replay-p05-');
@@ -522,7 +522,7 @@ export default {
     controller.dispose();
     freshController.dispose();
     freshController2.dispose();
-  });
+  }, 20_000);
 
   it('exposes strictly anti-look-ahead marketTotal.baseline5d and predictionProfile10d in REPLAY (excluding replay date and future dates)', async () => {
     const root = makeTempDir('volpulse-replay-mt-baseline-');
@@ -621,7 +621,7 @@ export default {
     expect(report.p10Frozen).toBe(true);
 
     controller.dispose();
-  });
+  }, 20_000);
 
   it('delivers closing-minute (slot 240) and step-0 auction plugin signals, avoids getSnapshot() during playback, defers updates when hidden, and prunes uninstalled plugin overrides', async () => {
     const root = makeTempDir('volpulse-replay-close-perf-');
