@@ -230,6 +230,20 @@ describe('Main IPC domain registration', () => {
 
     expect(isAllowedRendererUrl(trustedFileUrl, allowOptions)).toBe(true);
     expect(isAllowedRendererUrl('http://localhost:5173/?view=hud', allowOptions)).toBe(true);
+    // 打包态（rendererDevUrl: undefined）必须拒绝全部 http/https 来源
+    expect(
+      isAllowedRendererUrl('http://localhost:5173/?view=hud', {
+        rendererHtmlPath,
+        rendererDevUrl: undefined,
+      })
+    ).toBe(false);
+    // 跨平台校验（Windows 宿主机校验 darwin file:// 入口路径）
+    expect(
+      isAllowedRendererUrl('file:///app/out/renderer/index.html?view=hud', {
+        rendererHtmlPath: '/app/out/renderer/index.html',
+        platform: 'darwin',
+      })
+    ).toBe(true);
     expect(isAllowedRendererUrl('https://evil.example/phish.html', allowOptions)).toBe(false);
     expect(isAllowedRendererUrl('file:///C:/Users/alice/evil.html', allowOptions)).toBe(false);
     expect(isAllowedRendererUrl('javascript:alert(1)', allowOptions)).toBe(false);
@@ -268,8 +282,18 @@ describe('Main IPC domain registration', () => {
       expect(() => handlers.get(IPC_CHANNELS.SHELL_QUIT_APP)!(badEvent)).toThrow(/非本应用页面/);
     }
 
-    // 受信任应用页面来源放行
-    const trustedEvent = { senderFrame: { url: trustedFileUrl } };
+    // 子 frame 即使伪造 URL，只要 senderFrame !== sender.mainFrame 也一律拒绝
+    const mainFrameObj = { url: trustedFileUrl };
+    const subFrameObj = { url: trustedFileUrl };
+    expect(() =>
+      handlers.get(IPC_CHANNELS.SECRET_SAVE_KEY)!(
+        { senderFrame: subFrameObj, sender: { mainFrame: mainFrameObj } },
+        'key-123'
+      )
+    ).toThrow(/非顶层主帧/);
+
+    // 受信任应用页面顶层主帧来源放行
+    const trustedEvent = { senderFrame: mainFrameObj, sender: { mainFrame: mainFrameObj } };
     await expect(
       handlers.get(IPC_CHANNELS.SECRET_SAVE_KEY)!(trustedEvent, 'valid-api-key')
     ).resolves.toEqual({ configured: true });
@@ -287,9 +311,11 @@ describe('Main IPC domain registration', () => {
       path.resolve(__dirname, '../../src/main/index.ts'),
       'utf8'
     );
+    expect(mainIndexSource).toContain('const rendererDevUrl = isDevMode ? process.env.ELECTRON_RENDERER_URL : undefined;');
     expect(mainIndexSource).toContain("app.on('web-contents-created'");
     expect(mainIndexSource).toContain("powerMonitor.on('resume'");
     expect(mainIndexSource).toContain('disposeRuntimeServicesAsync');
+    expect(mainIndexSource).toContain('setImmediate(');
     expect(mainIndexSource.indexOf('writeUpdateStartupHealthMarker(')).toBeLessThan(
       mainIndexSource.indexOf('.initialize(initTradeDate)')
     );
@@ -338,7 +364,18 @@ describe('Main IPC domain registration', () => {
 
     const { handlers } = createMockIpcHarness(runtime);
 
-    // 1) shellIpc / watchlistIpc / marketIpc / alertIpc / secretIpc 基础入参校验
+    // 1) shellIpc / watchlistIpc / marketIpc / alertIpc / secretIpc / replayIpc 基础入参校验
+    // 全部 5 个合法 DetailTab（包含 watchlist）必须全部透传，非法 tab 被过滤
+    for (const tab of ['chart', 'replay', 'watchlist', 'alerts', 'settings'] as const) {
+      handlers.get(IPC_CHANNELS.SHELL_OPEN_DETAIL)!({}, { tab, symbol: '000001.SH' });
+      expect(runtime.windowManager!.openDetail).toHaveBeenLastCalledWith({
+        tab,
+        symbol: '000001.SH',
+      });
+    }
+    handlers.get(IPC_CHANNELS.SHELL_OPEN_DETAIL)!({}, { tab: 'evil-tab' });
+    expect(runtime.windowManager!.openDetail).toHaveBeenLastCalledWith({});
+
     expect(() => handlers.get(IPC_CHANNELS.SHELL_SET_OPACITY)!({}, Number.NaN)).toThrow(/有限数字/);
     expect(() => handlers.get(IPC_CHANNELS.SHELL_SET_HUD_MODE)!({}, 'invalid-mode')).toThrow(
       /无效的 HUD/
@@ -348,6 +385,9 @@ describe('Main IPC domain registration', () => {
     ).toThrow(/有限数字/);
     expect(() => handlers.get(IPC_CHANNELS.SHELL_SET_BOSS_KEY)!({}, 12345)).toThrow(/老板键参数/);
     expect(() => handlers.get(IPC_CHANNELS.WATCHLIST_ADD)!({}, 'not-an-object')).toThrow(/自选股/);
+    expect(() => handlers.get(IPC_CHANNELS.WATCHLIST_ADD)!({}, { symbol: '600519.SH' })).toThrow(
+      /自选股名称/
+    );
     expect(() => handlers.get(IPC_CHANNELS.WATCHLIST_REMOVE)!({}, '')).toThrow(/标的代码/);
     expect(() => handlers.get(IPC_CHANNELS.WATCHLIST_REORDER)!({}, 'not-array')).toThrow(/排序列表/);
     await expect(handlers.get(IPC_CHANNELS.MONITOR_UPDATE_CONFIG)!({}, 'bad')).rejects.toThrow(
@@ -360,6 +400,27 @@ describe('Main IPC domain registration', () => {
     expect(handlers.get(IPC_CHANNELS.ALERT_MARK_READ)!({}, -5)).toBe(false);
     await expect(handlers.get(IPC_CHANNELS.SECRET_SAVE_KEY)!({}, '   ')).rejects.toThrow(
       /API Key/
+    );
+
+    runtime.interactiveReplayController = {
+      loadDate: vi.fn(),
+      seek: vi.fn(),
+      step: vi.fn(),
+      setSpeed: vi.fn(),
+      updateParams: vi.fn(),
+      updateReplayPlugins: vi.fn(),
+    } as unknown as MainRuntimeContainer['interactiveReplayController'];
+    await expect(handlers.get(IPC_CHANNELS.REPLAY_LOAD_DATE)!({}, '2026/11/25')).rejects.toThrow(
+      /复盘交易日期/
+    );
+    await expect(handlers.get(IPC_CHANNELS.REPLAY_SEEK)!({}, Number.NaN)).rejects.toThrow(
+      /有限数字/
+    );
+    await expect(handlers.get(IPC_CHANNELS.REPLAY_UPDATE_PARAMS)!({}, null)).rejects.toThrow(
+      /更新对象/
+    );
+    await expect(handlers.get(IPC_CHANNELS.REPLAY_UPDATE_PLUGINS)!({}, [])).rejects.toThrow(
+      /更新对象/
     );
 
     // TICKER_SEARCH limit 钳制至 [1, 50]
@@ -386,14 +447,21 @@ describe('Main IPC domain registration', () => {
     resolveDialog({ canceled: true, filePaths: [] });
     expect(await p1).toBeNull();
 
-    // 3) disposeRuntimeServicesAsync 必须先 await pluginHost.dispose() 再关闭 SQLite 并置空全部 Store
+    // 3) 并发调用 disposeRuntimeServicesAsync 时必须共享同一在途 pluginHost.dispose()，绝不可提前关闭 SQLite 或截断插件落盘
     const order: string[] = [];
     const rtAsync = createMockRuntime();
+    let releasePluginDispose!: () => void;
+    const pluginDisposeSpy = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          releasePluginDispose = () => {
+            order.push('pluginHost.dispose');
+            resolve();
+          };
+        })
+    );
     rtAsync.pluginHost = {
-      dispose: vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 25));
-        order.push('pluginHost.dispose');
-      }),
+      dispose: pluginDisposeSpy,
     } as unknown as MainRuntimeContainer['pluginHost'];
     rtAsync.database = {
       close: vi.fn(() => {
@@ -404,7 +472,15 @@ describe('Main IPC domain registration', () => {
     rtAsync.customProviderTokenStore = {} as MainRuntimeContainer['customProviderTokenStore'];
     rtAsync.watchlistService = {} as MainRuntimeContainer['watchlistService'];
 
-    await disposeRuntimeServicesAsync(rtAsync, { destroyWindows: false });
+    const call1 = disposeRuntimeServicesAsync(rtAsync, { destroyWindows: false });
+    const call2 = disposeRuntimeServicesAsync(rtAsync, { destroyWindows: false });
+    // 并发第二次调用在 pluginHost.dispose 完成前绝不能抢跑关库
+    await new Promise((r) => setTimeout(r, 15));
+    expect(order).toEqual([]);
+    expect(pluginDisposeSpy).toHaveBeenCalledTimes(1);
+
+    releasePluginDispose();
+    await Promise.all([call1, call2]);
     expect(order).toEqual(['pluginHost.dispose', 'database.close']);
     expect(rtAsync.database).toBeNull();
     expect(rtAsync.pluginHost).toBeNull();

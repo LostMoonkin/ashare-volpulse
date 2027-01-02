@@ -422,6 +422,7 @@ export class WindowManager {
    * - 把可见且未最小化的离屏详情浮层拉回可见工作区
    */
   handleDisplayTopologyChanged(): void {
+    if (this.isQuitting) return;
     const { workAreas, primaryWorkArea } = this.getDisplayMetrics();
 
     if (this.hudWindow && !this.hudWindow.isDestroyed()) {
@@ -737,6 +738,9 @@ export class WindowManager {
         input.type === 'keyDown' &&
         input.key === 'Escape' &&
         !input.isComposing &&
+        !input.control &&
+        !input.meta &&
+        !input.alt &&
         !this.detailEscapeSuppressed
       ) {
         event.preventDefault();

@@ -39,8 +39,8 @@ export interface TrayManagerOptions {
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [1500, 4000, 10000];
 
 const TRAY_RETRYING_MESSAGE = '正在尝试重新注册系统托盘图标…';
-const TRAY_UNVERIFIED_MESSAGE =
-  '未检测到系统托盘图标（请检查右下角 ^ 折叠区，或重启资源管理器后点击「重试托盘」）';
+const TRAY_OVERFLOW_HINT_MESSAGE =
+  '系统托盘图标已注册（如未直接显示，请检查任务栏右下角 ^ 折叠区）';
 
 function hasNonZeroTrayBounds(tray: Tray): boolean {
   if (typeof tray.getBounds !== 'function') {
@@ -178,8 +178,16 @@ export class TrayManager {
       return;
     }
 
-    // Windows 实测 Shell_NotifyIcon(NIM_ADD) 失败时不会抛出 JS 异常，而是 getBounds() 返回全 0
-    this.handleCreateFailure(attempts, TRAY_UNVERIFIED_MESSAGE, false);
+    // Windows 11 新安装应用默认收入右下角 ^ 溢出折叠区：此时 new Tray() 已成功注册但 getBounds() 返回全 0。
+    // 区分“构造抛错（真失败，需重试与 HUD 告警）”与“成功构造但位于折叠区（保留有效实例，available: true，
+    // 不反复销毁重建、不弹常驻误告警，待用户交互时自动转正为 ready，仍支持手动 retry() 应对 Explorer 重启）”。
+    this.clearRetryTimer();
+    this.setStatus({
+      state: 'unverified',
+      available: true,
+      attempts,
+      message: TRAY_OVERFLOW_HINT_MESSAGE,
+    });
   }
 
   private bindTrayEvents(tray: Tray): void {

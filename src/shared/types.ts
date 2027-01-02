@@ -494,11 +494,11 @@ export type TrayHealthState = 'ready' | 'retrying' | 'unverified' | 'failed';
 /** 系统托盘运行状态（用于无托盘兜底提示与手动重建） */
 export interface TrayStatus {
   state: TrayHealthState;
-  /** 托盘是否已确认可用（ready 为 true；retrying / unverified / failed 为 false） */
+  /** 托盘是否可用（ready 与 Win11 折叠区已注册的 unverified 均为 true；retrying / failed 为 false） */
   available: boolean;
   /** 已尝试创建/重建次数 */
   attempts: number;
-  /** 不可用或未检测到时的可读说明（ready 时为 null） */
+  /** 状态说明（ready 时为 null；折叠区或失败时提供可读说明） */
   message: string | null;
 }
 

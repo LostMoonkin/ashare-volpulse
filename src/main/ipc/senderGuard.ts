@@ -14,7 +14,12 @@ export function assertTrustedIpcSender(
   event: IpcInvokeEvent | null | undefined,
   isAllowedUrl: (url: string) => boolean
 ): void {
-  const frameUrl = event?.senderFrame?.url;
+  const senderFrame = event?.senderFrame;
+  const mainFrame = event?.sender?.mainFrame;
+  if (mainFrame && senderFrame !== mainFrame) {
+    throw new Error('拒绝来自非顶层主帧的特权 IPC 调用。');
+  }
+  const frameUrl = senderFrame?.url;
   if (typeof frameUrl !== 'string' || !isAllowedUrl(frameUrl)) {
     throw new Error('拒绝来自非本应用页面的特权 IPC 调用。');
   }

@@ -566,7 +566,7 @@ describe('TrayManager', () => {
     expect(macTrayInstance.destroyed).toBe(true);
   });
 
-  it('retries Windows tray registration when bounds are zero, promotes on recovery or interaction, and supports manual retry', () => {
+  it('distinguishes Win11 overflow zero-bounds (no destroy loop, available=true) from true native tray construction failures (retrying -> failed)', () => {
     vi.useFakeTimers();
     try {
       const zeroBounds = { x: 0, y: 0, width: 0, height: 0 };
@@ -588,8 +588,44 @@ describe('TrayManager', () => {
         }),
       };
 
-      // 场景 1：前 2 次全 0（模拟 NIM_ADD 失败），第 2 次重试后恢复非零区域
-      mockTrayBehavior.nextBoundsQueue.push(zeroBounds, zeroBounds, validBounds);
+      // 场景 1（Win11 ^ 折叠区）：new Tray() 成功但 getBounds() 全 0 -> 保留有效实例，不反复销毁重建，不设 available=false 误弹告警条
+      const beforeOverflowInstances = mockTrayInstances.length;
+      mockTrayBehavior.nextBoundsQueue.push(zeroBounds);
+      const overflowMgr = new TrayManager(baseActions, 'win32', {
+        retryDelaysMs: [100, 200],
+      });
+      overflowMgr.init(makeShellState(), makeDashboardState());
+      expect(overflowMgr.getStatus().state).toBe('unverified');
+      expect(overflowMgr.getStatus().available).toBe(true);
+      expect(overflowMgr.getStatus().attempts).toBe(1);
+      expect(overflowMgr.getStatus().message).toContain('^');
+
+      // 推进时间：绝不销毁重建 3 次
+      vi.advanceTimersByTime(15_000);
+      expect(mockTrayInstances.length - beforeOverflowInstances).toBe(1);
+      const overflowInstance = mockTrayInstances[mockTrayInstances.length - 1];
+      expect(overflowInstance.destroyed).toBe(false);
+
+      // 收到用户悬停/点击事件立刻转正为 ready 并清空提示
+      overflowInstance.listeners.get('mouse-move')?.();
+      expect(overflowMgr.getStatus().state).toBe('ready');
+      expect(overflowMgr.getStatus().available).toBe(true);
+      expect(overflowMgr.getStatus().message).toBeNull();
+      overflowMgr.destroy();
+
+      // 场景 1b：处于折叠区 unverified 时仍支持用户手动 retry() 重建（如 Explorer 重启后）
+      mockTrayBehavior.nextBoundsQueue.push(zeroBounds, validBounds);
+      const manualRetryMgr = new TrayManager(baseActions, 'win32', { retryDelaysMs: [100] });
+      manualRetryMgr.init(makeShellState(), makeDashboardState());
+      expect(manualRetryMgr.getStatus().state).toBe('unverified');
+      const afterManualRetry = manualRetryMgr.retry();
+      expect(afterManualRetry.state).toBe('ready');
+      expect(afterManualRetry.available).toBe(true);
+      manualRetryMgr.destroy();
+
+      // 场景 2（真创建失败）：构造抛错 -> 自动退避重试（retrying, available=false），成功则恢复 ready
+      mockTrayBehavior.throwOnConstructCount = 2;
+      mockTrayBehavior.nextBoundsQueue.push(validBounds);
       const recoveringMgr = new TrayManager(baseActions, 'win32', {
         retryDelaysMs: [100, 200],
       });
@@ -607,25 +643,7 @@ describe('TrayManager', () => {
       expect(recoveringMgr.getStatus().attempts).toBe(3);
       recoveringMgr.destroy();
 
-      // 场景 2：所有自动重试均返回全 0 → 进入 unverified 并保留最后一个实例；收到 mouse-move 立即转正
-      mockTrayBehavior.nextBoundsQueue.push(zeroBounds, zeroBounds);
-      const unverifiedMgr = new TrayManager(baseActions, 'win32', {
-        retryDelaysMs: [100],
-      });
-      unverifiedMgr.init(makeShellState(), makeDashboardState());
-      vi.advanceTimersByTime(100);
-      expect(unverifiedMgr.getStatus().state).toBe('unverified');
-      expect(unverifiedMgr.getStatus().available).toBe(false);
-      expect(unverifiedMgr.getStatus().message).toContain('未检测到系统托盘图标');
-
-      const lastInstance = mockTrayInstances[mockTrayInstances.length - 1];
-      expect(lastInstance.destroyed).toBe(false);
-      lastInstance.listeners.get('mouse-move')?.();
-      expect(unverifiedMgr.getStatus().state).toBe('ready');
-      expect(unverifiedMgr.getStatus().available).toBe(true);
-      unverifiedMgr.destroy();
-
-      // 场景 3：手动 retry() 重建并恢复；且对已抛错场景最终标为 failed
+      // 场景 3：重试耗尽后标记 failed（available=false），手动 retry() 可恢复
       mockTrayBehavior.throwOnConstructCount = 1;
       const failedMgr = new TrayManager(baseActions, 'win32', { retryDelaysMs: [] });
       failedMgr.init(makeShellState(), makeDashboardState());

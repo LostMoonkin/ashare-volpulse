@@ -3,7 +3,17 @@ import type { DesktopShellState, DetailTab, HudMode, OpenDetailOptions } from '.
 import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
 
-const ALLOWED_DETAIL_TABS = new Set<DetailTab>(['chart', 'alerts', 'replay', 'settings']);
+const DETAIL_TAB_ALLOWLIST: Readonly<Record<DetailTab, true>> = {
+  chart: true,
+  replay: true,
+  watchlist: true,
+  alerts: true,
+  settings: true,
+};
+
+function isAllowedDetailTab(value: unknown): value is DetailTab {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(DETAIL_TAB_ALLOWLIST, value);
+}
 
 function sanitizeOpenDetailOptions(raw: unknown): OpenDetailOptions | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -18,8 +28,8 @@ function sanitizeOpenDetailOptions(raw: unknown): OpenDetailOptions | undefined 
       out.symbol = trimmed;
     }
   }
-  if (typeof src.tab === 'string' && ALLOWED_DETAIL_TABS.has(src.tab as DetailTab)) {
-    out.tab = src.tab as DetailTab;
+  if (isAllowedDetailTab(src.tab)) {
+    out.tab = src.tab;
   }
   if (typeof src.openCleanupConfirm === 'boolean') {
     out.openCleanupConfirm = src.openCleanupConfirm;

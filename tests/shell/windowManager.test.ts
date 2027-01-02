@@ -31,6 +31,7 @@ interface MockBrowserWindowInstance {
   restoreCalls: number;
   sentMessages: Array<{ channel: string; payload: unknown }>;
   windowOpenHandler: ((details: { url: string }) => { action: string }) | null;
+  permissionRequestHandler: ((wc: unknown, perm: string, cb: (allowed: boolean) => void) => void) | null;
   emitWindowEvent: (event: string, ...args: unknown[]) => void;
   emitWebContentsEvent: (event: string, ...args: unknown[]) => void;
 }
@@ -115,6 +116,7 @@ vi.mock('electron', () => ({
       restoreCalls: 0,
       sentMessages: [],
       windowOpenHandler: null,
+      permissionRequestHandler: null,
       emitWindowEvent: (event, ...args) => emit(winListeners, event, args),
       emitWebContentsEvent: (event, ...args) => emit(wcListeners, event, args),
     };
@@ -125,6 +127,13 @@ vi.mock('electron', () => ({
         setWindowOpenHandler: vi.fn((handler: (details: { url: string }) => { action: string }) => {
           instance.windowOpenHandler = handler;
         }),
+        session: {
+          setPermissionRequestHandler: vi.fn(
+            (handler: (wc: unknown, perm: string, cb: (allowed: boolean) => void) => void) => {
+              instance.permissionRequestHandler = handler;
+            }
+          ),
+        },
         send: (channel: string, payload: unknown) => {
           instance.sentMessages.push({ channel, payload });
         },
@@ -920,10 +929,20 @@ describe('WindowManager', () => {
       win.emitWebContentsEvent('will-navigate', okNav, allowedFileUrl);
       expect(okNav.preventDefault).not.toHaveBeenCalled();
 
-      // 3) will-attach-webview 一律拒绝
+      // 3) will-frame-navigate 拦截子帧导航、will-attach-webview 一律拒绝、session 权限请求一律拒绝
+      const badFrameNav = { url: 'https://evil.example/iframe', preventDefault: vi.fn() };
+      win.emitWebContentsEvent('will-frame-navigate', badFrameNav);
+      expect(badFrameNav.preventDefault).toHaveBeenCalledTimes(1);
+
       const webviewEvt = { preventDefault: vi.fn() };
       win.emitWebContentsEvent('will-attach-webview', webviewEvt);
       expect(webviewEvt.preventDefault).toHaveBeenCalledTimes(1);
+
+      let permAllowed: boolean | null = null;
+      win.permissionRequestHandler?.({}, 'media', (allowed) => {
+        permAllowed = allowed;
+      });
+      expect(permAllowed).toBe(false);
     }
   });
 
@@ -954,7 +973,7 @@ describe('WindowManager', () => {
     expect(wm.isDetailVisible()).toBe(true);
     expect(wm.getDetailWindow()).not.toBeNull();
 
-    // 1) 中文输入法组合态（isComposing: true）按 Escape 不得隐藏详情窗
+    // 1) 中文输入法组合态（isComposing: true）与带修饰键（Ctrl+Esc）按 Escape 不得隐藏详情窗
     const imeEsc = { preventDefault: vi.fn() };
     detail.emitWebContentsEvent('before-input-event', imeEsc, {
       type: 'keyDown',
@@ -962,6 +981,13 @@ describe('WindowManager', () => {
       isComposing: true,
     });
     expect(imeEsc.preventDefault).not.toHaveBeenCalled();
+    const ctrlEsc = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', ctrlEsc, {
+      type: 'keyDown',
+      key: 'Escape',
+      control: true,
+    });
+    expect(ctrlEsc.preventDefault).not.toHaveBeenCalled();
     expect(wm.isDetailVisible()).toBe(true);
 
     // 2) 最小化时 isDetailVisible() 返回 false 并触发 onStateChanged + onDetailHidden；还原后恢复 true

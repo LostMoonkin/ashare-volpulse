@@ -384,11 +384,13 @@ export function disposeRuntimeServices(
   resetDatabaseBackedStores(rt);
 }
 
+const inFlightPluginDisposeMap = new WeakMap<MainRuntimeContainer, Promise<void>>();
+
 /**
  * 优雅异步停止运行时服务：
  * - 先停止轮询、回放、托盘、老板键与告警派发
- * - 等待 pluginHost.dispose()（含插件异步 onDispose 落盘与 UtilityProcess 退出，释放 app.asar 句柄，带 4s 兜底上限）
- * - 再按需销毁窗口、关闭 SQLite 连接并置空所有依赖数据库的 Store 引用
+ * - 通过 WeakMap 共享在途 pluginHost.dispose() Promise，确保并发进入（如更新退出期间再触发 will-quit）
+ *   必须等待同一在途插件异步清理彻底结束后，才销毁窗口并关闭 SQLite，绝不截断 onDispose 落盘或遗留 app.asar 句柄
  */
 export async function disposeRuntimeServicesAsync(
   rt: MainRuntimeContainer,
@@ -412,21 +414,32 @@ export async function disposeRuntimeServicesAsync(
   rt.alertDispatcher = null;
   rt.hithinkProvider = null;
 
-  const pluginHost = rt.pluginHost;
-  rt.pluginHost = null;
-  if (pluginHost) {
+  let disposePromise = inFlightPluginDisposeMap.get(rt);
+  if (!disposePromise && rt.pluginHost) {
+    const pluginHost = rt.pluginHost;
+    rt.pluginHost = null;
     const timeoutMs = Math.max(200, options?.pluginDisposeTimeoutMs ?? 4000);
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      await Promise.race([
-        pluginHost.dispose().catch(() => {}),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    disposePromise = (async () => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          pluginHost.dispose().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    })().finally(() => {
+      if (inFlightPluginDisposeMap.get(rt) === disposePromise) {
+        inFlightPluginDisposeMap.delete(rt);
+      }
+    });
+    inFlightPluginDisposeMap.set(rt, disposePromise);
+  }
+  if (disposePromise) {
+    await disposePromise;
   }
 
   if (options?.destroyWindows) {

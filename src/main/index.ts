@@ -78,6 +78,8 @@ if (process.platform === 'win32') {
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const isDevMode = !app.isPackaged;
+// 仅开发态允许使用 ELECTRON_RENDERER_URL，打包态强制禁用以防环境变量注入穿透导航与 IPC 来源白名单
+const rendererDevUrl = isDevMode ? process.env.ELECTRON_RENDERER_URL : undefined;
 const singleInstanceLock = app.requestSingleInstanceLock();
 const runtime = createMainRuntimeContainer(isDevMode);
 
@@ -161,7 +163,7 @@ async function initServices(): Promise<void> {
   runtime.windowManager = new WindowManager({
     preloadPath: resolvePreloadPath(__dirname),
     rendererHtmlPath: resolveRendererHtmlPath(__dirname),
-    rendererDevUrl: process.env.ELECTRON_RENDERER_URL,
+    rendererDevUrl,
     initialSettings: runtime.shellSettings,
     detailWindowIcon: resolveDetailWindowIcon(__dirname),
     onHudPositionCommitted: (pos) => {
@@ -429,7 +431,7 @@ async function initServices(): Promise<void> {
 function registerIpc(): void {
   const allowedRendererOptions = {
     rendererHtmlPath: resolveRendererHtmlPath(__dirname),
-    rendererDevUrl: process.env.ELECTRON_RENDERER_URL,
+    rendererDevUrl,
   };
   registerAllIpcHandlers({
     ipcMain,
@@ -461,7 +463,7 @@ if (replayCliParseError) {
 } else {
   const rendererGuardOptions = {
     rendererHtmlPath: resolveRendererHtmlPath(__dirname),
-    rendererDevUrl: process.env.ELECTRON_RENDERER_URL,
+    rendererDevUrl,
   };
   app.on('web-contents-created', (_event, contents) => {
     installWebContentsSecurityGuards(contents, rendererGuardOptions);
@@ -509,13 +511,14 @@ if (replayCliParseError) {
         );
       }
 
-      // 异步初始化插件宿主：完成后若处于实盘模式立刻触发一次刷新，使首帧及时呈现插件徽章与叠加层
+      // 异步初始化插件宿主：仅当确实存在活跃实盘插件时补充触发刷新，避免无插件默认启动重复拉取首轮行情
       if (runtime.pluginHost) {
         const initTradeDate = getShanghaiParts(Date.now()).dateStr;
         void runtime.pluginHost
           .initialize(initTradeDate)
           .then(() => {
-            if (!runtime.replayEngine && !runtime.isCleanupQuitting) {
+            const activeCount = runtime.pluginHost?.getActiveLivePluginIds().length ?? 0;
+            if (activeCount > 0 && !runtime.replayEngine && !runtime.isCleanupQuitting) {
               void runtime.scheduler?.refreshNow().catch(() => {});
             }
           })
@@ -591,7 +594,10 @@ if (replayCliParseError) {
       })
       .finally(() => {
         isAsyncWillQuitDone = true;
-        app.quit();
+        // 脱离当前 will-quit 同步回调与微任务栈再触发二次 quit，防止 Electron 消息循环吞掉重入退出信号
+        setImmediate(() => {
+          app.quit();
+        });
       });
   });
 }

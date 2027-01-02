@@ -9,6 +9,7 @@ export interface RendererUrlAllowlistOptions {
 }
 
 const guardedWebContents = new WeakSet<object>();
+const guardedSessions = new WeakSet<object>();
 
 function normalizeFilePathForCompare(filePath: string, platform: NodeJS.Platform): string {
   const pathImpl = platform === 'win32' ? path.win32 : path.posix;
@@ -58,7 +59,7 @@ export function isAllowedRendererUrl(
 
   const platform = options.platform ?? process.platform;
   try {
-    const candidatePath = fileURLToPath(parsed);
+    const candidatePath = fileURLToPath(parsed, { windows: platform === 'win32' });
     const expectedPath = normalizeFilePathForCompare(options.rendererHtmlPath, platform);
     return normalizeFilePathForCompare(candidatePath, platform) === expectedPath;
   } catch {
@@ -69,12 +70,13 @@ export function isAllowedRendererUrl(
 /**
  * 为任意 WebContents 幂等挂载安全守卫：
  * - 拒绝所有 window.open 弹窗创建
- * - 拒绝所有 webview 挂载
- * - 拦截非本应用入口页的 will-navigate 与 will-redirect（含拖放本地文件/外链导航劫持）
+ * - 拒绝所有 webview 挂载与未授权权限请求
+ * - 拦截非本应用入口页的 will-navigate、will-frame-navigate 与 will-redirect（含拖放本地文件/外链导航劫持）
  */
 export function installWebContentsSecurityGuards(
   webContents: Pick<WebContents, 'on'> & {
     setWindowOpenHandler?: WebContents['setWindowOpenHandler'];
+    session?: Pick<WebContents['session'], 'setPermissionRequestHandler'>;
   },
   options: RendererUrlAllowlistOptions
 ): void {
@@ -87,9 +89,23 @@ export function installWebContentsSecurityGuards(
     webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   }
 
+  const sess = webContents.session;
+  if (sess && typeof sess.setPermissionRequestHandler === 'function' && !guardedSessions.has(sess)) {
+    guardedSessions.add(sess);
+    sess.setPermissionRequestHandler((_wc, _permission, callback) => {
+      callback(false);
+    });
+  }
+
   webContents.on('will-navigate', (event, url) => {
     if (!isAllowedRendererUrl(url, options)) {
       event.preventDefault();
+    }
+  });
+
+  webContents.on('will-frame-navigate', (details) => {
+    if (!isAllowedRendererUrl(details.url, options)) {
+      details.preventDefault();
     }
   });
 

@@ -32,11 +32,11 @@ export function registerWatchlistIpcHandlers(ctx: MainIpcContext): void {
       throw new Error('WatchlistService is not initialized.');
     }
     const obj = assertPlainObject(input, '添加自选股参数无效。');
-    assertValidSymbolString(obj.symbol);
-    if (obj.name !== undefined && (typeof obj.name !== 'string' || obj.name.length > 64)) {
+    const safeSymbol = assertValidSymbolString(obj.symbol);
+    if (typeof obj.name !== 'string' || obj.name.length > 64) {
       throw new Error('自选股名称参数无效。');
     }
-    const list = runtime.watchlistService.add(input);
+    const list = runtime.watchlistService.add({ symbol: safeSymbol, name: obj.name });
     runtime.interactiveReplayController?.syncWatchlistChanged();
     void runtime.scheduler?.refreshNow().catch(() => {});
     return list;

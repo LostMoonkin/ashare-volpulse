@@ -176,7 +176,7 @@ export class WatchlistService {
     if (OPTIONAL_INDEX_SYMBOL_SET.has(symbol)) {
       throw new Error(`扩展指数 ${symbol} 请在「设置 → 指数展示配置」中开启，无需加入自选股`);
     }
-    const name = input.name.trim() || symbol;
+    const name = (typeof input.name === 'string' ? input.name : '').trim() || symbol;
     const existing = this.db.getWatchlist();
     const found = existing.find((item) => item.symbol === symbol);
 
