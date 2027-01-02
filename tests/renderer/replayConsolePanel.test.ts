@@ -698,6 +698,36 @@ describe('ReplayConsolePanel helpers and UI', () => {
     });
     expect(buildPendingPluginConfigOverridesPatch(replayPlugins, {})).toBeNull();
 
+    // 2b. nullable=true 且 default 非空时，若当前值为 null 再改回等于 default 的数值，不得被 ?? 掩盖吞掉
+    const nullableNonNullDefaultPlugins: NonNullable<ReplaySessionState['replayPlugins']> = {
+      ...replayPlugins,
+      availablePlugins: [
+        {
+          id: 'community.nullable-demo',
+          name: '可空测试',
+          version: '1.0.0',
+          description: '可空非空默认测试',
+          defaultConfig: { global: { limitPct: 10 }, perSymbol: {} },
+          configSchema: {
+            global: [
+              { key: 'limitPct', label: '上限', type: 'number', default: 10, nullable: true },
+            ],
+            perSymbol: [],
+          },
+        },
+      ],
+      configOverrides: {
+        'community.nullable-demo': { global: { limitPct: null }, perSymbol: {} },
+      },
+    };
+    expect(
+      buildPendingPluginConfigOverridesPatch(nullableNonNullDefaultPlugins, {
+        'community.nullable-demo:global:limitPct': '10',
+      })
+    ).toEqual({
+      'community.nullable-demo': { global: { limitPct: 10 }, perSymbol: {} },
+    });
+
     // 3. 动态播放声音去重键（非 play 或空告警返回 null，同帧同告警返回一致键）
     const step0Alert = makeReplayAlert({ id: -7, minuteIndex: -1 });
     expect(

@@ -403,14 +403,14 @@ export function CustomProviderSection({
         </div>
 
         {feedback && <div className="setting-desc tone-success">{feedback}</div>}
-        {errorMsg && <div className="setting-desc tone-warn">{errorMsg}</div>}
+        {errorMsg && <div className="setting-desc tone-danger">{errorMsg}</div>}
 
         {healthDetail && (
           <div
             className="setting-row"
             style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '6px' }}
           >
-            <div className={healthDetail.ok ? 'tone-success' : 'tone-warn'}>
+            <div className={healthDetail.ok ? 'tone-success' : 'tone-danger'}>
               {healthDetail.ok
                 ? `连接正常 · 延迟 ${healthDetail.latencyMs}ms · 协议 v${healthDetail.protocolVersion ?? '?'}${healthDetail.serverName ? ` · ${healthDetail.serverName}` : ''}`
                 : `连接失败：${healthDetail.error ?? '未知错误'}`}

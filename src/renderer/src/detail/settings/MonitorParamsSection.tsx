@@ -265,7 +265,7 @@ export function MonitorParamsSection({
               {monitorSavedTip ? '对比基线已生效（其余草稿待保存）' : '有未保存参数草稿'}
             </span>
           ) : (
-            monitorSavedTip && <span className="badge badge-down">{monitorSavedTip}</span>
+            monitorSavedTip && <span className="badge badge-success">{monitorSavedTip}</span>
           )}
           {monitorError && <span className="badge badge-warn">{monitorError}</span>}
           <button

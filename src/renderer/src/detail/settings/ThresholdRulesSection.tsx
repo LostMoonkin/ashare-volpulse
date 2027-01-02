@@ -375,7 +375,7 @@ export function ThresholdRulesSection({
       <h2 className="panel-title">
         <span>阈值提醒：两市成交额里程碑、预测与指数价位/涨跌幅（当日每规则最多一次）</span>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-          {savedTip && <span className="badge badge-down">{savedTip}</span>}
+          {savedTip && <span className="badge badge-success">{savedTip}</span>}
           {monitorConfig && !monitorConfig.alertsEnabled && (
             <span className="badge badge-warn">全局告警已关闭</span>
           )}

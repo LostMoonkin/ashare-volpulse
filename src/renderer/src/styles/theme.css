@@ -790,7 +790,7 @@ select optgroup {
 
 .hud-minimal-notice-overlay {
   position: absolute;
-  top: 28px;
+  bottom: 7px;
   left: 9px;
   right: 9px;
   z-index: 9;

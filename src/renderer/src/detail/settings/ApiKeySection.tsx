@@ -89,7 +89,7 @@ export function ApiKeySection({
     <section className="panel-card">
       <h2 className="panel-title">
         <span>同花顺 Fuyao API Key（加密落盘，永不回显明文）</span>
-        <span className={`badge ${secretStatus?.configured ? 'badge-down' : 'badge-muted'}`}>
+        <span className={`badge ${secretStatus?.configured ? 'badge-success' : 'badge-muted'}`}>
           {secretStatus?.configured ? '已配置' : '未配置'}
         </span>
       </h2>
@@ -160,10 +160,8 @@ export function ApiKeySection({
 
         {healthResult && (
           <div
-            style={{
-              fontSize: '12px',
-              color: healthResult.ok ? '#56d364' : '#ff7b72',
-            }}
+            className={healthResult.ok ? 'tone-success' : 'tone-danger'}
+            style={{ fontSize: '12px' }}
           >
             {healthResult.ok
               ? `✓ 连接测试成功（延迟 ${healthResult.latencyMs}ms）`

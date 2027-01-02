@@ -102,6 +102,27 @@ export function shouldKeepSelectedSymbol(params: {
   );
 }
 
+/** 判定详情窗口全局 Escape 键是否应触发隐藏（排除已拦截、弹窗打开、中文输入法组合态及带修饰键的组合键） */
+export function shouldHideDetailOnEscape(params: {
+  key: string;
+  defaultPrevented?: boolean;
+  modalOpen: boolean;
+  isComposing?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}): boolean {
+  return (
+    params.key === 'Escape' &&
+    !params.defaultPrevented &&
+    !params.modalOpen &&
+    !params.isComposing &&
+    !params.ctrlKey &&
+    !params.metaKey &&
+    !params.altKey
+  );
+}
+
 export function DetailView() {
   const [market, setMarket] = useState<MarketDashboardState | null>(null);
   const [shell, setShell] = useState<DesktopShellState | null>(null);
@@ -291,7 +312,17 @@ export function DetailView() {
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !modalOpenRef.current) {
+      if (
+        shouldHideDetailOnEscape({
+          key: e.key,
+          defaultPrevented: e.defaultPrevented,
+          modalOpen: modalOpenRef.current,
+          isComposing: e.isComposing,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          altKey: e.altKey,
+        })
+      ) {
         void window.api.hideDetail();
       }
     };

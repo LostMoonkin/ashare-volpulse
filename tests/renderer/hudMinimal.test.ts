@@ -577,7 +577,7 @@ describe('HUD minimal mode', () => {
     expect(fbAlertStd).toContain('沪深两市 · 急缩 · 基线回退：上一交易日 (-3.80%/分 · 0.52x)');
   });
 
-  it('throttles concurrent HUD alert sounds within minimum interval and skips muted payloads', () => {
+  it('throttles concurrent HUD alert sounds within minimum interval, skips muted payloads, and tolerates clock rollback', () => {
     expect(shouldPlayHudAlertSound(null, 1000, true)).toBe(false);
     expect(shouldPlayHudAlertSound(null, 1000, false)).toBe(true);
     expect(shouldPlayHudAlertSound(1000, 1000 + HUD_ALERT_SOUND_MIN_INTERVAL_MS - 1, false)).toBe(
@@ -586,6 +586,8 @@ describe('HUD minimal mode', () => {
     expect(shouldPlayHudAlertSound(1000, 1000 + HUD_ALERT_SOUND_MIN_INTERVAL_MS, false)).toBe(
       true
     );
+    // NTP 时钟回拨（nowMs < lastPlayedAtMs）不可锁死声音节流
+    expect(shouldPlayHudAlertSound(1000, 900, false)).toBe(true);
   });
 
   it('renders HUD row plugin badges outside the 5-column hud-quote-row grid and overlays minimal notices without clipping stocks', () => {

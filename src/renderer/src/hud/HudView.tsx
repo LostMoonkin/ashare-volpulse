@@ -56,7 +56,7 @@ export function shouldPlayHudAlertSound(
   minIntervalMs = HUD_ALERT_SOUND_MIN_INTERVAL_MS
 ): boolean {
   if (muted) return false;
-  if (lastPlayedAtMs !== null && nowMs - lastPlayedAtMs < minIntervalMs) {
+  if (lastPlayedAtMs !== null && nowMs >= lastPlayedAtMs && nowMs - lastPlayedAtMs < minIntervalMs) {
     return false;
   }
   return true;

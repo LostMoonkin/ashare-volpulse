@@ -238,7 +238,7 @@ export function PluginImportModal({
           {mismatch ? (
             <button
               type="button"
-              className="btn btn-surge"
+              className="btn btn-danger"
               disabled={committing}
               onClick={() => onConfirm(true)}
             >

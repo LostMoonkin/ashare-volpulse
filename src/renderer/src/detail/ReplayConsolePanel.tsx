@@ -209,7 +209,7 @@ export function buildPendingPluginConfigOverridesPatch(
     for (const field of globalFields) {
       const draftKey = `${plugin.id}:global:${field.key}`;
       if (!(draftKey in drafts)) continue;
-      const currentVal = baseCfg.global[field.key] ?? field.default;
+      const currentVal = field.key in baseCfg.global ? baseCfg.global[field.key] : field.default;
       if (field.type === 'number') {
         const raw = drafts[draftKey].trim();
         if (!raw) {
@@ -249,7 +249,7 @@ export function buildPendingPluginConfigOverridesPatch(
         const field = fieldByKey.get(fieldKey);
         if (!field) continue;
         const existingSymCfg = nextPerSymbol[sym] ?? baseCfg.perSymbol[sym] ?? {};
-        const currentVal = existingSymCfg[fieldKey] ?? field.default;
+        const currentVal = fieldKey in existingSymCfg ? existingSymCfg[fieldKey] : field.default;
         if (field.type === 'number') {
           const raw = rawDraft.trim();
           if (!raw) {
@@ -349,7 +349,9 @@ export interface ReplayConsoleContentProps {
   onPatchParams: (patch: Partial<ReplayMonitorParams>) => void;
   onCommitParamDraft: () => void;
   onResetParams: () => void;
-  onApplyParamsToLive: (pendingPluginOverrides?: Record<string, PluginConfigValues> | null) => void;
+  onApplyParamsToLive: (
+    pendingPluginOverrides?: Record<string, PluginConfigValues> | null
+  ) => void | Promise<boolean>;
   onRestart: () => void;
   onStep: (delta: number) => void;
   onTogglePlay: () => void;
@@ -672,10 +674,11 @@ export function ReplayConsoleContent({
                     replayPlugins,
                     pluginInputDrafts
                   );
-                  if (pendingOverrides) {
-                    setPluginInputDrafts({});
-                  }
-                  onApplyParamsToLive(pendingOverrides);
+                  void Promise.resolve(onApplyParamsToLive(pendingOverrides)).then((ok) => {
+                    if (ok !== false && pendingOverrides) {
+                      setPluginInputDrafts({});
+                    }
+                  });
                 }}
               >
                 应用为实盘配置
@@ -1165,8 +1168,11 @@ export function ReplayConsoleContent({
                             replayPlugins,
                             pluginInputDrafts
                           );
-                          setPluginInputDrafts({});
-                          onApplyParamsToLive(pendingOverrides);
+                          void Promise.resolve(onApplyParamsToLive(pendingOverrides)).then((ok) => {
+                            if (ok !== false) {
+                              setPluginInputDrafts({});
+                            }
+                          });
                         }}
                       >
                         应用插件参数到实盘
@@ -1312,7 +1318,7 @@ export function ReplayConsoleContent({
                           return next;
                         });
                         if (!raw) {
-                          if (field.nullable) onCommit(null);
+                          if (field.nullable && val !== null) onCommit(null);
                           return;
                         }
                         const parsed = Number(raw);
@@ -1433,7 +1439,9 @@ export function ReplayConsoleContent({
                             renderReplayField(
                               field,
                               `${plugin.id}:global:${field.key}`,
-                              currentCfg.global[field.key] ?? field.default,
+                              field.key in currentCfg.global
+                                ? currentCfg.global[field.key]
+                                : field.default,
                               (nextVal) => updateGlobalField(field.key, nextVal)
                             )
                           )}
@@ -1461,7 +1469,9 @@ export function ReplayConsoleContent({
                               renderReplayField(
                                 field,
                                 `${plugin.id}:sym:${selectedSymbol}:${field.key}`,
-                                currentSymbolCfg[field.key] ?? field.default,
+                                field.key in currentSymbolCfg
+                                  ? currentSymbolCfg[field.key]
+                                  : field.default,
                                 (nextVal) => updatePerSymbolField(selectedSymbol, field.key, nextVal)
                               )
                             )}
@@ -1697,6 +1707,7 @@ export function ReplayConsolePanel({
 
   const selectedSymbolRef = useRef(selectedSymbol);
   const replayMutedRef = useRef(replayMuted);
+  const busyCountRef = useRef(0);
   const busyRef = useRef(busy);
   const playingRef = useRef(false);
   const hasBootstrappedRef = useRef(false);
@@ -1710,6 +1721,19 @@ export function ReplayConsolePanel({
   selectedSymbolRef.current = selectedSymbol;
   replayMutedRef.current = replayMuted;
   busyRef.current = busy;
+
+  const beginBusy = useCallback(() => {
+    busyCountRef.current += 1;
+    busyRef.current = true;
+    setBusy(true);
+  }, []);
+
+  const endBusy = useCallback(() => {
+    busyCountRef.current = Math.max(0, busyCountRef.current - 1);
+    const nextBusy = busyCountRef.current > 0;
+    busyRef.current = nextBusy;
+    setBusy(nextBusy);
+  }, []);
 
   const clearFlash = useCallback(() => {
     if (flashTimerRef.current) {
@@ -1795,7 +1819,14 @@ export function ReplayConsolePanel({
     let cancelled = false;
 
     const bootstrap = async () => {
-      setBusy(true);
+      let releasedBusy = false;
+      const releaseBootstrapBusy = () => {
+        if (!releasedBusy) {
+          releasedBusy = true;
+          endBusy();
+        }
+      };
+      beginBusy();
       try {
         const current = await window.api.getReplayState();
         if (cancelled) return;
@@ -1812,7 +1843,7 @@ export function ReplayConsolePanel({
         const finalizeBootstrap = (state: ReplaySessionState, consumedSeq?: number) => {
           hasBootstrappedRef.current = true;
           applyIncomingState(state, true);
-          setBusy(false);
+          releaseBootstrapBusy();
           if (consumedSeq !== undefined) {
             handledLaunchSeqRef.current = consumedSeq;
             onLaunchRequestConsumed?.(consumedSeq);
@@ -1836,7 +1867,7 @@ export function ReplayConsolePanel({
       } catch {
         // IPC 异常时保持静默降级，避免未捕获 Promise 拒绝
       } finally {
-        if (!cancelled) setBusy(false);
+        releaseBootstrapBusy();
       }
     };
 
@@ -1845,7 +1876,7 @@ export function ReplayConsolePanel({
     return () => {
       cancelled = true;
     };
-  }, [applyIncomingState, launchRequest, onLaunchRequestConsumed]);
+  }, [applyIncomingState, beginBusy, endBusy, launchRequest, onLaunchRequestConsumed]);
 
   // 当前所选标的被配置/自选列表移除时安全回退至沪深两市
   useEffect(() => {
@@ -1941,16 +1972,16 @@ export function ReplayConsolePanel({
   }, [paramDraft, replayState?.params]);
 
   const handleSelectDate = (tradeDate: string) => {
-    setBusy(true);
+    beginBusy();
     void window.api
       .loadReplayDate(tradeDate)
       .then((next) => applyIncomingState(next, true))
       .catch(() => {})
-      .finally(() => setBusy(false));
+      .finally(endBusy);
   };
 
   const handleRefreshDates = async () => {
-    setBusy(true);
+    beginBusy();
     try {
       const dates = await window.api.getReplayAvailableDates();
       const curDate = replayState?.tradeDate;
@@ -1960,7 +1991,7 @@ export function ReplayConsolePanel({
     } catch {
       // 忽略异常防止崩溃
     } finally {
-      setBusy(false);
+      endBusy();
     }
   };
 
@@ -1993,8 +2024,8 @@ export function ReplayConsolePanel({
 
   const handleApplyParamsToLive = async (
     pendingPluginOverrides?: Record<string, PluginConfigValues> | null
-  ) => {
-    setBusy(true);
+  ): Promise<boolean> => {
+    beginBusy();
     setApplyError(null);
     try {
       if (pendingPluginUpdateRef.current) {
@@ -2018,11 +2049,13 @@ export function ReplayConsolePanel({
         setApplyTip(null);
         applyTipTimerRef.current = null;
       }, 2500);
+      return true;
     } catch (err: unknown) {
       setApplyTip(null);
       setApplyError(err instanceof Error ? err.message : '应用至实盘失败');
+      return false;
     } finally {
-      setBusy(false);
+      endBusy();
     }
   };
 
@@ -2069,7 +2102,7 @@ export function ReplayConsolePanel({
       onCommitParamDraft={handleCommitParamDraft}
       onResetParams={handleResetParams}
       onApplyParamsToLive={(pendingPluginOverrides) =>
-        void handleApplyParamsToLive(pendingPluginOverrides)
+        handleApplyParamsToLive(pendingPluginOverrides)
       }
       onRestart={() => {
         lastSoundKeyRef.current = null;
@@ -2110,7 +2143,7 @@ export function ReplayConsolePanel({
       onUpdateReplayPlugins={(patch) => {
         const rpc = window.api.updateReplayPlugins?.(patch);
         if (!rpc) return;
-        setBusy(true);
+        beginBusy();
         const tracked = rpc
           .then((next) => applyIncomingState(next, false))
           .catch(() => {})
@@ -2118,7 +2151,7 @@ export function ReplayConsolePanel({
             if (pendingPluginUpdateRef.current === tracked) {
               pendingPluginUpdateRef.current = null;
             }
-            setBusy(false);
+            endBusy();
           });
         pendingPluginUpdateRef.current = tracked;
       }}

@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
   resolveShellStateTransition,
+  shouldHideDetailOnEscape,
   shouldKeepSelectedSymbol,
 } from '../../src/renderer/src/detail/DetailView';
 import { CustomProviderSection } from '../../src/renderer/src/detail/settings/CustomProviderSection';
@@ -230,6 +231,8 @@ describe('DetailView race guards and renderer theme contracts', () => {
     expect(css).toContain('.selectable-text');
     expect(css).toContain('.hud-quote-plugin-badges');
     expect(css).toContain('.hud-minimal-notice-overlay');
+    expect(css).toMatch(/\.hud-minimal-notice-overlay\s*\{[^}]*bottom:\s*7px;/);
+    expect(css).not.toMatch(/\.hud-minimal-notice-overlay\s*\{[^}]*top:\s*28px;/);
     expect(css).toMatch(/\.watchlist-manage-row\s*\{[^}]*flex-wrap:\s*wrap;/);
     expect(css).toMatch(/@media\s*\(max-width:\s*720px\)\s*\{[^}]*\.metric-grid,[^}]*\.retention-grid[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
     expect(css).toMatch(/\.cleanup-item-path\s*\{[^}]*user-select:\s*text;/);
@@ -243,5 +246,26 @@ describe('DetailView race guards and renderer theme contracts', () => {
     const retentionSrc = fs.readFileSync(retentionPath, 'utf8');
     expect(retentionSrc).toContain('var(--color-success, #3fb950)');
     expect(retentionSrc).not.toContain('var(--color-up');
+  });
+
+  it('guards DetailView Escape shortcut against IME composition, modifier keys, prevented events, and open modals', () => {
+    expect(shouldHideDetailOnEscape({ key: 'Escape', modalOpen: false })).toBe(true);
+    expect(
+      shouldHideDetailOnEscape({ key: 'Escape', modalOpen: false, isComposing: true })
+    ).toBe(false);
+    expect(
+      shouldHideDetailOnEscape({ key: 'Escape', modalOpen: false, ctrlKey: true })
+    ).toBe(false);
+    expect(
+      shouldHideDetailOnEscape({ key: 'Escape', modalOpen: false, metaKey: true })
+    ).toBe(false);
+    expect(
+      shouldHideDetailOnEscape({ key: 'Escape', modalOpen: false, altKey: true })
+    ).toBe(false);
+    expect(
+      shouldHideDetailOnEscape({ key: 'Escape', modalOpen: false, defaultPrevented: true })
+    ).toBe(false);
+    expect(shouldHideDetailOnEscape({ key: 'Escape', modalOpen: true })).toBe(false);
+    expect(shouldHideDetailOnEscape({ key: 'Enter', modalOpen: false })).toBe(false);
   });
 });
