@@ -42,11 +42,19 @@ export type ThresholdAlertCategory =
   | 'CHANGE_PCT'
   | 'PLUGIN';
 
-/** IEEE 754 浮点边界容差，避免精确整点涨跌幅（如 10.70/10.00 = 6.999999999999992）漏触发 */
+/** IEEE 754 浮点边界容差（用于涨跌幅与价格等 <= 1e4 量级数值比较） */
 const THRESHOLD_BOUNDARY_EPSILON = 1e-9;
 
-/** 将亿元阈值精确换算为人民币元（保留最多 4 位小数整数缩放，避免 thresholdYi * 1e8 浮点上偏） */
+/** 按人民币金额量级缩放的浮点比较容差（1 万亿量级下 ~1 元，避免 1e-9 在 float64 大数上变成空操作） */
+function getCnyComparisonEpsilon(thresholdCny: number): number {
+  return Math.max(THRESHOLD_BOUNDARY_EPSILON, Math.abs(thresholdCny) * 1e-12);
+}
+
+/** 将亿元阈值精确换算为人民币元（常规 4 位小数内用整数缩放防上偏，极小正数退回直接相乘防坍缩为 0） */
 function yiToCny(thresholdYi: number): number {
+  if (thresholdYi < 1e-4) {
+    return thresholdYi * YI_IN_CNY;
+  }
   return Math.round(thresholdYi * 10_000) * (YI_IN_CNY / 10_000);
 }
 
@@ -463,8 +471,10 @@ export class ThresholdAlertEngine {
       for (const thresholdYi of rules.turnoverMilestonesYi) {
         if (!isFiniteNumber(thresholdYi) || thresholdYi <= 0) continue;
         const thresholdCny = yiToCny(thresholdYi);
+        if (!isFiniteNumber(thresholdCny) || thresholdCny <= 0) continue;
+        const cnyEps = getCnyComparisonEpsilon(thresholdCny);
         const ruleKey = buildThresholdRuleKey(MARKET_TOTAL_SYMBOL, 'MARKET_MILESTONE', thresholdYi);
-        const conditionMet = obs.cumTurnover + THRESHOLD_BOUNDARY_EPSILON >= thresholdCny;
+        const conditionMet = obs.cumTurnover + cnyEps >= thresholdCny;
         const shouldTrigger = this.stepRegularRule(ruleKey, conditionMet);
         if (shouldTrigger) {
           out.push(
@@ -514,10 +524,12 @@ export class ThresholdAlertEngine {
       if (!isFiniteNumber(obs.predictedFullDayTurnover) || obs.predictedFullDayTurnover <= 0) return;
 
       const thresholdCny = yiToCny(thresholdYi);
+      if (!isFiniteNumber(thresholdCny) || thresholdCny <= 0) return;
+      const cnyEps = getCnyComparisonEpsilon(thresholdCny);
       const conditionMet =
         ruleType === 'MARKET_PREDICT_ABOVE'
-          ? obs.predictedFullDayTurnover + THRESHOLD_BOUNDARY_EPSILON >= thresholdCny
-          : obs.predictedFullDayTurnover - THRESHOLD_BOUNDARY_EPSILON <= thresholdCny;
+          ? obs.predictedFullDayTurnover + cnyEps >= thresholdCny
+          : obs.predictedFullDayTurnover - cnyEps <= thresholdCny;
       const shouldTrigger = this.stepRegularRule(ruleKey, conditionMet);
       if (shouldTrigger) {
         out.push(

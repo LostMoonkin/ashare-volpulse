@@ -181,6 +181,9 @@ async function initServices(): Promise<void> {
         syncShellState(runtime);
       }
     },
+    onDetailShown: () => {
+      runtime.interactiveReplayController?.setViewActive(true);
+    },
     onDetailHidden: () => {
       runtime.interactiveReplayController?.setViewActive(false);
       void runtime.interactiveReplayController?.pause().catch(() => {});

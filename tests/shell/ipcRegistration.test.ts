@@ -163,5 +163,32 @@ describe('Main IPC domain registration', () => {
     expect(handlers.get(IPC_CHANNELS.UPDATE_SET_MIRROR_PREFERENCE)!({}, 'github')).toEqual({
       mirrorPreference: 'github',
     });
+
+    // 7. REPLAY_APPLY_PARAMS_TO_LIVE 部分插件保存失败时显式报错且仅清理成功插件的覆写
+    const markAppliedToLive = vi.fn(async () => ({}) as unknown);
+    runtime.monitorSettingsStore = {
+      update: vi.fn((p: unknown) => p),
+    } as unknown as MainRuntimeContainer['monitorSettingsStore'];
+    runtime.interactiveReplayController = {
+      getEffectiveParams: vi.fn(() => ({ slopeWindow: 5 })),
+      getReplayPluginConfigOverrides: vi.fn(() => ({
+        'plugin.ok': { global: { a: 1 }, perSymbol: {} },
+        'plugin.fail': { global: { b: 2 }, perSymbol: {} },
+      })),
+      markAppliedToLive,
+    } as unknown as MainRuntimeContainer['interactiveReplayController'];
+    runtime.pluginHost = {
+      savePluginConfig: vi.fn(async (id: string) => {
+        if (id === 'plugin.fail') throw new Error('disk write failed');
+      }),
+    } as unknown as MainRuntimeContainer['pluginHost'];
+
+    await expect(
+      handlers.get(IPC_CHANNELS.REPLAY_APPLY_PARAMS_TO_LIVE)!({})
+    ).rejects.toThrow(/部分插件参数应用至实盘失败/);
+    expect(markAppliedToLive).toHaveBeenCalledWith(
+      { slopeWindow: 5 },
+      { clearedPluginOverrideIds: ['plugin.ok'] }
+    );
   });
 });

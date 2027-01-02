@@ -134,6 +134,7 @@ export interface WindowManagerOptions {
   onHudSizeCommitted?: (size: WindowSize) => void;
   onZoomShortcut?: (action: UiZoomShortcutAction, view: 'hud' | 'detail') => void;
   onStateChanged: () => void;
+  onDetailShown?: () => void;
   onDetailHidden?: () => void;
   onWindowReady?: (win: BrowserWindow, view: 'hud' | 'detail') => void;
 }
@@ -615,7 +616,14 @@ export class WindowManager {
       this.options.onWindowReady?.(win, 'detail');
     });
 
-    win.on('show', () => this.emitStateChanged());
+    win.on('show', () => {
+      this.emitStateChanged();
+      this.options.onDetailShown?.();
+    });
+    win.on('restore', () => {
+      this.emitStateChanged();
+      this.options.onDetailShown?.();
+    });
     win.on('hide', () => {
       this.emitStateChanged();
       this.options.onDetailHidden?.();

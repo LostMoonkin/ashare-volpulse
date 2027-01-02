@@ -965,5 +965,52 @@ describe('thresholdRules validation and sanitization', () => {
       '600519.SH:CHANGE_PCT_BELOW:-7',
       '300750.SZ:CHANGE_PCT_BELOW:-3',
     ]);
+
+    // 验证万亿大额成交额量级下按比例缩放容差与 yiToCny 精确换算（1024.13*1e8 = 102413000000.00002 且 1e12 处 1 ULP = 2^-12）
+    const largeEngine = new ThresholdAlertEngine();
+    largeEngine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 35,
+      marketRules: {
+        turnoverMilestonesYi: [1024.13],
+        predictedAboveYi: 10000,
+        predictedBelowYi: null,
+      },
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 1000 * YI_IN_CNY,
+        predictedFullDayTurnover: 9000 * YI_IN_CNY,
+        minuteIndex: 35,
+      },
+    });
+    const largeCross = largeEngine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS + 3_000,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 36,
+      marketRules: {
+        turnoverMilestonesYi: [1024.13],
+        predictedAboveYi: 10000,
+        predictedBelowYi: null,
+      },
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 102_413_000_000, // 精确 1024.13 亿元（未修正时 1024.13*1e8 为 102413000000.00002）
+        predictedFullDayTurnover: 1e12 - 2 ** -12, // 万亿量级低 1 ULP，1e-9 为空操作，必须依赖按量级缩放容差
+        minuteIndex: 36,
+      },
+    });
+    expect(largeCross.triggeredEvents.map((e) => e.ruleKey)).toEqual([
+      'MARKET_TOTAL:MARKET_MILESTONE:1024.13',
+      'MARKET_TOTAL:MARKET_PREDICT_ABOVE:10000',
+    ]);
   });
 });

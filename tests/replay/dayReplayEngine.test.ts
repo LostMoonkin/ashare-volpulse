@@ -670,5 +670,21 @@ describe('DayReplayEngine', () => {
     expect(stock?.quote?.open).toBe(1450);
     expect(stock?.quote?.high).toBe(1450);
     expect(stock?.prevFullDayTurnover).toBeNull();
+
+    // 4. avg_5d 模式下 custom + customCybScopeGroup='tx_sina' 应复用同口径 tencent 历史完整日
+    db.upsertTradingDays([{ date: '2026-11-23', isOpen: true }]);
+    seedFullTradingDay(db, '2026-11-23', { source: 'tencent' });
+    const avgEngine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-25',
+      stepIntervalMs: 0,
+      baselineMode: 'avg_5d',
+      customCybScopeGroup: 'tx_sina',
+    });
+    const avgSummary = avgEngine.runAllSteps();
+    const avgCyb = avgSummary.finalState.indices.find((i) => i.symbol === '399006.SZ');
+    expect(avgCyb?.degraded).toBe(false);
+    expect(avgCyb?.baselineMeta?.effectiveMode).toBe('avg_5d');
+    expect(avgCyb?.baselineMeta?.sampleDays).toBe(2);
   });
 });

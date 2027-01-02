@@ -727,27 +727,84 @@ export default {
     expect(loaded.alerts.some((a) => a.message.includes('15:00 收盘触发'))).toBe(true);
     expect(loaded.alerts.some((a) => a.message.includes('09:25 竞价触发'))).toBe(true);
 
-    // 2. restart() 必须抛出 step 0 竞价信号，且播放步进热路径 0 次调用 pluginHost.getSnapshot()
+    // 2. restart() 与 play()（从 step 240 回绕至 0）均必须抛出 step 0 竞价信号；
+    //    播放步进热路径即使中途触发 notifyRecordedDataUpdated，也 0 次调 getSnapshot 且不再每帧查库
     const snapSpy = vi.spyOn(host, 'getSnapshot');
+    const summarySpy = vi.spyOn(db, 'getRecordedDateSummaries');
     const restarted = await controller.restart();
     expect(restarted.newlyTriggeredAlerts.some((a) => a.message.includes('09:25 竞价触发'))).toBe(
       true
     );
     snapSpy.mockClear();
-    for (let i = 0; i < 10; i++) {
+    summarySpy.mockClear();
+    for (let i = 0; i < 5; i++) {
+      timerHolder.tick?.();
+    }
+    // 播放中触发一次录制数据更新：失效缓存后仅允许在下次步进回填 1 次，不得每帧重复查库
+    controller.notifyRecordedDataUpdated(['2026-11-25']);
+    for (let i = 0; i < 5; i++) {
       timerHolder.tick?.();
     }
     expect(snapSpy).toHaveBeenCalledTimes(0);
+    expect(summarySpy).toHaveBeenCalledTimes(1);
     snapSpy.mockRestore();
+    summarySpy.mockRestore();
 
     await controller.pause();
+    await controller.seek(240);
+    const wrappedPlay = await controller.play();
+    expect(wrappedPlay.stepIndex).toBe(0);
+    expect(wrappedPlay.newlyTriggeredAlerts.some((a) => a.message.includes('09:25 竞价触发'))).toBe(
+      true
+    );
+    await controller.pause();
 
-    // 3. 视图隐藏后 notifyRecordedDataUpdated 不立即后台重算
+    // 3. 视图隐藏后 notifyRecordedDataUpdated 延迟重算，恢复活跃 setViewActive(true) 自动刷盘
     const runSpy = vi.spyOn(host, 'runReplayDay');
     controller.setViewActive(false);
     controller.notifyRecordedDataUpdated(['2026-11-25']);
     await new Promise((r) => setTimeout(r, 40));
     expect(runSpy).toHaveBeenCalledTimes(0);
+    controller.setViewActive(true);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(runSpy).toHaveBeenCalledTimes(1);
+
+    // 3b. 后台异步重算在途时点击 play()：作废旧世代且不泄漏 activeRecomputeGeneration，停播后自动刷新
+    let releaseStale!: () => void;
+    let staleCallCount = 0;
+    runSpy.mockImplementation(async (req) => {
+      staleCallCount += 1;
+      if (staleCallCount === 1) {
+        await new Promise<void>((r) => {
+          releaseStale = r;
+        });
+        return {
+          generation: req.generation,
+          tradeDate: req.tradeDate,
+          bySymbol: {},
+          signals: [],
+          stats: [{ pluginId: 'test.close-auction-sig', pluginName: 'STALE', triggerCount: 99, totalEvalMs: 1, avgEvalMs: 1, error: null }],
+          error: null,
+        };
+      }
+      return {
+        generation: req.generation,
+        tradeDate: req.tradeDate,
+        bySymbol: {},
+        signals: [],
+        stats: [{ pluginId: 'test.close-auction-sig', pluginName: 'FRESH', triggerCount: 2, totalEvalMs: 1, avgEvalMs: 1, error: null }],
+        error: null,
+      };
+    });
+    controller.notifyRecordedDataUpdated(['2026-11-25']);
+    await new Promise((r) => setTimeout(r, 20));
+    await controller.play();
+    releaseStale();
+    await new Promise((r) => setTimeout(r, 20));
+    // 旧世代响应绝不可在播放中覆写帧缓存
+    expect(controller.getState().replayPlugins?.stats[0]?.pluginName).not.toBe('STALE');
+    const pausedAfterRace = await controller.pause();
+    expect(pausedAfterRace.replayPlugins?.stats[0]?.pluginName).toBe('FRESH');
     runSpy.mockRestore();
 
     // 4. 临时修改参数后再卸载插件，syncPluginsChanged 必须清理残留覆写，防止 isCustomConfig 卡死为 true

@@ -130,7 +130,7 @@ export function calcPluginVolumePriceQuadrant(
     return null;
   }
   let price: number | null = symbolView.quote?.price ?? null;
-  if (symbolView.quote === null && Array.isArray(symbolView.todaySeries)) {
+  if (!symbolView.quote && Array.isArray(symbolView.todaySeries)) {
     for (let i = symbolView.todaySeries.length - 1; i >= 0; i--) {
       const p = symbolView.todaySeries[i]?.price;
       if (typeof p === 'number' && Number.isFinite(p) && p > 0) {
