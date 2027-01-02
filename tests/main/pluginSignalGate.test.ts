@@ -101,5 +101,27 @@ describe('PluginSignalGate', () => {
       gate2.evaluate(makeSignal({ signalKey: 'DAY_101', cooldownMinutes: 0 }), baseTime + 1000)
     ).toMatchObject({ allowed: false, reason: 'rate_limit_day' });
     expect(gate2.getDailyCount('community.demo')).toBe(100);
+
+    // P2-12 回归：重启水合非 oncePerDay 规则的冷却时间戳，冷却期内绝不重复触发
+    const gate3 = new PluginSignalGate();
+    const cooldownKey = buildPluginRuleKey('community.demo', '600519.SH', 'VWAP_BUY');
+    gate3.resetForTradeDate(
+      '2026-12-25',
+      [cooldownKey],
+      { 'community.demo': 1 },
+      { [cooldownKey]: baseTime }
+    );
+    expect(
+      gate3.evaluate(
+        makeSignal({ signalKey: 'VWAP_BUY', oncePerDay: false, cooldownMinutes: 10 }),
+        baseTime + 4 * 60_000
+      )
+    ).toMatchObject({ allowed: false, reason: 'cooldown' });
+    expect(
+      gate3.evaluate(
+        makeSignal({ signalKey: 'VWAP_BUY', oncePerDay: false, cooldownMinutes: 10 }),
+        baseTime + 10 * 60_000
+      )
+    ).toMatchObject({ allowed: true });
   });
 });

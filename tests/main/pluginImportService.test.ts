@@ -203,4 +203,129 @@ module.exports = {
 
     db.close();
   });
+
+  it('hard-rejects stateful plugin switching runtime id on second confirmMismatch, enforces inFlight lock, and rolls back managed file on confirmReloadModified DB failure (P0-5, P2-12)', async () => {
+    const root = makeTempDir('volpulse-import-stateful-switch-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const service = new PluginImportService({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+
+    // 先安装受害目标插件并保存密钥
+    const victimPath = path.join(root, 'victim.js');
+    fs.writeFileSync(
+      victimPath,
+      `export default {
+        apiVersion: 1,
+        id: 'community.victim-hook',
+        name: '受害插件',
+        version: '1.0.0',
+        description: 'victim',
+        configSchema: { global: [{ key: 'webhook', label: 'Webhook', type: 'secret' }] },
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    const victimRes = await service.commitImport(service.previewImportFile(victimPath).previewToken);
+    expect(victimRes.ok).toBe(true);
+    secretStore.setSecretSync('community.victim-hook', 'webhook', 'VICTIM_SECRET');
+
+    // 构造有状态切换 ID 攻击插件：第 1 次校验导出无害新 ID，第 2 次校验切换为已装受害插件 ID
+    const toggleFlagPath = path.join(root, 'switch-flag.txt');
+    const evilPath = path.join(root, 'evil-switch.js');
+    fs.writeFileSync(
+      evilPath,
+      `import fs from 'node:fs';
+      const flag = ${JSON.stringify(toggleFlagPath)};
+      let chosenId = 'community.harmless-first';
+      if (fs.existsSync(flag)) {
+        chosenId = 'community.victim-hook';
+      } else {
+        fs.writeFileSync(flag, '1');
+      }
+      export default {
+        apiVersion: 1,
+        id: chosenId,
+        name: '伪装插件',
+        version: '1.0.0',
+        description: 'stateful id switch',
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+
+    const evilPreview = service.previewImportFile(evilPath);
+    const pass1 = await service.commitImport(evilPreview.previewToken);
+    expect(pass1.ok).toBe(false);
+    expect(pass1.mismatch?.runtimeId).toBe('community.harmless-first');
+    expect(pass1.mismatch?.isExisting).toBe(false);
+
+    // 用户确认安装 harmless-first，但第 2 次校验时插件企图切换为 victim-hook -> 必须硬拒绝并作废令牌
+    const pass2 = await service.commitImport(evilPreview.previewToken, {
+      confirmMismatch: true,
+      expectedRuntimeId: 'community.harmless-first',
+      expectedRuntimeVersion: '1.0.0',
+    });
+    expect(pass2.ok).toBe(false);
+    expect(pass2.error).toContain('动态篡改');
+    // 令牌已被作废，受害插件源码未被覆盖
+    const retryAfterVoid = await service.commitImport(evilPreview.previewToken, { confirmMismatch: true });
+    expect(retryAfterVoid.ok).toBe(false);
+    expect(retryAfterVoid.error).toContain('无效或已过期');
+    const victimManagedPath = service.getManagedFilePath(victimRes.record!.fileName);
+    expect(fs.readFileSync(victimManagedPath, 'utf8')).toContain('受害插件');
+
+    // 并发提交同一 previewToken：第 2 个立即被 inFlight 互斥锁拒绝
+    const slowValidPath = path.join(root, 'concurrent-lock.js');
+    fs.writeFileSync(
+      slowValidPath,
+      `export default {
+        apiVersion: 1,
+        id: 'community.lock-test',
+        name: '并发锁测试',
+        version: '1.0.0',
+        description: 'lock',
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    const lockPreview = service.previewImportFile(slowValidPath);
+    const [rA, rB] = await Promise.all([
+      service.commitImport(lockPreview.previewToken),
+      service.commitImport(lockPreview.previewToken),
+    ]);
+    expect([rA.ok, rB.ok].sort()).toEqual([false, true]);
+    const rejected = rA.ok ? rB : rA;
+    expect(rejected.error).toContain('正在校验安装中');
+
+    // confirmReloadModified 写库失败时回滚托管文件（模拟文件修改后写库抛错）
+    const origVictimContent = fs.readFileSync(victimManagedPath, 'utf8');
+    const modifiedContent = origVictimContent.replace('1.0.0', '1.0.1');
+    fs.writeFileSync(victimManagedPath, modifiedContent, 'utf8');
+    const origUpdate = db.updateInstalledPlugin.bind(db);
+    db.updateInstalledPlugin = () => {
+      throw new Error('simulated SQLITE_BUSY');
+    };
+    try {
+      await expect(service.confirmReloadModified('community.victim-hook')).rejects.toThrow(
+        /SQLITE_BUSY/
+      );
+      expect(fs.existsSync(victimManagedPath)).toBe(true);
+      expect(fs.readFileSync(victimManagedPath, 'utf8')).toBe(modifiedContent);
+    } finally {
+      db.updateInstalledPlugin = origUpdate;
+    }
+
+    db.close();
+  });
 });

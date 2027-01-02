@@ -9,6 +9,7 @@ import {
   PLUGIN_ALERT_MAX_QUEUE,
   PLUGIN_ALERT_TIMEOUT_MS,
   PLUGIN_MAX_LOGS_PER_PLUGIN,
+  PLUGIN_SCHEDULE_TIMEOUT_MS,
 } from '../../shared/constants';
 import {
   buildTruncatedReplayMarketTotalView,
@@ -77,7 +78,10 @@ const parentPort = (
 ).parentPort;
 
 const IS_VALIDATE_ONLY_MODE = process.argv.includes('--validate-only');
+const IS_REPLAY_WORKER_MODE = process.argv.includes('--replay-worker');
+const WORKER_RUNTIME_MODE: PluginRuntimeMode = IS_REPLAY_WORKER_MODE ? 'REPLAY' : 'LIVE';
 let currentEnteredPluginId: string | null = null;
+let exitingForFatal = false;
 
 function collectAllLoadedSecretValues(): string[] {
   const values: string[] = [];
@@ -94,7 +98,7 @@ function collectAllLoadedSecretValues(): string[] {
 function emitEvalEnter(
   pluginId: string,
   seq: number,
-  kind: 'live' | 'replay' | 'lifecycle'
+  kind: 'live' | 'replay' | 'lifecycle' | 'background'
 ): void {
   currentEnteredPluginId = pluginId;
   sendToHost({ type: 'eval-enter', pluginId, seq, kind });
@@ -116,7 +120,7 @@ process.on('unhandledRejection', (reason: unknown) => {
     timestampMs: Date.now(),
     level: 'error',
     message: `未捕获异步拒绝 (unhandledRejection): ${safe}`,
-    mode: 'LIVE',
+    mode: WORKER_RUNTIME_MODE,
   };
   if (targetRt) {
     targetRt.logs.push(entry);
@@ -136,7 +140,7 @@ process.on('uncaughtException', (err: Error) => {
     timestampMs: Date.now(),
     level: 'error',
     message: `未捕获异常 (uncaughtException): ${safe}`,
-    mode: 'LIVE',
+    mode: WORKER_RUNTIME_MODE,
   };
   if (targetRt) {
     targetRt.logs.push(entry);
@@ -145,13 +149,22 @@ process.on('uncaughtException', (err: Error) => {
     }
   }
   sendToHost({ type: 'log', pluginId: targetId, entry });
+  // 致命未捕获异常后主动退出，由宿主感知崩溃并执行有界重启/隔离，避免受污染子进程继续运行
+  if (!exitingForFatal) {
+    exitingForFatal = true;
+    setImmediate(() => process.exit(1));
+  }
 });
 
 function sendToHost(msg: WorkerToHostMessage): void {
-  if (parentPort) {
-    parentPort.postMessage(msg);
-  } else if (typeof process.send === 'function') {
-    process.send(msg);
+  try {
+    if (parentPort) {
+      parentPort.postMessage(msg);
+    } else if (typeof process.send === 'function') {
+      process.send(msg);
+    }
+  } catch {
+    // 忽略主进程通道已关闭或管道断开时的发送异常
   }
 }
 
@@ -315,27 +328,45 @@ function setupPluginSchedule(rt: LoadedPluginRuntime): void {
       marketTotalCumTurnoverCny: null,
       symbols: [],
     };
+    const capturedSecrets: PluginSecretsMap = Object.freeze({ ...rt.spec.secrets });
     const ctx: PluginScheduleContext = {
       pluginId: rt.manifest.id,
       mode: 'LIVE',
       isReplay: false,
       timestampMs: Date.now(),
       config: deepFreeze(structuredClone(rt.spec.config)),
-      secrets: Object.freeze({ ...rt.spec.secrets }),
+      secrets: capturedSecrets,
       marketSummary: deepFreeze(structuredClone(summary)),
       state: rt.liveState,
       store: rt.liveStore,
       dataDir: rt.spec.dataDir,
       helpers,
-      log: createScopedLogger(rt.manifest.id, rt.spec.secrets, 'LIVE', rt.logs),
+      log: createScopedLogger(rt.manifest.id, capturedSecrets, 'LIVE', rt.logs),
     };
-    Promise.resolve()
-      .then(() => fn(ctx))
+
+    let hookPromise: Promise<unknown>;
+    emitEvalEnter(rt.manifest.id, 0, 'background');
+    try {
+      hookPromise = Promise.resolve(fn(ctx));
+    } catch (syncErr: unknown) {
+      hookPromise = Promise.reject(syncErr);
+    } finally {
+      emitEvalLeave(rt.manifest.id, 0);
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        reject(new Error(`onSchedule 执行超时（> ${PLUGIN_SCHEDULE_TIMEOUT_MS}ms）`));
+      }, PLUGIN_SCHEDULE_TIMEOUT_MS);
+    });
+
+    Promise.race([hookPromise, timeoutPromise])
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         appendAndEmitLog(
           rt.manifest.id,
-          rt.spec.secrets,
+          capturedSecrets,
           'error',
           `onSchedule 执行异常: ${msg}`,
           'LIVE',
@@ -343,6 +374,9 @@ function setupPluginSchedule(rt: LoadedPluginRuntime): void {
         );
       })
       .finally(() => {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+        }
         rt.scheduleInFlight = false;
       });
   }, intervalSec * 1000);
@@ -434,6 +468,9 @@ async function handleLoadPlugins(
         spec.format,
         spec.revision
       );
+      if (manifest.id !== spec.id) {
+        throw new Error(`插件运行时导出 id 不一致：期望 ${spec.id}，实际 ${manifest.id}`);
+      }
       const rt: LoadedPluginRuntime = {
         spec,
         plugin,
@@ -734,20 +771,31 @@ function pumpPluginAlertQueue(rt: LoadedPluginRuntime): void {
     const event = rt.alertQueue.shift()!;
     rt.alertActiveCount += 1;
 
+    const capturedSecrets: PluginSecretsMap = Object.freeze({ ...rt.spec.secrets });
     const ctx: PluginAlertContext = {
       pluginId: rt.manifest.id,
       mode: 'LIVE',
       isReplay: false,
       config: deepFreeze(structuredClone(rt.spec.config)),
-      secrets: Object.freeze({ ...rt.spec.secrets }),
+      secrets: capturedSecrets,
       state: rt.liveState,
       store: rt.liveStore,
       dataDir: rt.spec.dataDir,
       helpers,
-      log: createScopedLogger(rt.manifest.id, rt.spec.secrets, 'LIVE', rt.logs),
+      log: createScopedLogger(rt.manifest.id, capturedSecrets, 'LIVE', rt.logs),
     };
 
     const frozenEvent = deepFreeze(structuredClone(event));
+    let hookPromise: Promise<unknown>;
+    emitEvalEnter(rt.manifest.id, 0, 'background');
+    try {
+      hookPromise = Promise.resolve(fn(frozenEvent, ctx));
+    } catch (syncErr: unknown) {
+      hookPromise = Promise.reject(syncErr);
+    } finally {
+      emitEvalLeave(rt.manifest.id, 0);
+    }
+
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutHandle = setTimeout(() => {
@@ -755,12 +803,12 @@ function pumpPluginAlertQueue(rt: LoadedPluginRuntime): void {
       }, PLUGIN_ALERT_TIMEOUT_MS);
     });
 
-    Promise.race([Promise.resolve().then(() => fn(frozenEvent, ctx)), timeoutPromise])
+    Promise.race([hookPromise, timeoutPromise])
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         appendAndEmitLog(
           rt.manifest.id,
-          rt.spec.secrets,
+          capturedSecrets,
           'error',
           `onAlert 执行失败: ${msg}`,
           'LIVE',
@@ -836,6 +884,10 @@ async function handleRunReplayDay(
         loadedMod = { plugin: cached.plugin, manifest: cached.manifest };
       } else {
         loadedMod = await loadPluginModuleFromDisk(spec.filePath, spec.format, spec.revision);
+      }
+
+      if (loadedMod.manifest.id !== spec.id) {
+        throw new Error(`插件运行时导出 id 不一致：期望 ${spec.id}，实际 ${loadedMod.manifest.id}`);
       }
 
       if (!loadedMod.manifest.supportsReplay) {

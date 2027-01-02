@@ -158,12 +158,17 @@ export default {
         ],
       };
 
-      const curMa = maSeries[ctx.slotIndex];
+      // 实盘进行中分钟（elapsedSeconds < 60）尚未闭合写入 todaySeries，取最近已闭合槽位避免恒为 null
+      const evalSlot =
+        ctx.isReplay || ctx.elapsedSeconds >= 60
+          ? ctx.slotIndex
+          : Math.max(0, ctx.slotIndex - 1);
+      const curMa = maSeries[ctx.slotIndex] ?? maSeries[evalSlot] ?? null;
       if (
         allowIntraday &&
         ctx.isContinuousTrading &&
         ctx.minuteIndex !== null &&
-        ctx.minuteIndex >= maWindow &&
+        evalSlot >= maWindow &&
         curMa !== null &&
         curMa >= 35
       ) {

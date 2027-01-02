@@ -621,4 +621,181 @@ describe('Plugin system P0/P1/P2 hardening & blind-spot verification', () => {
     dbsToClose.pop();
     expect(secretStore.getAllPlainSecretValues()).toContain('SHUTDOWN_SECRET');
   });
+
+  it('faults synchronous onAlert infinite loop via background trace, bounds unknown-culprit watchdog restarts, reclaims idle worker on disable, unloads modified plugin in getSnapshot, and hydrates cooldowns (P1-7, P1-8, P2-10, P2-12)', async () => {
+    const root = makeTempDir('volpulse-g3-runtime-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+      liveWatchdogMs: 250,
+      watchdogIoGraceMs: 20,
+      maxCrashRestarts: 2,
+    });
+    hostsToDispose.push(host);
+
+    // 1. onAlert 同步死循环被 background 归属直接定位并熔断，不陷入无限重启循环
+    const hangAlertPath = path.join(root, 'hang-alert.js');
+    fs.writeFileSync(
+      hangAlertPath,
+      `export default {
+        apiVersion: 1,
+        id: 'community.hang-alert',
+        name: '告警死循环插件',
+        version: '1.0.0',
+        description: 'hangs synchronously inside onAlert',
+        subscribeAlerts: 'all',
+        onAlert() {
+          while (true) {}
+        },
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    expect((await host.commitImport(host.previewImportFile(hangAlertPath).previewToken)).ok).toBe(true);
+    host.notifyLiveAlert({
+      id: 1,
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-25',
+      minuteIndex: 5,
+      eventType: 'VOLUME_SLOPE',
+      direction: 'SURGE',
+      slope: 2.0,
+      windowMultiple: 1.8,
+      cumRatio: 0.2,
+      ruleKey: null,
+      thresholdMeta: null,
+      pluginMeta: null,
+      message: 'trigger',
+      createdAt: 1798165800000,
+      isSimulated: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const hangEval = await host.evaluateLiveFrame(makeLiveFrame('2026-12-25', 5));
+    expect(hangEval.timedOut).toBe(true);
+    const snapAfterHang = host.getSnapshot();
+    expect(snapAfterHang.plugins.find((p) => p.id === 'community.hang-alert')?.status).toBe('FAULTED');
+    expect(snapAfterHang.worker.crashRestartCount).toBe(0);
+    await host.uninstallPlugin('community.hang-alert');
+
+    // 2. 停用最后一个活跃插件应回收空闲常驻 Worker；本地篡改被 getSnapshot() 检出应标待确认并卸载；savePluginConfig 解除 FAULTED 后应重跑 onDayStart
+    const normalPath = path.join(root, 'lifecycle-check.js');
+    fs.writeFileSync(
+      normalPath,
+      `export default {
+        apiVersion: 1,
+        id: 'community.lifecycle-check',
+        name: '生命周期检查',
+        version: '1.0.0',
+        description: 'check disable reclaim & onDayStart reset',
+        configSchema: { global: [{ key: 'failOnce', label: 'fail', type: 'boolean', default: false }] },
+        onDayStart(ctx) {
+          ctx.state.dayStarted = ctx.tradeDate;
+        },
+        evaluate(ctx) {
+          if (ctx.config.global.failOnce) throw new Error('boom');
+          return { badges: { '600519.SH': [{ text: String(ctx.state.dayStarted || 'NO_DAY'), tone: 'accent' }] } };
+        }
+      };`,
+      'utf8'
+    );
+    expect((await host.commitImport(host.previewImportFile(normalPath).previewToken)).ok).toBe(true);
+    expect(host.isWorkerRunning()).toBe(true);
+
+    // 停用最后一个插件 -> 回收空闲 Worker
+    await host.setPluginEnabled('community.lifecycle-check', false);
+    expect(host.isWorkerRunning()).toBe(false);
+
+    // 重新启用并触发 3 次异常熔断，再通过 savePluginConfig 解除熔断 -> 恢复首帧必须先执行 onDayStart
+    await host.setPluginEnabled('community.lifecycle-check', true);
+    await host.savePluginConfig('community.lifecycle-check', { global: { failOnce: true }, perSymbol: {} });
+    await host.evaluateLiveFrame(makeLiveFrame('2026-12-25', 1));
+    await host.evaluateLiveFrame(makeLiveFrame('2026-12-25', 2));
+    await host.evaluateLiveFrame(makeLiveFrame('2026-12-25', 3));
+    expect(host.getSnapshot().plugins.find((p) => p.id === 'community.lifecycle-check')?.status).toBe('FAULTED');
+
+    await host.savePluginConfig('community.lifecycle-check', { global: { failOnce: false }, perSymbol: {} });
+    const recoveredFrame = await host.evaluateLiveFrame(makeLiveFrame('2026-12-25', 4));
+    expect(recoveredFrame.badgesBySymbol['600519.SH']?.[0]?.text).toBe('2026-12-25');
+
+    // 本地篡改文件后调用 getSnapshot() 必须标为 MODIFIED_PENDING_CONFIRM 并触发卸载
+    const managedPath = host.importService.getManagedFilePath('community.lifecycle-check.mjs');
+    fs.appendFileSync(managedPath, '\n// tampered\n', 'utf8');
+    const modifiedSnap = host.getSnapshot();
+    expect(modifiedSnap.plugins.find((p) => p.id === 'community.lifecycle-check')?.status).toBe(
+      'MODIFIED_PENDING_CONFIRM'
+    );
+    await host.uninstallPlugin('community.lifecycle-check');
+
+    // 3. 未知归属野定时器同步死循环：计入 crashRestartCount 并触达 maxCrashRestarts 上限停止无限杀启
+    const roguePath = path.join(root, 'rogue-timer.js');
+    fs.writeFileSync(
+      roguePath,
+      `export default {
+        apiVersion: 1,
+        id: 'community.rogue-timer',
+        name: '野定时器插件',
+        version: '1.0.0',
+        description: 'unknown culprit loop',
+        onInit() {
+          setTimeout(() => { while (true) {} }, 40);
+        },
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    expect((await host.commitImport(host.previewImportFile(roguePath).previewToken)).ok).toBe(true);
+    for (let i = 0; i < 4; i++) {
+      await new Promise((r) => setTimeout(r, 80));
+      await host.evaluateLiveFrame(makeLiveFrame('2026-12-25', 10 + i));
+      if (host.getWorkerHealth().crashLimitReached) break;
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    expect(host.getWorkerHealth().crashRestartCount).toBeGreaterThan(0);
+    expect(host.getWorkerHealth().crashLimitReached).toBe(true);
+
+    // 4. 数据库水合非 oncePerDay 插件冷却时间
+    const ts = 1_800_000_000_000;
+    db.insertAlertEvent({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-26',
+      minuteIndex: 10,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.demo:600519.SH:COOLDOWN_KEY',
+      message: 'prior alert',
+      createdAt: ts,
+    });
+    host.hydrateSignalGateForTradeDate('2026-12-26');
+    const gated = host.signalGate.evaluate(
+      {
+        pluginId: 'community.demo',
+        pluginName: '示例',
+        symbol: '600519.SH',
+        signalKey: 'COOLDOWN_KEY',
+        tone: 'up',
+        tag: '测试',
+        message: 'retry within cooldown',
+        cooldownMinutes: 10,
+        oncePerDay: false,
+        chartMarker: null,
+      },
+      ts + 3 * 60_000
+    );
+    expect(gated).toMatchObject({ allowed: false, reason: 'cooldown' });
+  }, 25_000);
 });

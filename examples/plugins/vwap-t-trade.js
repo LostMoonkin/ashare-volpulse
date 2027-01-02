@@ -67,44 +67,85 @@ export default {
       if (symCfg && symCfg.enabled === false) continue;
 
       const vwap = ctx.helpers.calcVwapSeries(stock);
-      const curVwap = vwap[ctx.slotIndex];
       const price = stock.quote?.price ?? null;
-      if (price === null || price <= 0 || curVwap === null || curVwap <= 0) continue;
 
-      const devPct = ((price - curVwap) / curVwap) * 100;
+      // 实盘进行中分钟（elapsedSeconds < 60）尚未闭合写入 todaySeries，vwap[ctx.slotIndex] 常为 null：
+      // 优先使用实时快照 turnoverCny / volumeShares 计算当前实时分时均价，再回退最近已闭合均价槽位
+      let curVwap =
+        typeof vwap[ctx.slotIndex] === 'number' && vwap[ctx.slotIndex] > 0
+          ? vwap[ctx.slotIndex]
+          : null;
+      if (
+        curVwap === null &&
+        stock.quote &&
+        stock.quote.turnoverCny > 0 &&
+        stock.quote.volumeShares > 0
+      ) {
+        const liveVwap = stock.quote.turnoverCny / stock.quote.volumeShares;
+        if (
+          Number.isFinite(liveVwap) &&
+          liveVwap > 0 &&
+          (price === null || price <= 0 || (liveVwap >= price * 0.7 && liveVwap <= price * 1.3))
+        ) {
+          curVwap = liveVwap;
+        }
+      }
+      if (curVwap === null) {
+        const upper = Math.min(ctx.slotIndex, vwap.length - 1);
+        for (let i = upper; i >= 1; i--) {
+          const v = vwap[i];
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+            curVwap = v;
+            break;
+          }
+        }
+      }
 
-      const lines = [
-        {
+      const vwapData = [...vwap];
+      if (
+        ctx.slotIndex > 0 &&
+        ctx.slotIndex < vwapData.length &&
+        vwapData[ctx.slotIndex] === null &&
+        curVwap !== null &&
+        curVwap > 0
+      ) {
+        vwapData[ctx.slotIndex] = curVwap;
+      }
+
+      const hasAnyVwapPoint = vwapData.some((v) => v !== null);
+      const lines = [];
+      if (hasAnyVwapPoint) {
+        lines.push({
           id: 'vwap',
           name: '分时均价',
           axis: 'price',
           color: '#f59e0b',
           width: 1.4,
           style: 'solid',
-          data: vwap,
-        },
-      ];
-      if (showBands) {
-        lines.push(
-          {
-            id: 'vwap_sell',
-            name: '高抛参考轨',
-            axis: 'price',
-            color: 'rgba(248, 81, 73, 0.45)',
-            width: 1,
-            style: 'dashed',
-            data: vwap.map((v) => (v !== null ? v * (1 + Number(sellDevPct) / 100) : null)),
-          },
-          {
-            id: 'vwap_buy',
-            name: '低吸参考轨',
-            axis: 'price',
-            color: 'rgba(63, 185, 80, 0.45)',
-            width: 1,
-            style: 'dashed',
-            data: vwap.map((v) => (v !== null ? v * (1 + Number(buyDevPct) / 100) : null)),
-          }
-        );
+          data: vwapData,
+        });
+        if (showBands) {
+          lines.push(
+            {
+              id: 'vwap_sell',
+              name: '高抛参考轨',
+              axis: 'price',
+              color: 'rgba(248, 81, 73, 0.45)',
+              width: 1,
+              style: 'dashed',
+              data: vwapData.map((v) => (v !== null ? v * (1 + Number(sellDevPct) / 100) : null)),
+            },
+            {
+              id: 'vwap_buy',
+              name: '低吸参考轨',
+              axis: 'price',
+              color: 'rgba(63, 185, 80, 0.45)',
+              width: 1,
+              style: 'dashed',
+              data: vwapData.map((v) => (v !== null ? v * (1 + Number(buyDevPct) / 100) : null)),
+            }
+          );
+        }
       }
 
       const priceLines = [];
@@ -118,6 +159,14 @@ export default {
           style: 'dotted',
         });
       }
+
+      if (lines.length > 0 || priceLines.length > 0) {
+        overlays[stock.symbol] = { lines, priceLines };
+      }
+
+      if (price === null || price <= 0 || curVwap === null || curVwap <= 0) continue;
+
+      const devPct = ((price - curVwap) / curVwap) * 100;
 
       if (ctx.isContinuousTrading && ctx.minuteIndex !== null && ctx.minuteIndex >= 5) {
         if (devPct <= Number(buyDevPct)) {
@@ -143,7 +192,6 @@ export default {
         }
       }
 
-      overlays[stock.symbol] = { lines, priceLines };
       // 胶囊色调严格遵循红涨绿跌：正偏离显示红(up)，负偏离显示绿(down)，接近平轴显示灰(neutral)
       const badgeTone =
         devPct >= Number(sellDevPct) ? 'up' : devPct <= Number(buyDevPct) ? 'down' : 'neutral';

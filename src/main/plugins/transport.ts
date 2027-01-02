@@ -18,6 +18,7 @@ export interface PluginWorkerSpawnOptions {
  */
 export interface PluginWorkerTransport {
   readonly pid: number | null;
+  readonly exited?: boolean;
   postMessage(message: unknown): void;
   onMessage(handler: (message: unknown) => void): () => void;
   onExit(handler: (code: number | null) => void): () => void;
@@ -85,10 +86,17 @@ export function createElectronUtilityProcessTransportFactory(
     });
     // 消费 stdout 防止 pipe 缓冲区阻塞子进程
     proc.stdout?.resume();
+    let hasExited = false;
+    proc.on('exit', () => {
+      hasExited = true;
+    });
 
     return {
       get pid() {
         return typeof proc.pid === 'number' ? proc.pid : null;
+      },
+      get exited() {
+        return hasExited;
       },
       postMessage(message: unknown) {
         try {
@@ -200,10 +208,17 @@ export function createNodeChildProcessTransportFactory(
     // 防止看门狗强杀瞬间 IPC 管道触发未捕获的 EPIPE / ERR_IPC_CHANNEL_CLOSED
     child.on('error', () => {});
     child.stdout?.resume();
+    let hasExited = false;
+    child.on('exit', () => {
+      hasExited = true;
+    });
 
     return {
       get pid() {
         return typeof child.pid === 'number' ? child.pid : null;
+      },
+      get exited() {
+        return hasExited || child.exitCode !== null || child.signalCode !== null;
       },
       postMessage(message: unknown) {
         if (child.connected && !child.killed) {

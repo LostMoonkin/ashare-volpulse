@@ -491,6 +491,8 @@ export interface PluginImportPreview {
 
 export interface PluginCommitImportOptions {
   readonly confirmMismatch?: boolean;
+  readonly expectedRuntimeId?: string;
+  readonly expectedRuntimeVersion?: string;
   readonly enabled?: boolean;
   readonly replayEnabled?: boolean;
 }

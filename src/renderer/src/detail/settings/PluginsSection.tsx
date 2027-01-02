@@ -120,6 +120,12 @@ export function PluginsSection({
     try {
       const res = await window.api.commitImportPlugin(importPreview.previewToken, {
         confirmMismatch,
+        ...(confirmMismatch && importMismatch
+          ? {
+              expectedRuntimeId: importMismatch.runtimeId,
+              expectedRuntimeVersion: importMismatch.runtimeVersion,
+            }
+          : {}),
       });
       if (!res.ok) {
         if (res.mismatch) {

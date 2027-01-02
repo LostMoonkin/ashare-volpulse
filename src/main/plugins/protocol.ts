@@ -227,7 +227,7 @@ export type WorkerToHostMessage =
       readonly type: 'eval-enter';
       readonly pluginId: string;
       readonly seq: number;
-      readonly kind: 'live' | 'replay' | 'lifecycle';
+      readonly kind: 'live' | 'replay' | 'lifecycle' | 'background';
     }
   | {
       readonly type: 'eval-leave';

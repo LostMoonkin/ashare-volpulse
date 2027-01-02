@@ -1,6 +1,7 @@
 import {
   PLUGIN_API_VERSION,
   PLUGIN_DEFAULT_COOLDOWN_MINUTES,
+  PLUGIN_DEFAULT_STRING_MAX_LENGTH,
   PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL,
   PLUGIN_GLOBAL_MAX_LINES_PER_CHART,
   PLUGIN_MAX_BADGES_PER_SYMBOL,
@@ -9,6 +10,7 @@ import {
   PLUGIN_MAX_LINES_PER_SYMBOL,
   PLUGIN_MAX_MARKERS_PER_SYMBOL,
   PLUGIN_MAX_PRICE_LINES_PER_SYMBOL,
+  PLUGIN_MAX_SIGNALS_PER_FRAME,
   PLUGIN_MIN_SCHEDULE_INTERVAL_SEC,
   PLUGIN_SERIES_LENGTH,
 } from './constants';
@@ -285,9 +287,9 @@ function sanitizeConfigFieldList(
           Number.isInteger(item.maxLength) &&
           item.maxLength > 0
             ? Math.min(item.maxLength, 1000)
-            : undefined;
+            : PLUGIN_DEFAULT_STRING_MAX_LENGTH;
         const rawDef = typeof item.default === 'string' ? item.default : '';
-        const def = maxLength !== undefined ? rawDef.slice(0, maxLength) : rawDef;
+        const def = rawDef.slice(0, maxLength);
         const placeholder =
           typeof item.placeholder === 'string' && item.placeholder.trim()
             ? truncateText(item.placeholder, 80)
@@ -299,7 +301,7 @@ function sanitizeConfigFieldList(
           type: 'string',
           default: def,
           ...(placeholder ? { placeholder } : {}),
-          ...(maxLength !== undefined ? { maxLength } : {}),
+          maxLength,
         });
         seenKeys.add(key);
         break;
@@ -409,7 +411,8 @@ function sanitizeFieldValue(
     }
     case 'string': {
       if (typeof rawValue !== 'string') return field.default;
-      return field.maxLength !== undefined ? rawValue.slice(0, field.maxLength) : rawValue;
+      const maxLen = field.maxLength ?? PLUGIN_DEFAULT_STRING_MAX_LENGTH;
+      return rawValue.slice(0, maxLen);
     }
     case 'select': {
       if (typeof rawValue === 'string' && field.options.some((o) => o.value === rawValue)) {
@@ -651,8 +654,9 @@ export function sanitizeEvaluateResult(
     return { signals, overlays, badges, warnings };
   }
 
-  // 1. signals
+  // 1. signals（单插件单帧硬上限 PLUGIN_MAX_SIGNALS_PER_FRAME，防刷爆主线程与复盘 OOM）
   if (Array.isArray(raw.signals)) {
+    let validDroppedCount = 0;
     for (const item of raw.signals) {
       if (!isPlainRecord(item)) continue;
       const symbol = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
@@ -663,6 +667,11 @@ export function sanitizeEvaluateResult(
         typeof item.signalKey === 'string' ? truncateText(item.signalKey, 80) : '';
       const message = typeof item.message === 'string' ? truncateText(item.message, 240) : '';
       if (!signalKey || !message) continue;
+
+      if (signals.length >= PLUGIN_MAX_SIGNALS_PER_FRAME) {
+        validDroppedCount += 1;
+        continue;
+      }
 
       const tone: PluginSignalTone =
         typeof item.tone === 'string' && VALID_SIGNAL_TONES.has(item.tone as PluginSignalTone)
@@ -690,6 +699,11 @@ export function sanitizeEvaluateResult(
         oncePerDay: item.oncePerDay === true,
         chartMarker: sanitizeChartMarker(item.chartMarker),
       });
+    }
+    if (validDroppedCount > 0) {
+      warnings.push(
+        `插件 ${pluginId} 单帧输出了 ${signals.length + validDroppedCount} 条信号，已按单帧上限 ${PLUGIN_MAX_SIGNALS_PER_FRAME} 条截断`
+      );
     }
   }
 

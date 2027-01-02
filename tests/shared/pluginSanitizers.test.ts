@@ -249,4 +249,35 @@ describe('pluginSanitizers', () => {
     expect(Object.isFrozen(dto)).toBe(true);
     expect(Object.isFrozen(dto.nested.list[0])).toBe(true);
   });
+
+  it('caps per-plugin per-frame signals at 20 and enforces default 500-char string maxLength (P2-11)', () => {
+    const schema = sanitizeConfigSchema({
+      global: [{ key: 'note', label: '备注', type: 'string', default: 'x'.repeat(600) }],
+    });
+    const noteField = schema?.global?.[0];
+    expect(noteField?.type).toBe('string');
+    if (noteField?.type === 'string') {
+      expect(noteField.maxLength).toBe(500);
+      expect(noteField.default.length).toBe(500);
+    }
+
+    const sanitizedCfg = sanitizeConfigValues(schema, {
+      global: { note: 'a'.repeat(900) },
+      perSymbol: {},
+    });
+    expect(String(sanitizedCfg.global.note).length).toBe(500);
+
+    const floodSignals = Array.from({ length: 35 }, (_, i) => ({
+      symbol: '600519.SH',
+      signalKey: `SIG_${i}`,
+      tone: 'up',
+      tag: '批量',
+      message: `msg ${i}`,
+    }));
+    const evalRes = sanitizeEvaluateResult('plugin.flood', '洪水插件', {
+      signals: floodSignals,
+    });
+    expect(evalRes.signals).toHaveLength(20);
+    expect(evalRes.warnings.some((w) => w.includes('20 条截断'))).toBe(true);
+  });
 });

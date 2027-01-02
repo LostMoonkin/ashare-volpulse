@@ -273,28 +273,31 @@ function computeMarketContextAt(marketTotal, indices, minuteIndex, maxClosedMinu
       ? profile.priorStrength
       : PRIOR_STRENGTH_DEFAULT;
 
-  let source = 'unavailable';
-  const computeProjFullYi = (t) => {
+  const hasValid10dShareAt = (t) => {
+    if (
+      !profile ||
+      profile.sampleDays < 2 ||
+      !Number.isFinite(profile.avgFullDayTurnoverCny) ||
+      profile.avgFullDayTurnoverCny <= 0 ||
+      !Array.isArray(profile.minuteShares)
+    ) {
+      return false;
+    }
+    const share = profile.minuteShares[t];
+    return typeof share === 'number' && Number.isFinite(share) && share > 0 && share <= 1;
+  };
+
+  const computeProjFullYiWithSource = (t, use10d) => {
     const todayT = todayMap.get(t);
     if (todayT === undefined) return null;
 
     let wBar = null;
     let aFullBar = null;
-    if (
-      profile &&
-      profile.sampleDays >= 2 &&
-      Number.isFinite(profile.avgFullDayTurnoverCny) &&
-      profile.avgFullDayTurnoverCny > 0 &&
-      Array.isArray(profile.minuteShares)
-    ) {
-      const share = profile.minuteShares[t];
-      if (typeof share === 'number' && Number.isFinite(share) && share > 0 && share <= 1) {
-        wBar = share;
-        aFullBar = profile.avgFullDayTurnoverCny;
-        source = '10d_profile';
-      }
-    }
-    if (wBar === null || aFullBar === null) {
+    if (use10d) {
+      if (!hasValid10dShareAt(t)) return null;
+      wBar = profile.minuteShares[t];
+      aFullBar = profile.avgFullDayTurnoverCny;
+    } else {
       const prevT = prevMap.get(t);
       if (
         prevT !== undefined &&
@@ -304,7 +307,6 @@ function computeMarketContextAt(marketTotal, indices, minuteIndex, maxClosedMinu
       ) {
         wBar = Math.min(1, prevT / resolvedPrevFull);
         aFullBar = resolvedPrevFull;
-        if (source === 'unavailable') source = 'prev_day_fallback';
       }
     }
     if (wBar === null || aFullBar === null || wBar <= 0) return null;
@@ -315,13 +317,36 @@ function computeMarketContextAt(marketTotal, indices, minuteIndex, maxClosedMinu
     return projFull / 1e8;
   };
 
+  // t 与 t-5 严格锁定同一预测源（同时具备 10 日分时模板才用 10d_profile，否则统一切换 prev_day_fallback），杜绝跨源相减制造伪跃变
+  let source = 'unavailable';
   let mktProjJumpYi5 = null;
   if (minuteIndex >= 5) {
-    const dCur = computeProjFullYi(minuteIndex);
-    const dPrev = computeProjFullYi(minuteIndex - 5);
-    if (dCur !== null && dPrev !== null) {
-      mktProjJumpYi5 = dCur - dPrev;
+    const canUse10dPair = hasValid10dShareAt(minuteIndex) && hasValid10dShareAt(minuteIndex - 5);
+    if (canUse10dPair) {
+      const dCur = computeProjFullYiWithSource(minuteIndex, true);
+      const dPrev = computeProjFullYiWithSource(minuteIndex - 5, true);
+      if (dCur !== null && dPrev !== null) {
+        source = '10d_profile';
+        mktProjJumpYi5 = dCur - dPrev;
+      }
     }
+    if (mktProjJumpYi5 === null) {
+      const dCur = computeProjFullYiWithSource(minuteIndex, false);
+      const dPrev = computeProjFullYiWithSource(minuteIndex - 5, false);
+      if (dCur !== null && dPrev !== null) {
+        source = 'prev_day_fallback';
+        mktProjJumpYi5 = dCur - dPrev;
+      }
+    }
+  } else if (hasValid10dShareAt(minuteIndex) && todayMap.has(minuteIndex)) {
+    source = '10d_profile';
+  } else if (
+    todayMap.has(minuteIndex) &&
+    prevMap.get(minuteIndex) > 0 &&
+    resolvedPrevFull !== null &&
+    resolvedPrevFull > 0
+  ) {
+    source = 'prev_day_fallback';
   }
 
   let mktCumSlope5d = null;
@@ -886,7 +911,16 @@ function enqueuePersist(ctx, forceWrite = false) {
       const seq = (Number(store.fusionTmpSeq) || 0) + 1;
       store.fusionTmpSeq = seq;
       const tmpPath = `${filePath}.${process.pid}.${seq}.tmp`;
-      const payload = JSON.stringify({ version: 1, updatedAt: Date.now(), positions }, null, 2);
+      const payload = JSON.stringify(
+        {
+          version: 1,
+          updatedAt: Date.now(),
+          positions,
+          manualApplied: store.fusionManualApplied ?? {},
+        },
+        null,
+        2
+      );
       try {
         await fs.mkdir(ctx.dataDir, { recursive: true });
         await fs.writeFile(tmpPath, payload, 'utf8');
@@ -915,15 +949,113 @@ async function flushLivePersist(ctx) {
   await enqueuePersist(ctx, false);
 }
 
+function sanitizeLoadedPositionRow(key, raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const sepIdx = key.lastIndexOf(':');
+  if (sepIdx <= 0) return null;
+  const keySymbol = key.slice(0, sepIdx).trim().toUpperCase();
+  const keySide = key.slice(sepIdx + 1);
+  if (!keySymbol || (keySide !== 'FWD' && keySide !== 'REV')) return null;
+
+  const side = raw.side === 'FWD' || raw.side === 'REV' ? raw.side : keySide;
+  if (side !== keySide) return null;
+  const status = raw.status === 'OPEN' || raw.status === 'CLOSED' ? raw.status : null;
+  if (!status) return null;
+  const symbol =
+    typeof raw.symbol === 'string' && raw.symbol.trim()
+      ? raw.symbol.trim().toUpperCase()
+      : keySymbol;
+  if (symbol !== keySymbol) return null;
+
+  const toFiniteNonNeg = (val, fallback) =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
+  const toNullablePos = (val) =>
+    typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : null;
+  const toNullableStr = (val) =>
+    typeof val === 'string' && val.trim() ? val.trim() : null;
+  const toNullableMinute = (val) =>
+    typeof val === 'number' && Number.isInteger(val) && val >= 0 && val < 240 ? val : null;
+
+  const entryPrice = toNullablePos(raw.entryPrice);
+  const entryDate = toNullableStr(raw.entryDate);
+  const entryMinuteIndex = toNullableMinute(raw.entryMinuteIndex);
+  if (status === 'OPEN' && (entryPrice === null || entryDate === null || entryMinuteIndex === null)) {
+    return null;
+  }
+
+  const base = createEmptyRow(
+    symbol,
+    typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : symbol,
+    side,
+    toNullableStr(raw.settlementDate)
+  );
+  return {
+    ...base,
+    status,
+    availShares: toFiniteNonNeg(raw.availShares, base.availShares),
+    frozenShares: toFiniteNonNeg(raw.frozenShares, base.frozenShares),
+    entryDate: status === 'OPEN' ? entryDate : null,
+    entryMinuteIndex: status === 'OPEN' ? entryMinuteIndex : null,
+    entryPrice: status === 'OPEN' ? entryPrice : null,
+    entryDayMaxPrice: status === 'OPEN' ? (toNullablePos(raw.entryDayMaxPrice) ?? entryPrice) : null,
+    entryDayMinPrice: status === 'OPEN' ? (toNullablePos(raw.entryDayMinPrice) ?? entryPrice) : null,
+    holdTradingDays: Math.floor(toFiniteNonNeg(raw.holdTradingDays, 0)),
+    lastEvalDate: toNullableStr(raw.lastEvalDate),
+    lastEvalMinuteIndex: toNullableMinute(raw.lastEvalMinuteIndex),
+    refHigh: toNullablePos(raw.refHigh),
+    refLow: toNullablePos(raw.refLow),
+    seenAboveVwap: raw.seenAboveVwap === true,
+    belowVwapCount: Math.floor(toFiniteNonNeg(raw.belowVwapCount, 0)),
+    seenBelowVwap: raw.seenBelowVwap === true,
+    aboveVwapCount: Math.floor(toFiniteNonNeg(raw.aboveVwapCount, 0)),
+    pendingExitReason: toNullableStr(raw.pendingExitReason),
+    entriesTodayDate: toNullableStr(raw.entriesTodayDate),
+    entriesTodayCount: Math.floor(toFiniteNonNeg(raw.entriesTodayCount, 0)),
+    revEntriesTodayCount: Math.floor(toFiniteNonNeg(raw.revEntriesTodayCount, 0)),
+    tracking:
+      raw.tracking && typeof raw.tracking === 'object' && !Array.isArray(raw.tracking)
+        ? raw.tracking
+        : {},
+  };
+}
+
 async function loadPositionsFile(ctx) {
   if (ctx.isReplay || !ctx.dataDir) return;
   const filePath = path.join(ctx.dataDir, POSITIONS_FILENAME);
   try {
     const raw = await fs.readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.positions === 'object' && parsed.positions !== null) {
-      ctx.store.fusionPositions = parsed.positions;
-      ctx.log.info(`已加载本地跨日做T持仓记录（${Object.keys(parsed.positions).length} 项）`);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (parsed.positions && typeof parsed.positions === 'object' && !Array.isArray(parsed.positions)) {
+        const sanitized = {};
+        let droppedCount = 0;
+        for (const [k, v] of Object.entries(parsed.positions)) {
+          const clean = sanitizeLoadedPositionRow(k, v);
+          if (clean) {
+            sanitized[k] = clean;
+          } else {
+            droppedCount += 1;
+          }
+        }
+        ctx.store.fusionPositions = sanitized;
+        if (droppedCount > 0) {
+          ctx.log.warn(`已忽略 ${droppedCount} 条结构损坏的本地持仓记录`);
+        }
+        ctx.log.info(`已加载本地跨日做T持仓记录（${Object.keys(sanitized).length} 项）`);
+      }
+      if (
+        parsed.manualApplied &&
+        typeof parsed.manualApplied === 'object' &&
+        !Array.isArray(parsed.manualApplied)
+      ) {
+        const applied = {};
+        for (const [sym, sig] of Object.entries(parsed.manualApplied)) {
+          if (typeof sym === 'string' && sym.trim() && typeof sig === 'string') {
+            applied[sym.trim().toUpperCase()] = sig;
+          }
+        }
+        ctx.store.fusionManualApplied = applied;
+      }
     }
   } catch (err) {
     if (err && typeof err === 'object' && err.code === 'ENOENT') return;
@@ -950,10 +1082,15 @@ function applyManualOverride(
       ? symCfg.manualEntryPrice
       : null;
   const isOvernight = symCfg.manualIsOvernight === true;
-  const sig = `${date}|${action}|${manualPrice ?? ''}|${isOvernight}`;
-  if (bucket.fusionManualApplied[symbol] === sig) return false;
+  // 使用不含日期的指纹并持久化至 positions.json：重启或次日开盘绝不重复注入旧手工指令制造幽灵持仓；
+  // 用户修改参数或切回 auto 再重新选择时指纹变化才会再次生效
+  const sig = `${action}|${manualPrice ?? ''}|${isOvernight}`;
+  const prevSig = bucket.fusionManualApplied[symbol];
+  if (prevSig === sig) return false;
   bucket.fusionManualApplied[symbol] = sig;
-  if (action === 'auto') return false;
+  if (action === 'auto') {
+    return prevSig !== undefined;
+  }
 
   const positions = bucket.fusionPositions;
   if (action === 'force_clear') {
@@ -1267,10 +1404,14 @@ export default {
           ? asset.quote.open
           : null;
 
+      // 已 OPEN 持仓的止损/止盈/次日 14:55 强平绝不因无关的 asset.degraded（如昨日分时缺 1 根）被冻结；
+      // 仅对新开仓施加 !asset.degraded 门禁
+      const hasOpenPosition = book.some((r) => r.status === 'OPEN');
+      const canOpenNewEntry = !asset.degraded;
       const canEvaluate =
         activePhase &&
         !ctx.stale &&
-        !asset.degraded &&
+        (!asset.degraded || hasOpenPosition) &&
         latest !== null &&
         (ctx.phase !== 'LUNCH_BREAK' || latest.minuteIndex === 119) &&
         (ctx.phase !== 'POST_MARKET' || latest.minuteIndex === LAST_MINUTE_INDEX);
@@ -1324,6 +1465,7 @@ export default {
               const order = state.order;
               delete state.order;
               if (
+                canOpenNewEntry &&
                 sideEnabled &&
                 order.date === date &&
                 k === order.minute + 1 &&
@@ -1364,6 +1506,7 @@ export default {
                   shape: markerShape,
                   color: markerColor,
                 });
+                // 图表标点统一由精确闭合分钟 k 的 overlays.markers 承担，signals 省略 chartMarker 杜绝实盘 +1m 双标错位与复盘重复绘制
                 signals.push({
                   symbol,
                   signalKey: `${side}:OPEN:${date}:${k}`,
@@ -1371,12 +1514,6 @@ export default {
                   tag,
                   message: msg,
                   oncePerDay: true,
-                  chartMarker: {
-                    label: markerLabel,
-                    shape: markerShape,
-                    color: markerColor,
-                    price: bar.price,
-                  },
                 });
                 stateMutated = true;
                 row.lastEvalDate = date;
@@ -1429,12 +1566,6 @@ export default {
                   tag,
                   message: msg,
                   oncePerDay: true,
-                  chartMarker: {
-                    label: markerLabel,
-                    shape: markerShape,
-                    color: markerColor,
-                    price: bar.price,
-                  },
                 });
 
                 row.availShares -= rev ? 0 : 1;
@@ -1477,8 +1608,8 @@ export default {
             row.lastEvalMinuteIndex = k;
           }
 
-          // 3. 仅在当前最新闭合分钟检查新开仓信号（不排队、断线不追开）
-          if (isCurrent) {
+          // 3. 仅在当前最新闭合分钟且非降级态检查新开仓信号（不排队、断线不追开）
+          if (isCurrent && canOpenNewEntry) {
             for (const row of due) {
               const rev = row.side === 'REV';
               if ((rev && (!etfReverseEnabled || strategyId === 'stock_4249')) || entryRestriction(book, row.side, date)) {

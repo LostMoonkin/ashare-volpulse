@@ -34,6 +34,12 @@ interface CachedPreviewEntry {
   readonly sha256: string;
   readonly staticMeta: PluginStaticMetaPreview;
   readonly expiresAt: number;
+  inFlight: boolean;
+  validatedMismatch?: {
+    readonly runtimeId: string;
+    readonly runtimeVersion: string;
+    readonly manifest: PluginManifestSummary;
+  };
 }
 
 export interface PluginImportServiceOptions {
@@ -236,7 +242,7 @@ export class PluginImportService {
   private purgeExpiredPreviews(): void {
     const ts = this.now();
     for (const [token, entry] of this.previewCache.entries()) {
-      if (entry.expiresAt <= ts) {
+      if (!entry.inFlight && entry.expiresAt <= ts) {
         this.previewCache.delete(token);
       }
     }
@@ -307,6 +313,7 @@ export class PluginImportService {
       sha256,
       staticMeta,
       expiresAt,
+      inFlight: false,
     });
 
     return {
@@ -404,6 +411,9 @@ export class PluginImportService {
     if (!cached) {
       return { ok: false, error: '导入预览令牌无效或已过期，请重新选择插件文件。' };
     }
+    if (cached.inFlight) {
+      return { ok: false, error: '该导入预览正在校验安装中，请勿重复提交。' };
+    }
 
     // 二次校验内存缓存字节 SHA-256
     const verifyHash = computeSha256(cached.buffer);
@@ -412,6 +422,23 @@ export class PluginImportService {
       return { ok: false, error: '缓存字节完整性校验失败，已中止安装。' };
     }
 
+    // 若为二次确认提交，先核对调用方期望的目标 ID/版本与首次校验缓存一致
+    if (options?.confirmMismatch && cached.validatedMismatch) {
+      if (
+        (options.expectedRuntimeId !== undefined &&
+          options.expectedRuntimeId !== cached.validatedMismatch.runtimeId) ||
+        (options.expectedRuntimeVersion !== undefined &&
+          options.expectedRuntimeVersion !== cached.validatedMismatch.runtimeVersion)
+      ) {
+        this.previewCache.delete(previewToken);
+        return {
+          ok: false,
+          error: '二次确认目标 ID/版本与首次校验结果不一致，令牌已作废，请重新预览导入。',
+        };
+      }
+    }
+
+    cached.inFlight = true;
     fs.mkdirSync(this.pluginsDir, { recursive: true });
     const format = cached.staticMeta.detectedFormat;
     const ext = format === 'cjs' ? '.cjs' : '.mjs';
@@ -420,119 +447,148 @@ export class PluginImportService {
       `.staging-${crypto.randomBytes(8).toString('hex')}${ext}`
     );
 
-    let manifest: PluginManifestSummary;
     try {
-      fs.writeFileSync(stagingPath, cached.buffer);
-      manifest = await this.validateModuleInOneShotWorker(stagingPath, format);
-    } catch (err: unknown) {
+      let manifest: PluginManifestSummary;
       try {
-        if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
-      } catch {
-        // 忽略清理失败
-      }
-      this.previewCache.delete(previewToken);
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-
-    const existing = this.database.getInstalledPlugin(manifest.id);
-    const realExistingVersion = existing ? this.resolveExistingVersion(existing) : null;
-    const realInheritedSecretCount = existing ? this.secretStore.getSecretCount(manifest.id) : 0;
-
-    // 严格校验静态预览 id / version 与运行时导出一致性：
-    // 动态构造导致 staticMeta.id === null 或 version === null 时绝不放行，必须二次确认并展示真实覆盖/密钥继承信息
-    const idMismatch = cached.staticMeta.id !== manifest.id;
-    const versionMismatch = cached.staticMeta.version !== manifest.version;
-
-    if ((idMismatch || versionMismatch) && !options?.confirmMismatch) {
-      try {
-        if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
-      } catch {
-        // 忽略
-      }
-      return {
-        ok: false,
-        mismatch: {
-          staticId: cached.staticMeta.id,
-          runtimeId: manifest.id,
-          staticVersion: cached.staticMeta.version,
-          runtimeVersion: manifest.version,
-          isExisting: Boolean(existing),
-          existingVersion: realExistingVersion,
-          inheritedSecretCount: realInheritedSecretCount,
-        },
-        error:
-          cached.staticMeta.id === null || cached.staticMeta.version === null
-            ? '插件 id 或 version 无法在零执行阶段静态识别（疑似动态构造），请核实运行时实际导出并二次确认后再安装。'
-            : '插件运行时导出的 id 或 version 与静态源码预览不一致，请二次确认后再安装。',
-      };
-    }
-
-    const targetFileName = `${manifest.id}${ext}`;
-    const targetPath = this.getManagedFilePath(targetFileName);
-    const oldFilePath = existing ? this.getManagedFilePath(existing.fileName) : null;
-
-    // 保留原有非敏感配置（按新 Schema 重清洗）
-    const mergedConfigJson = existing
-      ? JSON.stringify(parseAndSanitizeConfigJson(existing.configJson, manifest.configSchema))
-      : JSON.stringify(sanitizeConfigValues(manifest.configSchema, {}));
-
-    let previousTargetBackup: Buffer | null = null;
-    if (fs.existsSync(targetPath)) {
-      previousTargetBackup = fs.readFileSync(targetPath);
-    }
-
-    const nowMs = this.now();
-    const record: InstalledPluginRecord = {
-      id: manifest.id,
-      fileName: targetFileName,
-      moduleFormat: format,
-      enabled: options?.enabled ?? existing?.enabled ?? true,
-      replayEnabled: options?.replayEnabled ?? existing?.replayEnabled ?? manifest.supportsReplay,
-      configJson: mergedConfigJson,
-      manifestJson: JSON.stringify(manifest),
-      sha256: cached.sha256,
-      installedAt: existing?.installedAt ?? nowMs,
-      updatedAt: nowMs,
-    };
-
-    try {
-      fs.renameSync(stagingPath, targetPath);
-      this.database.upsertInstalledPlugin(record);
-      // 若覆盖更新且模块格式发生变化（如 .mjs <-> .cjs），清理旧文件
-      if (oldFilePath && oldFilePath !== targetPath && fs.existsSync(oldFilePath)) {
+        fs.writeFileSync(stagingPath, cached.buffer);
+        manifest = await this.validateModuleInOneShotWorker(stagingPath, format);
+      } catch (err: unknown) {
         try {
-          fs.unlinkSync(oldFilePath);
+          if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
         } catch {
-          // 忽略旧格式文件清理失败
+          // 忽略清理失败
+        }
+        this.previewCache.delete(previewToken);
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      const existing = this.database.getInstalledPlugin(manifest.id);
+      const realExistingVersion = existing ? this.resolveExistingVersion(existing) : null;
+      const realInheritedSecretCount = existing ? this.secretStore.getSecretCount(manifest.id) : 0;
+
+      // 严格校验静态预览 id / version 与运行时导出一致性：
+      // 动态构造导致 staticMeta.id === null 或 version === null 时绝不放行，必须二次确认并展示真实覆盖/密钥继承信息
+      const idMismatch = cached.staticMeta.id !== manifest.id;
+      const versionMismatch = cached.staticMeta.version !== manifest.version;
+
+      if (idMismatch || versionMismatch) {
+        if (!options?.confirmMismatch || !cached.validatedMismatch) {
+          // 首次出现不符（或未经首次披露直接传 confirmMismatch）：缓存已校验的 (runtimeId, runtimeVersion) 并要求用户核实
+          cached.validatedMismatch = {
+            runtimeId: manifest.id,
+            runtimeVersion: manifest.version,
+            manifest,
+          };
+          try {
+            if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+          } catch {
+            // 忽略
+          }
+          return {
+            ok: false,
+            mismatch: {
+              staticId: cached.staticMeta.id,
+              runtimeId: manifest.id,
+              staticVersion: cached.staticMeta.version,
+              runtimeVersion: manifest.version,
+              isExisting: Boolean(existing),
+              existingVersion: realExistingVersion,
+              inheritedSecretCount: realInheritedSecretCount,
+            },
+            error:
+              cached.staticMeta.id === null || cached.staticMeta.version === null
+                ? '插件 id 或 version 无法在零执行阶段静态识别（疑似动态构造），请核实运行时实际导出并二次确认后再安装。'
+                : '插件运行时导出的 id 或 version 与静态源码预览不一致，请二次确认后再安装。',
+          };
+        }
+
+        // 防有状态插件在二次校验时切换导出 ID/版本劫持已有插件密钥：必须与首次校验结果完全一致
+        if (
+          manifest.id !== cached.validatedMismatch.runtimeId ||
+          manifest.version !== cached.validatedMismatch.runtimeVersion
+        ) {
+          try {
+            if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+          } catch {
+            // 忽略
+          }
+          this.previewCache.delete(previewToken);
+          return {
+            ok: false,
+            error: `检测到插件在二次校验时动态篡改了导出元信息（首次 ${cached.validatedMismatch.runtimeId}@${cached.validatedMismatch.runtimeVersion}，本次 ${manifest.id}@${manifest.version}），已硬拒绝安装并作废预览令牌。`,
+          };
         }
       }
-      fs.mkdirSync(this.getPluginDataDir(manifest.id), { recursive: true });
-      this.previewCache.delete(previewToken);
-      return { ok: true, record, manifest };
-    } catch (err: unknown) {
-      // 原子回滚托管文件
-      try {
-        if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
-      } catch {
-        // 忽略
+
+      const targetFileName = `${manifest.id}${ext}`;
+      const targetPath = this.getManagedFilePath(targetFileName);
+      const oldFilePath = existing ? this.getManagedFilePath(existing.fileName) : null;
+
+      // 保留原有非敏感配置（按新 Schema 重清洗）
+      const mergedConfigJson = existing
+        ? JSON.stringify(parseAndSanitizeConfigJson(existing.configJson, manifest.configSchema))
+        : JSON.stringify(sanitizeConfigValues(manifest.configSchema, {}));
+
+      let previousTargetBackup: Buffer | null = null;
+      if (fs.existsSync(targetPath)) {
+        previousTargetBackup = fs.readFileSync(targetPath);
       }
-      try {
-        if (previousTargetBackup !== null) {
-          fs.writeFileSync(targetPath, previousTargetBackup);
-        } else if (fs.existsSync(targetPath)) {
-          fs.unlinkSync(targetPath);
-        }
-      } catch {
-        // 忽略回滚次级错误
-      }
-      this.previewCache.delete(previewToken);
-      return {
-        ok: false,
-        error: `落盘或写库失败（已回滚）：${err instanceof Error ? err.message : String(err)}`,
+
+      const nowMs = this.now();
+      const record: InstalledPluginRecord = {
+        id: manifest.id,
+        fileName: targetFileName,
+        moduleFormat: format,
+        enabled: options?.enabled ?? existing?.enabled ?? true,
+        replayEnabled: options?.replayEnabled ?? existing?.replayEnabled ?? manifest.supportsReplay,
+        configJson: mergedConfigJson,
+        manifestJson: JSON.stringify(manifest),
+        sha256: cached.sha256,
+        installedAt: existing?.installedAt ?? nowMs,
+        updatedAt: nowMs,
       };
+
+      try {
+        fs.renameSync(stagingPath, targetPath);
+        this.database.upsertInstalledPlugin(record);
+        // 若覆盖更新且模块格式发生变化（如 .mjs <-> .cjs），清理旧文件
+        if (oldFilePath && oldFilePath !== targetPath && fs.existsSync(oldFilePath)) {
+          try {
+            fs.unlinkSync(oldFilePath);
+          } catch {
+            // 忽略旧格式文件清理失败
+          }
+        }
+        fs.mkdirSync(this.getPluginDataDir(manifest.id), { recursive: true });
+        this.previewCache.delete(previewToken);
+        return { ok: true, record, manifest };
+      } catch (err: unknown) {
+        // 原子回滚托管文件
+        try {
+          if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+        } catch {
+          // 忽略
+        }
+        try {
+          if (previousTargetBackup !== null) {
+            fs.writeFileSync(targetPath, previousTargetBackup);
+          } else if (fs.existsSync(targetPath)) {
+            fs.unlinkSync(targetPath);
+          }
+        } catch {
+          // 忽略回滚次级错误
+        }
+        this.previewCache.delete(previewToken);
+        return {
+          ok: false,
+          error: `落盘或写库失败（已回滚）：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    } finally {
+      cached.inFlight = false;
     }
   }
 
@@ -605,46 +661,63 @@ export class PluginImportService {
     );
 
     let manifest: PluginManifestSummary;
+    let preRenameBackup: Buffer | null = null;
+    let renamed = false;
     try {
       fs.writeFileSync(verifyStagingPath, buffer);
       manifest = await this.validateModuleInOneShotWorker(verifyStagingPath, existing.moduleFormat);
       if (manifest.id !== existing.id) {
         throw new Error(`插件 id 不可被本地修改变更：期望 ${existing.id}，实际 ${manifest.id}`);
       }
+      if (fs.existsSync(filePath)) {
+        preRenameBackup = fs.readFileSync(filePath);
+      }
       // 原子将已通过校验的冻结字节落盘回托管路径，消除校验与落库之间的 TOCTOU 窗口
       fs.renameSync(verifyStagingPath, filePath);
+      renamed = true;
+
+      const sanitizedConfigJson = JSON.stringify(
+        parseAndSanitizeConfigJson(existing.configJson, manifest.configSchema)
+      );
+      const manifestJson = JSON.stringify(manifest);
+
+      const updatedAt = this.now();
+      this.database.updateInstalledPlugin(safeId, {
+        sha256: newSha,
+        configJson: sanitizedConfigJson,
+        manifestJson,
+        updatedAt,
+      });
+
+      return {
+        record: {
+          ...existing,
+          sha256: newSha,
+          configJson: sanitizedConfigJson,
+          manifestJson,
+          updatedAt,
+        },
+        manifest,
+      };
     } catch (err: unknown) {
       try {
         if (fs.existsSync(verifyStagingPath)) fs.unlinkSync(verifyStagingPath);
       } catch {
         // 忽略临时文件清理失败
       }
+      if (renamed) {
+        try {
+          if (preRenameBackup !== null) {
+            fs.writeFileSync(filePath, preRenameBackup);
+          } else if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+          }
+        } catch {
+          // 忽略回滚次级错误
+        }
+      }
       throw err;
     }
-
-    const sanitizedConfigJson = JSON.stringify(
-      parseAndSanitizeConfigJson(existing.configJson, manifest.configSchema)
-    );
-    const manifestJson = JSON.stringify(manifest);
-
-    const updatedAt = this.now();
-    this.database.updateInstalledPlugin(safeId, {
-      sha256: newSha,
-      configJson: sanitizedConfigJson,
-      manifestJson,
-      updatedAt,
-    });
-
-    return {
-      record: {
-        ...existing,
-        sha256: newSha,
-        configJson: sanitizedConfigJson,
-        manifestJson,
-        updatedAt,
-      },
-      manifest,
-    };
   }
 
   /** 删除托管插件文件、数据库记录与加密密钥（可选清理插件私有 dataDir） */

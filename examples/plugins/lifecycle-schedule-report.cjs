@@ -85,6 +85,7 @@ module.exports = {
     };
 
     if (ctx.config.global.writeJsonl) {
+      await fs.mkdir(ctx.dataDir, { recursive: true });
       const targetFile = path.join(ctx.dataDir, `${safePrefix}-${tradeDate}.jsonl`);
       await fs.appendFile(targetFile, `${JSON.stringify(record)}\n`, 'utf8');
       ctx.state.todayWritten = Number(ctx.state.todayWritten || 0) + 1;

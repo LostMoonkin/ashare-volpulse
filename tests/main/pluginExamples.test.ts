@@ -2,11 +2,19 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { minuteIndexToLabel, shanghaiToTimestampMs } from '../../src/core';
 import { PluginHost, createNodeChildProcessTransportFactory } from '../../src/main/plugins';
+import type { HithinkProvider, MarketDataProvider } from '../../src/main/providers';
+import { PollingScheduler } from '../../src/main/scheduler/pollingScheduler';
 import { AppDatabase } from '../../src/main/storage/database';
 import { PluginSecretStore } from '../../src/main/storage/pluginSecretStore';
 import type { SafeStorageAdapter } from '../../src/main/storage/secretStore';
+import type {
+  LivePluginBadgesPayload,
+  LivePluginOverlaysPayload,
+} from '../../src/shared/pluginTypes';
+import type { AlertEventInput, IntradayBarRow, QuoteSnapshot } from '../../src/shared/types';
 
 const SOURCE_WORKER_ENTRY = path.resolve(process.cwd(), 'src/main/plugins/workerEntry.ts');
 const COMPILED_WORKER_ENTRY = path.resolve(process.cwd(), 'out/main/pluginWorker.js');
@@ -450,4 +458,220 @@ describe('Official example plugins E2E (including feishu onAlert webhook & compi
     expect(cjsLogs.some((m) => m.includes('配置已热更新'))).toBe(true);
     expect(cjsLogs.some((m) => m.includes('定时简报插件已停用'))).toBe(true);
   });
+
+  it('runs vwap-t-trade.js and market-auction-pulse.js live with PollingScheduler during unclosed minute (elapsedSeconds < 60) and handles Feishu log error + non-zero business code (P0-6, P2-13)', async () => {
+    // 1. Real PollingScheduler + PluginHost 联调：在 09:38:25（minuteIndex=8, elapsedSeconds=25，未闭合，todaySeries 仅含 0..7）
+    const root = makeTempDir('volpulse-examples-live-sched-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    db.upsertTradingDays([
+      { date: '2026-12-24', isOpen: true },
+      { date: '2026-12-25', isOpen: true },
+    ]);
+    db.upsertWatchlistItem({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: null,
+    });
+
+    // 预置昨日完整 240 根 + 今日已闭合 0..7 根（刻意不含 ongoing minuteIndex=8！）
+    const seedBars = (symbol: string, tradeDate: string, count: number, price: number, barTurn: number) => {
+      const rows: IntradayBarRow[] = [];
+      let cumTurn = 0;
+      let cumVol = 0;
+      for (let m = 0; m < count; m++) {
+        cumTurn += barTurn;
+        cumVol += Math.round(barTurn / price);
+        rows.push({
+          symbol,
+          tradeDate,
+          minuteIndex: m,
+          minuteStr: minuteIndexToLabel(m),
+          price,
+          cumVolume: cumVol,
+          cumTurnover: cumTurn,
+          barTurnover: barTurn,
+          source: 'tencent',
+        });
+      }
+      db.upsertIntradayBars(rows);
+    };
+    for (const sym of ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH']) {
+      seedBars(sym, '2026-12-24', 240, 3400, 100e8);
+      seedBars(sym, '2026-12-25', 8, 3450, 160e8); // +60% 放量（>= +35% 阈值）
+    }
+    seedBars('600519.SH', '2026-12-24', 240, 1500, 15e6);
+    seedBars('600519.SH', '2026-12-25', 8, 1500, 15e6);
+
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: SOURCE_WORKER_ENTRY,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+    hostsToDispose.push(host);
+
+    const vwapFile = path.resolve(process.cwd(), 'examples/plugins/vwap-t-trade.js');
+    const auctionFile = path.resolve(process.cwd(), 'examples/plugins/market-auction-pulse.js');
+    expect((await host.commitImport(host.previewImportFile(vwapFile).previewToken)).ok).toBe(true);
+    expect((await host.commitImport(host.previewImportFile(auctionFile).previewToken)).ok).toBe(true);
+
+    const nowMs = shanghaiToTimestampMs('2026-12-25', 9, 38, 25); // minuteIndex=8, elapsedSeconds=25
+    const liveProvider: MarketDataProvider = {
+      id: 'tencent',
+      fetchBatchSnapshots: vi.fn(async (symbols) => {
+        const m = new Map<string, QuoteSnapshot>();
+        for (const s of symbols) {
+          if (s === '600519.SH') {
+            // 实时成交额 150M / 成交量 100,000 => 实时 VWAP=1500，现价 1470 (-2.0% <= -1.5%)
+            m.set(s, {
+              symbol: s,
+              name: '贵州茅台',
+              price: 1470,
+              prevClose: 1500,
+              open: 1500,
+              high: 1505,
+              low: 1468,
+              changeAmt: -30,
+              changePct: -2.0,
+              volumeShares: 100_000,
+              turnover: 150_000_000,
+              tradeDate: '2026-12-25',
+              timestampMs: nowMs,
+              source: 'tencent',
+            });
+          } else {
+            m.set(s, {
+              symbol: s,
+              name: s,
+              price: 3450,
+              prevClose: 3400,
+              open: 3420,
+              high: 3455,
+              low: 3415,
+              changeAmt: 50,
+              changePct: 1.47,
+              volumeShares: 10_000_000,
+              turnover: 1350e8,
+              tradeDate: '2026-12-25',
+              timestampMs: nowMs,
+              source: 'tencent',
+            });
+          }
+        }
+        return m;
+      }),
+      fetchIntradayMinutes: vi.fn(async () => []),
+      searchTickers: vi.fn(async () => []),
+      healthCheck: vi.fn(async () => ({ provider: 'tencent' as const, ok: true, latencyMs: 5, error: null })),
+    };
+
+    const overlays: LivePluginOverlaysPayload[] = [];
+    const badges: LivePluginBadgesPayload[] = [];
+    const alerts: AlertEventInput[] = [];
+    const scheduler = new PollingScheduler({
+      database: db,
+      primarySnapshotProvider: liveProvider,
+      secondarySnapshotProvider: liveProvider,
+      hithinkProvider: {
+        id: 'hithink',
+        isConfigured: () => false,
+        fetchTradingDays: vi.fn(async () => []),
+        fetchBatchSnapshots: vi.fn(async () => new Map()),
+        fetchIntradayMinutes: vi.fn(async () => []),
+        searchTickers: vi.fn(async () => []),
+        healthCheck: vi.fn(async () => ({ provider: 'hithink' as const, ok: false, latencyMs: 0, error: 'none' })),
+      } as unknown as HithinkProvider,
+      primaryIntradayProvider: liveProvider,
+      secondaryIntradayProvider: liveProvider,
+      nowFn: () => nowMs,
+      sleepFn: async () => {},
+      backfillDelayMs: 0,
+      pluginHost: host,
+      onAlertTriggered: (ev) => alerts.push(ev),
+      onPluginOverlaysUpdated: (p) => overlays.push(p),
+      onPluginBadgesUpdated: (p) => badges.push(p),
+    });
+
+    await scheduler.tickOnce();
+    for (let i = 0; i < 60 && alerts.filter((a) => a.eventType === 'PLUGIN_SIGNAL').length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    const pluginSignals = alerts.filter((a) => a.eventType === 'PLUGIN_SIGNAL');
+    // 确认在 elapsedSeconds=25 未闭合分钟下：vwap-t-trade 产出均价线+胶囊+做T低吸，market-auction-pulse 产出两市放量均信号！
+    expect(overlays[overlays.length - 1]?.bySymbol['600519.SH']?.lines.some((l) => l.id === 'vwap')).toBe(true);
+    expect(badges[badges.length - 1]?.bySymbol['600519.SH']?.[0]?.text).toBe('均线 -2.0%');
+    expect(pluginSignals.some((s) => s.pluginMeta?.pluginId === 'community.vwap-t-trade' && s.symbol === '600519.SH')).toBe(true);
+    expect(pluginSignals.some((s) => s.pluginMeta?.pluginId === 'community.market-auction-pulse' && s.symbol === 'MARKET_TOTAL')).toBe(true);
+    scheduler.stop();
+
+    // 2. Feishu 写本地日志失败不得阻断 Webhook 推送，且校验飞书业务错误码 code !== 0
+    let webhookHits = 0;
+    const feishuSrv = http.createServer((_req, res) => {
+      webhookHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 19021, msg: 'sign match fail' }));
+    });
+    serversToClose.push(feishuSrv);
+    await new Promise<void>((resolve) => feishuSrv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = feishuSrv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    const feishuFile = path.resolve(process.cwd(), 'examples/plugins/feishu-webhook-forwarder.js');
+    expect((await host.commitImport(host.previewImportFile(feishuFile).previewToken)).ok).toBe(true);
+    await host.savePluginConfig('community.feishu-webhook', {
+      global: { writeLocalLog: true, onlyPluginSignals: false },
+      perSymbol: {},
+    });
+    await host.savePluginSecret('community.feishu-webhook', 'webhookUrl', `http://127.0.0.1:${port}/hook`);
+
+    // 故意用同名目录阻挡日志文件路径，触发本地日志写入失败，验证不阻断飞书 HTTP 推送
+    const blockingLogPath = path.join(
+      host.importService.getPluginDataDir('community.feishu-webhook'),
+      'alerts-2026-12-25.log'
+    );
+    fs.mkdirSync(blockingLogPath, { recursive: true });
+
+    host.notifyLiveAlert({
+      id: 101,
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-25',
+      minuteIndex: 8,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:test:600519.SH:K',
+      thresholdMeta: null,
+      pluginMeta: {
+        pluginId: 'test',
+        pluginName: 'test',
+        tag: '测试',
+        tone: 'up',
+        chartMarker: null,
+      },
+      message: '测试日志容错',
+      createdAt: nowMs,
+      isSimulated: false,
+    });
+
+    for (let i = 0; i < 40 && webhookHits === 0; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    expect(webhookHits).toBe(1);
+    const feishuLogs = host.getLogs('community.feishu-webhook').map((l) => l.message);
+    expect(feishuLogs.some((m) => m.includes('写入本地告警日志失败'))).toBe(true);
+    expect(feishuLogs.some((m) => m.includes('code=19021'))).toBe(true);
+  }, 20_000);
 });

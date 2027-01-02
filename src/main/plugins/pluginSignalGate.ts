@@ -68,7 +68,8 @@ export class PluginSignalGate {
   resetForTradeDate(
     tradeDate: string | null,
     hydratedPluginRuleKeys?: readonly string[],
-    hydratedDailyCounts?: Readonly<Record<string, number>>
+    hydratedDailyCounts?: Readonly<Record<string, number>>,
+    hydratedCooldownLastMs?: Readonly<Record<string, number>>
   ): void {
     this.tradeDate = tradeDate;
     this.oncePerDayKeys.clear();
@@ -88,6 +89,20 @@ export class PluginSignalGate {
       for (const [pluginId, count] of Object.entries(hydratedDailyCounts)) {
         if (pluginId && typeof count === 'number' && Number.isFinite(count) && count > 0) {
           this.dailyCounts.set(pluginId, Math.floor(count));
+        }
+      }
+    }
+
+    if (hydratedCooldownLastMs) {
+      for (const [ruleKey, ts] of Object.entries(hydratedCooldownLastMs)) {
+        if (
+          typeof ruleKey === 'string' &&
+          ruleKey.startsWith(PLUGIN_RULE_KEY_PREFIX) &&
+          typeof ts === 'number' &&
+          Number.isFinite(ts) &&
+          ts > 0
+        ) {
+          this.cooldownLastMs.set(ruleKey, ts);
         }
       }
     }

@@ -149,6 +149,7 @@ export class PluginHost {
   private nextEvalSeq = 1;
   private readonly pendingRpcs = new Map<number, PendingRpc>();
   private lastEntered: EnteredPluginTrace | null = null;
+  private activeBackgroundPluginId: string | null = null;
   private killingForWatchdog = false;
   private disposing = false;
   private intentionalRestart = false;
@@ -311,7 +312,8 @@ export class PluginHost {
     if (this.signalGate.getTradeDate() === tradeDate) return;
     const ruleKeys = this.database.getTriggeredPluginRuleKeys(tradeDate);
     const dailyCounts = this.database.getPluginDailyAlertCounts(tradeDate);
-    this.signalGate.resetForTradeDate(tradeDate, ruleKeys, dailyCounts);
+    const cooldownLastMs = this.database.getPluginRuleLastTriggeredAt(tradeDate);
+    this.signalGate.resetForTradeDate(tradeDate, ruleKeys, dailyCounts, cooldownLastMs);
   }
 
   getActiveLivePluginIds(): string[] {
@@ -365,10 +367,14 @@ export class PluginHost {
       rt.diskSha256 = diskSha256;
 
       if (!hashMatches && rt.status !== 'MODIFIED_PENDING_CONFIRM') {
+        const wasActive = rt.status === 'ACTIVE';
         rt.status = 'MODIFIED_PENDING_CONFIRM';
         rt.lastError = diskSha256
           ? '检测到本地插件文件已被修改（SHA-256 变更），已暂停加载，请确认后重新加载。'
           : '插件托管文件缺失，请重新导入或卸载该插件。';
+        if (wasActive && this.worker && this.workerReady) {
+          void this.unloadPluginFromLiveWorker(record.id);
+        }
       }
 
       const configValues = parseAndSanitizeConfigJson(record.configJson, rt.manifest?.configSchema);
@@ -433,6 +439,7 @@ export class PluginHost {
     this.worker = transport;
     this.workerReady = false;
     this.lastEntered = null;
+    this.activeBackgroundPluginId = null;
     this.recentWorkerStderr = [];
 
     this.workerReadyPromise = new Promise<void>((resolve, reject) => {
@@ -477,12 +484,17 @@ export class PluginHost {
           return;
         }
         if (msg.type === 'eval-enter') {
-          if (msg.kind === 'live' || msg.kind === 'lifecycle') {
+          if (msg.kind === 'background') {
+            this.activeBackgroundPluginId = msg.pluginId;
+          } else if (msg.kind === 'live' || msg.kind === 'lifecycle') {
             this.lastEntered = { pluginId: msg.pluginId, seq: msg.seq, kind: msg.kind };
           }
           return;
         }
         if (msg.type === 'eval-leave') {
+          if (msg.seq === 0 && this.activeBackgroundPluginId === msg.pluginId) {
+            this.activeBackgroundPluginId = null;
+          }
           if (
             this.lastEntered &&
             this.lastEntered.pluginId === msg.pluginId &&
@@ -561,6 +573,7 @@ export class PluginHost {
     this.workerReady = false;
     this.workerReadyPromise = null;
     this.lastEntered = null;
+    this.activeBackgroundPluginId = null;
     this.resetLiveDayStartMarkers();
 
     // 拒绝所有挂起中的 RPC
@@ -746,23 +759,30 @@ export class PluginHost {
     expectedSeq?: number,
     hostLagMs = 0
   ): void {
+    const bgCulprit = this.activeBackgroundPluginId;
     const trace = this.lastEntered;
-    const culpritId =
+    const traceCulprit =
       trace &&
       trace.kind === kind &&
       (expectedSeq === undefined || trace.seq === expectedSeq || trace.seq === 0)
         ? trace.pluginId
         : null;
+    const culpritId = bgCulprit ?? traceCulprit;
 
     if (culpritId) {
       const rt = this.getOrCreateRuntime(culpritId);
-      const label = kind === 'live' ? '实盘评估' : '生命周期钩子';
+      const isBackgroundBlame = bgCulprit !== null;
+      const label = isBackgroundBlame
+        ? '后台钩子(onSchedule/onAlert)'
+        : kind === 'live'
+          ? '实盘评估'
+          : '生命周期钩子';
       const lagHint =
         hostLagMs >= PLUGIN_WATCHDOG_HOST_LAG_THRESHOLD_MS
           ? `（期间宿主主线程延迟约 ${Math.round(hostLagMs)}ms）`
           : '';
 
-      if (kind === 'lifecycle') {
+      if (kind === 'lifecycle' || isBackgroundBlame) {
         rt.status = 'FAULTED';
         rt.consecutiveFaults = this.maxConsecutiveFaults;
         rt.lastError = `插件${label}超时触发看门狗熔断（> ${timeoutMs}ms）${lagHint}，已跳过加载`;
@@ -780,11 +800,45 @@ export class PluginHost {
       }
     }
 
-    this.killingForWatchdog = true;
-    this.workerReady = false;
+    // 立即剥离垂死 Worker 引用防止并发 RPC（如 commitImport）命中即将退出的进程；
+    // 随后强制终止旧进程，并按归属情况决定豁免重启（已定位归属）或计入有界崩溃重启上限（防未知死循环无限杀启）
     const target = this.worker;
     if (target) {
+      this.cleanupWorkerRefs(target);
       target.kill();
+    } else {
+      this.workerReady = false;
+    }
+
+    if (this.disposing || this.database.isClosed()) {
+      return;
+    }
+
+    if (culpritId) {
+      if (this.getActiveLivePluginIds().length > 0) {
+        void this.ensureWorkerAndSyncPlugins().catch(() => {});
+      }
+      this.emitStateChanged();
+      return;
+    }
+
+    // 未知归属看门狗强杀（如插件野定时器同步死循环）：必须计入崩溃重启配额受退避与 3 次上限约束
+    this.crashRestartCount += 1;
+    this.lastCrashError = `插件子进程触发未知归属 ${kind} 看门狗超时（> ${timeoutMs}ms）`;
+    if (this.crashRestartCount > this.maxCrashRestarts) {
+      this.crashLimitReached = true;
+      this.emitStateChanged();
+      return;
+    }
+    if (this.getActiveLivePluginIds().length > 0) {
+      const backoffMs = Math.min(4000, 300 * 2 ** (this.crashRestartCount - 1));
+      if (this.crashRestartTimer !== null) clearTimeout(this.crashRestartTimer);
+      this.crashRestartTimer = setTimeout(() => {
+        this.crashRestartTimer = null;
+        if (!this.disposing && !this.database.isClosed() && this.getActiveLivePluginIds().length > 0) {
+          void this.ensureWorkerAndSyncPlugins().catch(() => {});
+        }
+      }, backoffMs);
     }
     this.emitStateChanged();
   }
@@ -890,6 +944,13 @@ export class PluginHost {
       );
 
       for (const item of res.loaded) {
+        // 防在途 load-plugins 竞态复活已被并发卸载的插件
+        const rec = this.database.getInstalledPlugin(item.id);
+        if (!rec) {
+          this.runtimeMap.delete(item.id);
+          void this.unloadPluginFromLiveWorker(item.id);
+          continue;
+        }
         const rt = this.getOrCreateRuntime(item.id);
         if (item.ok && item.manifest) {
           const hadNoManifestBefore = rt.manifest === null;
@@ -899,9 +960,8 @@ export class PluginHost {
             rt.lastError = null;
           }
           // 持久化最新 manifest_json（兼容旧库自愈）
-          const rec = this.database.getInstalledPlugin(item.id);
           const nextManifestJson = JSON.stringify(item.manifest);
-          if (rec && rec.manifestJson !== nextManifestJson) {
+          if (rec.manifestJson !== nextManifestJson) {
             this.database.updateInstalledPlugin(item.id, { manifestJson: nextManifestJson });
           }
           // 旧库升级首次自愈回填 manifest 后，若该插件声明并保存了密钥，再触发一次同步下发密钥
@@ -934,10 +994,22 @@ export class PluginHost {
     };
 
     const runner = (async () => {
+      let hasError = false;
+      let lastError: unknown = null;
       do {
         this.syncPending = false;
-        await runOnce();
-      } while (this.syncPending && !this.disposing);
+        try {
+          await runOnce();
+          hasError = false;
+          lastError = null;
+        } catch (err: unknown) {
+          hasError = true;
+          lastError = err;
+        }
+      } while (this.syncPending && !this.disposing && !this.database.isClosed());
+      if (hasError) {
+        throw lastError;
+      }
     })();
 
     this.syncInFlight = runner;
@@ -1005,7 +1077,22 @@ export class PluginHost {
       await this.syncInFlight.catch(() => {});
     }
     if (!this.worker || !this.workerReady) {
-      await this.ensureWorkerAndSyncPlugins();
+      try {
+        await this.ensureWorkerAndSyncPlugins();
+      } catch (err: unknown) {
+        const msg = redactSecretValues(
+          err instanceof Error ? err.message : String(err),
+          this.collectAllInstalledSecretValues()
+        );
+        return {
+          timedOut: msg.includes('看门狗超时'),
+          stale: true,
+          signals: [],
+          overlaysBySymbol: {},
+          badgesBySymbol: {},
+          warnings: [msg],
+        };
+      }
     }
 
     let activeNow = this.getActiveLivePluginIds();
@@ -1417,6 +1504,10 @@ export class PluginHost {
     if (!enabled) {
       rt.status = 'DISABLED';
       await this.unloadPluginFromLiveWorker(pluginId);
+      // 停用最后一个活跃实盘插件后优雅回收空闲子进程，恢复零开销懒启动态
+      if (this.worker && this.getActiveLivePluginIds().length === 0) {
+        await this.reclaimIdleWorker();
+      }
     } else {
       rt.consecutiveFaults = 0;
       rt.lastError = null;
@@ -1457,11 +1548,12 @@ export class PluginHost {
       configJson: JSON.stringify(sanitized),
     });
 
-    // 保存修改后的配置可解除 FAULTED 熔断
+    // 保存修改后的配置可解除 FAULTED 熔断，同时重置跨日标记确保恢复首帧先跑 onDayStart
     if (rt.status === 'FAULTED' && existing.enabled) {
       rt.status = 'ACTIVE';
       rt.consecutiveFaults = 0;
       rt.lastError = null;
+      rt.lastLiveDayStartTradeDate = null;
     }
 
     await this.ensureWorkerAndSyncPlugins();
@@ -1525,6 +1617,9 @@ export class PluginHost {
     transport: PluginWorkerTransport,
     useShutdownRpc: boolean
   ): Promise<void> {
+    if (transport.exited) {
+      return;
+    }
     let exited = false;
     let resolveExit: (() => void) | null = null;
     const exitPromise = new Promise<void>((resolve) => {
@@ -1536,16 +1631,56 @@ export class PluginHost {
     });
 
     try {
-      if (useShutdownRpc && transport === this.worker && this.workerReady) {
-        await this.sendRpc((reqId) => ({ type: 'shutdown', reqId }), 1500, 'generic').catch(() => {});
-        if (!exited) {
+      if (transport.exited) {
+        exited = true;
+        return;
+      }
+      if (useShutdownRpc) {
+        const reqId = this.nextReqId++;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            unsubMsg();
+            resolve();
+          };
+          const timer = setTimeout(finish, 1500);
+          const unsubMsg = transport.onMessage((raw) => {
+            if (!raw || typeof raw !== 'object') return;
+            const msg = raw as WorkerToHostMessage;
+            if (msg.type === 'log' && msg.pluginId !== '__worker__') {
+              const rt = this.runtimeMap.get(msg.pluginId);
+              if (rt) {
+                const safeEntry: PluginLogEntry = {
+                  ...msg.entry,
+                  message: redactSecretValues(
+                    msg.entry.message,
+                    this.secretStore.getAllPlainSecretValues(msg.pluginId)
+                  ),
+                };
+                rt.logs.push(safeEntry);
+                if (rt.logs.length > PLUGIN_MAX_LOGS_PER_PLUGIN) {
+                  rt.logs.shift();
+                }
+              }
+              return;
+            }
+            if (msg.type === 'response' && msg.reqId === reqId) {
+              finish();
+            }
+          });
+          transport.postMessage({ type: 'shutdown', reqId } satisfies HostToWorkerMessage);
+        });
+        if (!exited && !transport.exited) {
           await Promise.race([
             exitPromise,
             new Promise<void>((resolve) => setTimeout(resolve, 1000)),
           ]);
         }
       }
-      if (!exited) {
+      if (!exited && !transport.exited) {
         transport.kill();
         await Promise.race([
           exitPromise,
@@ -1555,6 +1690,15 @@ export class PluginHost {
     } finally {
       unsubExit();
     }
+  }
+
+  /** 立即剥离当前常驻 Worker 引用防止并发 RPC 命中垂死进程，并优雅等待旧进程退出 */
+  private async reclaimIdleWorker(): Promise<void> {
+    const currentWorker = this.worker;
+    if (!currentWorker) return;
+    const wasReady = this.workerReady;
+    this.cleanupWorkerRefs(currentWorker);
+    await this.terminateTransportAndWait(currentWorker, wasReady);
   }
 
   /** 手动重启插件子进程（彻底释放 V8 ESM 模块缓存并清零崩溃重启配额） */
@@ -1568,10 +1712,7 @@ export class PluginHost {
     }
 
     if (this.worker) {
-      const currentWorker = this.worker;
-      this.intentionalRestart = true;
-      await this.terminateTransportAndWait(currentWorker, true);
-      this.cleanupWorkerRefs(currentWorker);
+      await this.reclaimIdleWorker();
     }
 
     await this.ensureWorkerAndSyncPlugins().catch(() => {});
@@ -1581,15 +1722,21 @@ export class PluginHost {
   }
 
   async uninstallPlugin(pluginId: string, removeDataDir = false): Promise<PluginManagerSnapshot> {
+    // 串行等待在途 load-plugins 落定，再从 DB/磁盘移除并卸载运行态，防止已卸载插件被竞态复活
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => {});
+    }
     await this.unloadPluginFromLiveWorker(pluginId);
     await this.importService.uninstallPlugin(pluginId, removeDataDir);
     this.runtimeMap.delete(pluginId);
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => {});
+      await this.unloadPluginFromLiveWorker(pluginId);
+      this.runtimeMap.delete(pluginId);
+    }
     // 若卸载后已无任何活跃实盘插件，顺带回收空闲子进程，恢复零开销懒启动态
     if (this.worker && this.getActiveLivePluginIds().length === 0) {
-      const currentWorker = this.worker;
-      this.intentionalRestart = true;
-      await this.terminateTransportAndWait(currentWorker, true);
-      this.cleanupWorkerRefs(currentWorker);
+      await this.reclaimIdleWorker();
     }
     const snap = this.getSnapshot();
     if (!this.disposing && !this.database.isClosed()) {
@@ -1612,6 +1759,7 @@ export class PluginHost {
     this.workerReady = false;
     this.workerReadyPromise = null;
     this.lastEntered = null;
+    this.activeBackgroundPluginId = null;
     this.intentionalRestart = false;
     this.killingForWatchdog = false;
     this.resetLiveDayStartMarkers();
@@ -1634,10 +1782,7 @@ export class PluginHost {
     this.activeReplayWorkers.clear();
 
     if (this.worker) {
-      const currentWorker = this.worker;
-      this.intentionalRestart = true;
-      await this.terminateTransportAndWait(currentWorker, true);
-      this.cleanupWorkerRefs(currentWorker);
+      await this.reclaimIdleWorker();
     }
     await Promise.all(replayStops);
   }

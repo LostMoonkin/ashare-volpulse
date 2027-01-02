@@ -42,8 +42,13 @@ export default {
     const line = `[${event.tradeDate} ${timeLabel}] ${event.name}(${event.symbol}) ${event.message}`;
 
     if (writeLocalLog) {
-      const logFile = path.join(ctx.dataDir, `alerts-${event.tradeDate}.log`);
-      await fs.appendFile(logFile, `${line}\n`, 'utf8');
+      try {
+        await fs.mkdir(ctx.dataDir, { recursive: true });
+        const logFile = path.join(ctx.dataDir, `alerts-${event.tradeDate}.log`);
+        await fs.appendFile(logFile, `${line}\n`, 'utf8');
+      } catch (err) {
+        ctx.log.warn(`写入本地告警日志失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     }
 
     if (typeof webhookUrl === 'string' && webhookUrl.trim()) {
@@ -55,6 +60,22 @@ export default {
       });
       if (!res.ok) {
         ctx.log.warn(`飞书推送失败：HTTP ${res.status}`);
+      } else {
+        try {
+          const data = await res.json();
+          const bizCode =
+            typeof data?.code === 'number'
+              ? data.code
+              : typeof data?.StatusCode === 'number'
+                ? data.StatusCode
+                : 0;
+          if (bizCode !== 0) {
+            const bizMsg = data?.msg || data?.StatusMessage || '未知错误';
+            ctx.log.warn(`飞书推送返回业务错误：code=${bizCode} ${String(bizMsg)}`);
+          }
+        } catch {
+          // 非 JSON 响应忽略
+        }
       }
     }
   },

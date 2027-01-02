@@ -776,6 +776,35 @@ export class AppDatabase {
     return rows.map((r) => r.rule_key);
   }
 
+  /** 查询指定交易日各插件规则键最近一次触发时间（毫秒），供重启后水合 cooldownMinutes 冷却状态 */
+  getPluginRuleLastTriggeredAt(tradeDate: string): Record<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT rule_key, MAX(created_at) AS last_created_at
+         FROM alert_events
+         WHERE trade_date = ?
+           AND rule_key LIKE ?
+         GROUP BY rule_key`
+      )
+      .all(tradeDate, `${PLUGIN_RULE_KEY_PREFIX}%`) as Array<{
+      rule_key: string;
+      last_created_at: number;
+    }>;
+
+    const result: Record<string, number> = {};
+    for (const row of rows) {
+      if (
+        row.rule_key &&
+        typeof row.last_created_at === 'number' &&
+        Number.isFinite(row.last_created_at) &&
+        row.last_created_at > 0
+      ) {
+        result[row.rule_key] = row.last_created_at;
+      }
+    }
+    return result;
+  }
+
   /** 统计指定交易日各插件已触发的 PLUGIN_SIGNAL 数量（用于重启后恢复每日 100 条硬限流计数） */
   getPluginDailyAlertCounts(tradeDate: string): Record<string, number> {
     const rows = this.db
