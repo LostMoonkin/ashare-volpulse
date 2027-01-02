@@ -80,8 +80,13 @@ async function resumeWithTimeout(ctx: AudioContext): Promise<boolean> {
   if (ctx.state !== 'suspended') return true;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
+    // 必须对 ctx.resume() 挂载独立的 .catch，防止超时分支胜出后迟到的 rejection 触发 unhandledrejection
+    const resumePromise = ctx.resume().then(
+      () => 'resumed' as const,
+      () => 'failed' as const
+    );
     const outcome = await Promise.race([
-      ctx.resume().then(() => 'resumed' as const),
+      resumePromise,
       new Promise<'timeout'>((resolve) => {
         timer = setTimeout(() => resolve('timeout'), RESUME_TIMEOUT_MS);
       }),

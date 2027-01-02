@@ -2,8 +2,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  HUD_ALERT_SOUND_MIN_INTERVAL_MS,
   HudContent,
   selectMinimalWatchlist,
+  shouldPlayHudAlertSound,
   type HudContentProps,
 } from '../../src/renderer/src/hud/HudView';
 import type {
@@ -573,5 +575,73 @@ describe('HUD minimal mode', () => {
       activeAlert: fbAlert,
     });
     expect(fbAlertStd).toContain('沪深两市 · 急缩 · 基线回退：上一交易日 (-3.80%/分 · 0.52x)');
+  });
+
+  it('throttles concurrent HUD alert sounds within minimum interval and skips muted payloads', () => {
+    expect(shouldPlayHudAlertSound(null, 1000, true)).toBe(false);
+    expect(shouldPlayHudAlertSound(null, 1000, false)).toBe(true);
+    expect(shouldPlayHudAlertSound(1000, 1000 + HUD_ALERT_SOUND_MIN_INTERVAL_MS - 1, false)).toBe(
+      false
+    );
+    expect(shouldPlayHudAlertSound(1000, 1000 + HUD_ALERT_SOUND_MIN_INTERVAL_MS, false)).toBe(
+      true
+    );
+  });
+
+  it('renders HUD row plugin badges outside the 5-column hud-quote-row grid and overlays minimal notices without clipping stocks', () => {
+    const stdHtml = renderHud({
+      shell: makeShellState('standard'),
+      pluginBadges: {
+        tradeDate: '2026-11-25',
+        asOfTimestampMs: Date.now(),
+        stale: false,
+        bySymbol: {
+          '000001.SH': [
+            {
+              pluginId: 'p1',
+              pluginName: '示例插件',
+              text: '共振买点',
+              tone: 'up',
+              tooltip: '多头共振',
+            },
+          ],
+          '600519.SH': [
+            {
+              pluginId: 'p1',
+              pluginName: '示例插件',
+              text: '均线低吸',
+              tone: 'accent',
+              tooltip: '低吸区间',
+            },
+          ],
+        },
+      },
+    });
+
+    // 插件徽章应位于独立次行容器 .hud-quote-plugin-badges 中，而非撑破 5 列 .hud-quote-row Grid
+    expect(stdHtml).toContain('class="hud-quote-item"');
+    expect(stdHtml).toContain('class="hud-quote-plugin-badges"');
+    expect(stdHtml).toContain('共振买点');
+    expect(stdHtml).toContain('均线低吸');
+    // 确认 .hud-quote-row 在状态徽章 </span> 后立即闭合，紧接着才是兄弟节点 .hud-quote-plugin-badges
+    expect(stdHtml).toContain('</span></div><div class="hud-quote-plugin-badges"><span class="badge badge-compact badge-up" title="[示例插件] 多头共振">共振买点</span></div>');
+    expect(stdHtml).toContain('</span></div><div class="hud-quote-plugin-badges"><span class="badge badge-compact badge-unread" title="[示例插件] 低吸区间">均线低吸</span></div>');
+
+    // 极简模式下老板键冲突与托盘降级横幅放入悬浮叠层容器，不破坏单按钮约束且完整保留 3 条自选股
+    const conflictShell = makeShellState('minimal', {
+      state: 'unverified',
+      available: false,
+      attempts: 3,
+      message: '未检测到托盘',
+    });
+    conflictShell.bossKeyStatus.conflictMessage = '老板键冲突';
+    const minNoticeHtml = renderHud({ shell: conflictShell });
+    expect(minNoticeHtml).toContain('class="hud-minimal-notice-overlay no-drag"');
+    expect(minNoticeHtml).toContain('老板键冲突');
+    expect(minNoticeHtml).toContain('系统托盘未就绪');
+    expect(minNoticeHtml).toContain('贵州茅台');
+    expect(minNoticeHtml).toContain('宁德时代');
+    expect(minNoticeHtml).toContain('平安银行');
+    expect((minNoticeHtml.match(/<button\b/g) ?? []).length).toBe(1);
   });
 });

@@ -387,4 +387,12 @@ describe('chartOption', () => {
     expect(typeof markerSeries.data[0].label.formatter).toBe('function');
     expect(markerSeries.data[0].label.formatter()).toBe('T买');
   });
+
+  it('uses scrollable single-row legend to avoid wrapping over Y-axis titles under 125%-150% zoom', () => {
+    const opt = buildEnergyChartOption(makeStockDataset()) as {
+      legend: { type?: string; right?: number };
+    };
+    expect(opt.legend.type).toBe('scroll');
+    expect(opt.legend.right).toBe(8);
+  });
 });

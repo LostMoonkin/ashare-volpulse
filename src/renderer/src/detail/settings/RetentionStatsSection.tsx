@@ -269,7 +269,7 @@ export function RetentionStatsSection({
         </button>
 
         {savedTip && (
-          <span style={{ fontSize: '12px', color: 'var(--color-up, #3fb950)' }}>{savedTip}</span>
+          <span style={{ fontSize: '12px', color: 'var(--color-success, #3fb950)' }}>{savedTip}</span>
         )}
         {errorMsg && (
           <span style={{ fontSize: '12px', color: 'var(--color-warn, #f59e0b)' }}>{errorMsg}</span>

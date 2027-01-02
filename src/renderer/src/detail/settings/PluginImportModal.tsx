@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import type {
   PluginImportMismatchInfo,
   PluginImportPreview,
@@ -32,6 +33,23 @@ export function PluginImportModal({
     preview.existingVersion !== null ||
     preview.inheritedSecretCount > 0;
   const sizeKb = (preview.fileSizeBytes / 1024).toFixed(1);
+
+  // 弹窗打开时按 Esc 仅关闭当前弹窗（提交校验期间拦截 Esc 防误关或穿透隐藏详情窗口）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!committing) {
+          onCancel();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [committing, onCancel]);
 
   return (
     <div
@@ -107,7 +125,7 @@ export function PluginImportModal({
           </div>
           <div style={{ gridColumn: '1 / -1', wordBreak: 'break-all' }}>
             <span style={{ color: 'var(--text-secondary)' }}>SHA-256（安装时将直接落盘此缓存字节防 TOCTOU）：</span>
-            <code>{preview.sha256}</code>
+            <code className="selectable-text">{preview.sha256}</code>
           </div>
         </div>
 
@@ -192,6 +210,7 @@ export function PluginImportModal({
 
         <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>完整源码预览（只读）：</div>
         <pre
+          className="selectable-text"
           style={{
             flex: 1,
             minHeight: '180px',

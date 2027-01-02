@@ -50,11 +50,11 @@ export function hasPluginAttentionNeeded(snapshot: PluginManagerSnapshot | null)
 function renderStatusBadge(plugin: PluginItemView): { label: string; className: string } {
   switch (plugin.status) {
     case 'ACTIVE':
-      return { label: '运行中', className: 'badge-up' };
+      return { label: '运行中', className: 'badge-success' };
     case 'DISABLED':
       return { label: '已停用', className: 'badge-muted' };
     case 'FAULTED':
-      return { label: '已熔断', className: 'badge-down' };
+      return { label: '已熔断', className: 'badge-danger' };
     case 'MODIFIED_PENDING_CONFIRM':
       return { label: '本地已修改（待确认）', className: 'badge-warn' };
   }
@@ -72,6 +72,7 @@ export function PluginsSection({
 }: PluginsSectionProps) {
   const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
   const [globalBusy, setGlobalBusy] = useState(false);
+  const [confirmUninstallPluginId, setConfirmUninstallPluginId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerTip, setBannerTip] = useState<string | null>(null);
 
@@ -197,7 +198,7 @@ export function PluginsSection({
           <button
             type="button"
             className="btn btn-sm btn-accent"
-            disabled={globalBusy}
+            disabled={globalBusy || busyPluginId !== null}
             onClick={() => void handlePickAndPreview()}
           >
             + 导入 .js 插件
@@ -216,7 +217,7 @@ export function PluginsSection({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={globalBusy}
+            disabled={globalBusy || busyPluginId !== null}
             title="重启独立插件子进程，彻底释放热重载残留的 V8 ESM 模块缓存并重置崩溃配额"
             onClick={() => void handleRestartWorker()}
           >
@@ -275,7 +276,9 @@ export function PluginsSection({
         </div>
       )}
       {bannerTip && (
-        <div style={{ color: '#56d364', fontSize: '12px', marginBottom: '10px' }}>{bannerTip}</div>
+        <div className="tone-success" style={{ fontSize: '12px', marginBottom: '10px' }}>
+          {bannerTip}
+        </div>
       )}
 
       {plugins.length === 0 ? (
@@ -286,7 +289,8 @@ export function PluginsSection({
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           {plugins.map((plugin) => {
             const statusMeta = renderStatusBadge(plugin);
-            const busy = busyPluginId === plugin.id;
+            const busy = globalBusy || busyPluginId !== null;
+            const confirmingUninstall = confirmUninstallPluginId === plugin.id;
             const manifest = plugin.manifest;
             const draft = configDrafts[plugin.id] ?? plugin.configValues;
             const isDirty = JSON.stringify(draft) !== JSON.stringify(plugin.configValues);
@@ -440,28 +444,49 @@ export function PluginsSection({
                           ? '重试 / 重载'
                           : '重新加载'}
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ color: '#ff7b72' }}
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusyPluginId(plugin.id);
-                        setBannerError(null);
-                        try {
-                          const next = await window.api.uninstallPlugin(plugin.id, false);
-                          onSnapshotUpdated(next);
-                          onConfigDraftReset(plugin.id);
-                          showTip(`已卸载插件 ${plugin.id}`);
-                        } catch (err: unknown) {
-                          setBannerError(err instanceof Error ? err.message : String(err));
-                        } finally {
-                          setBusyPluginId(null);
-                        }
-                      }}
-                    >
-                      卸载
-                    </button>
+                    {confirmingUninstall ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusyPluginId(plugin.id);
+                            setConfirmUninstallPluginId(null);
+                            setBannerError(null);
+                            try {
+                              const next = await window.api.uninstallPlugin(plugin.id, false);
+                              onSnapshotUpdated(next);
+                              onConfigDraftReset(plugin.id);
+                              showTip(`已卸载插件 ${plugin.id}`);
+                            } catch (err: unknown) {
+                              setBannerError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setBusyPluginId(null);
+                            }
+                          }}
+                        >
+                          确认卸载
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          onClick={() => setConfirmUninstallPluginId(null)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={busy}
+                        onClick={() => setConfirmUninstallPluginId(plugin.id)}
+                      >
+                        卸载
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -550,6 +575,7 @@ export function PluginsSection({
 
                 {logsOpen && (
                   <div
+                    className="selectable-text"
                     style={{
                       marginTop: '8px',
                       padding: '8px',

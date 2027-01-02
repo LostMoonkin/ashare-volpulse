@@ -311,11 +311,16 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
     animation: false,
     backgroundColor: 'transparent',
     legend: {
+      type: 'scroll',
       top: 0,
       left: 8,
+      right: 8,
       itemWidth: 12,
       itemHeight: 8,
       itemGap: 12,
+      pageIconColor: '#8b949e',
+      pageIconInactiveColor: '#484f58',
+      pageTextStyle: { color: '#8b949e', fontSize: 10 },
       textStyle: { color: '#8b949e', fontSize: 11 },
       data: [
         '今日累计',

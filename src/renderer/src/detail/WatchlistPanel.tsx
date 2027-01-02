@@ -168,25 +168,31 @@ export function WatchlistPanel({
   const searchReqIdRef = useRef<number>(0);
 
   const existingSymbols = new Set(watchlistRows.map((w) => w.symbol));
+  const isModalOpen = editingDraft !== null;
 
-  // 同步模态框开关状态至主进程，并在弹窗打开时用 Esc 仅关闭弹窗而不隐藏整个详情窗口
+  // 同步模态框开关状态至主进程（仅在开关状态切换时通知，避免编辑表单每次击键重复发 IPC）
   useEffect(() => {
-    const isOpen = editingDraft !== null;
-    onModalOpenChange?.(isOpen);
-    if (!isOpen) return;
+    onModalOpenChange?.(isModalOpen);
+  }, [isModalOpen, onModalOpenChange]);
+
+  // 弹窗打开时拦截 Esc 仅关闭弹窗而不隐藏整个详情窗口；保存进行中禁止关闭防止半态
+  useEffect(() => {
+    if (!isModalOpen) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setEditingDraft(null);
+        if (!savingModal) {
+          setEditingDraft(null);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [editingDraft, onModalOpenChange]);
+  }, [isModalOpen, savingModal]);
 
   useEffect(() => {
     return () => {
@@ -479,7 +485,10 @@ export function WatchlistPanel({
                   draggable
                   onDragStart={() => setDraggingSymbol(row.symbol)}
                   onDragOver={(e) => e.preventDefault()}
-                  onDrop={() => void handleDropOn(row.symbol)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    void handleDropOn(row.symbol);
+                  }}
                   onDragEnd={() => setDraggingSymbol(null)}
                 >
                   <div className="wl-col-drag" title="按住拖拽排序">
@@ -552,13 +561,31 @@ export function WatchlistPanel({
 
       {/* 单股自定义阈值弹窗 */}
       {editingDraft && (
-        <div className="modal-backdrop" onClick={() => setEditingDraft(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!savingModal) setEditingDraft(null);
+          }}
+        >
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`单股提醒阈值配置 · ${editingDraft.name}`}
+            onClick={(e) => e.stopPropagation()}
+          >
             <h3 className="panel-title">
               <span>
                 单股提醒阈值配置 · {editingDraft.name} ({editingDraft.symbol})
               </span>
-              <button type="button" className="icon-btn" onClick={() => setEditingDraft(null)}>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={savingModal}
+                onClick={() => {
+                  if (!savingModal) setEditingDraft(null);
+                }}
+              >
                 ×
               </button>
             </h3>

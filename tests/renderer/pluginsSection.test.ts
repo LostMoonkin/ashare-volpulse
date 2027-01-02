@@ -193,7 +193,121 @@ describe('Settings PluginsSection UI', () => {
     );
     expect(formHtml).toContain('type="password"');
     expect(formHtml).toContain('已配置');
+    expect(formHtml).toContain('badge-success">已配置</span>');
+    expect(formHtml).not.toContain('badge-up">已配置</span>');
     expect(formHtml).toContain('贵州茅台');
     expect(formHtml).toContain('受管指数');
+  });
+
+  it('decouples ACTIVE/FAULTED status badges from red-up/green-down and marks technical fields selectable', () => {
+    const basePlugin = {
+      id: 'community.active-demo',
+      fileName: 'community.active-demo.mjs',
+      filePath: 'C:\\demo\\community.active-demo.mjs',
+      moduleFormat: 'esm' as const,
+      enabled: true,
+      replayEnabled: true,
+      sha256: 'aaa',
+      diskSha256: 'aaa',
+      installedAt: 1000,
+      updatedAt: 1000,
+      manifest: {
+        apiVersion: 1 as const,
+        id: 'community.active-demo',
+        name: '运行中插件',
+        version: '1.0.0',
+        description: '测试状态色',
+        author: 'ashare-volpulse',
+        scope: ['watchlist' as const],
+        supportsReplay: true,
+        subscribeAlerts: 'none' as const,
+        allowAuctionSignals: false,
+        scheduleIntervalSec: null,
+        configSchema: null,
+        hooks: {
+          onInit: false,
+          onDayStart: false,
+          onConfigChange: false,
+          onSchedule: false,
+          evaluate: true,
+          onAlert: false,
+          onDispose: false,
+        },
+      },
+      configValues: { global: {}, perSymbol: {} },
+      secretStatuses: [],
+      avgEvalMs: 0.5,
+      lastEvalMs: 0.5,
+      consecutiveFaults: 0,
+      todaySignalCount: 0,
+      lastError: null,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(PluginsSection, {
+        snapshot: {
+          pluginsDir: 'C:\\demo',
+          encryptionAvailable: true,
+          worker: {
+            running: true,
+            pid: 100,
+            crashRestartCount: 0,
+            crashLimitReached: false,
+            lastCrashError: null,
+          },
+          plugins: [
+            { ...basePlugin, status: 'ACTIVE' },
+            {
+              ...basePlugin,
+              id: 'community.faulted-demo',
+              manifest: { ...basePlugin.manifest, id: 'community.faulted-demo', name: '熔断插件' },
+              status: 'FAULTED',
+              lastError: 'timeout',
+            },
+          ],
+        },
+        configDrafts: {},
+        watchlistRows: [],
+        onSnapshotUpdated: vi.fn(),
+        onConfigDraftChange: vi.fn(),
+        onConfigDraftReset: vi.fn(),
+      })
+    );
+
+    expect(html).toContain('badge-compact badge-success">运行中</span>');
+    expect(html).toContain('badge-compact badge-danger">已熔断</span>');
+    expect(html).not.toContain('badge-up">运行中</span>');
+    expect(html).not.toContain('badge-down">已熔断</span>');
+
+    const importHtml = renderToStaticMarkup(
+      createElement(PluginImportModal, {
+        preview: {
+          previewToken: 'tok-2',
+          fileName: 'demo.js',
+          fileSizeBytes: 512,
+          sha256: 'deadbeef01234567',
+          sourcePreview: 'export default {};',
+          staticMeta: {
+            id: 'community.demo',
+            name: 'Demo',
+            version: '1.0.0',
+            description: '',
+            author: '',
+            apiVersion: 1,
+            detectedFormat: 'esm',
+          },
+          existingVersion: null,
+          inheritedSecretCount: 0,
+          expiresAt: Date.now() + 60_000,
+        },
+        committing: false,
+        mismatch: null,
+        error: null,
+        onConfirm: vi.fn(),
+        onCancel: vi.fn(),
+      })
+    );
+    expect(importHtml).toContain('<code class="selectable-text">deadbeef01234567</code>');
+    expect(importHtml).toContain('<pre class="selectable-text"');
   });
 });

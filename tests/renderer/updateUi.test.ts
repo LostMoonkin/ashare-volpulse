@@ -305,4 +305,43 @@ describe('UpdateBanner, UpdateChangelogModal and SettingsPanel update section', 
     expect(dlBannerHtml).toContain('GitHub 官方');
     expect(dlBannerHtml).toContain('已自动切换至GitHub 官方继续续传');
   });
+
+  it('shows Release page action instead of retry download in UpdateChangelogModal error phase when no platform asset exists', () => {
+    const baseState = makeUpdateState({ phase: 'error', error: '未找到匹配的平台安装包' });
+    const noAssetModalHtml = renderToStaticMarkup(
+      createElement(UpdateChangelogModal, {
+        updateState: {
+          ...baseState,
+          release: {
+            ...baseState.release!,
+            asset: null,
+          },
+        },
+        onClose: vi.fn(),
+        onStartDownload: vi.fn(),
+        onPauseDownload: vi.fn(),
+        onCancelDownload: vi.fn(),
+        onApplyInstall: vi.fn(),
+        onOpenDownloadFolder: vi.fn(),
+        onOpenExternalUrl: vi.fn(),
+      })
+    );
+    expect(noAssetModalHtml).toContain('前往 Release 页面');
+    expect(noAssetModalHtml).not.toContain('重试下载');
+    expect(noAssetModalHtml).not.toContain('继续下载');
+
+    const withAssetModalHtml = renderToStaticMarkup(
+      createElement(UpdateChangelogModal, {
+        updateState: baseState,
+        onClose: vi.fn(),
+        onStartDownload: vi.fn(),
+        onPauseDownload: vi.fn(),
+        onCancelDownload: vi.fn(),
+        onApplyInstall: vi.fn(),
+        onOpenDownloadFolder: vi.fn(),
+        onOpenExternalUrl: vi.fn(),
+      })
+    );
+    expect(withAssetModalHtml).toContain('重试下载');
+  });
 });

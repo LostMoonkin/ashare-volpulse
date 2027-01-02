@@ -168,4 +168,38 @@ describe('alertSound (Web Audio)', () => {
     expect(await playAlertSound('THRESHOLD_UP', true)).toBe(false);
     expect(oscillators).toHaveLength(0);
   });
+
+  it('catches late ctx.resume() rejection after timeout without emitting unhandledRejection', async () => {
+    vi.useFakeTimers();
+    resetAudioContextForTest();
+
+    let rejectResume!: (reason?: unknown) => void;
+    installFakeAudioContext(
+      'suspended',
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectResume = reject;
+        })
+    );
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const pending = playAlertSound('SURGE', false);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(await pending).toBe(false);
+
+      // 超时之后 ctx.resume() 才发生异步拒绝，绝不可泄漏未捕获 Promise 拒绝
+      rejectResume(new Error('AudioContext resume denied late'));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

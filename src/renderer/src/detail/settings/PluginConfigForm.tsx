@@ -439,7 +439,7 @@ export function PluginConfigForm({
                 }}
               >
                 <span style={{ minWidth: '120px' }}>{field.label}</span>
-                <span className={`badge badge-compact ${configured ? 'badge-up' : 'badge-muted'}`}>
+                <span className={`badge badge-compact ${configured ? 'badge-success' : 'badge-muted'}`}>
                   {configured ? '已配置' : '未配置'}
                 </span>
                 <input

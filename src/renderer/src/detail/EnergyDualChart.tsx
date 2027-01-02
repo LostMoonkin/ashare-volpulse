@@ -101,6 +101,8 @@ export function EnergyDualChart({
       resizeRaf = requestAnimationFrame(() => {
         const current = chartRef.current;
         if (!current || current.isDisposed()) return;
+        // 窗口最小化或容器隐藏为 0×0 时跳过 resize/重建，避免画布塌缩或无效重绘
+        if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
         const latestDpr = getCurrentDevicePixelRatio();
         if (Math.abs(latestDpr - initDprRef.current) > 0.01) {
           current.dispose();
@@ -136,6 +138,7 @@ export function EnergyDualChart({
       raf2 = requestAnimationFrame(() => {
         const current = chartRef.current;
         if (!current || current.isDisposed()) return;
+        if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
         const latestDpr = getCurrentDevicePixelRatio();
         if (Math.abs(latestDpr - initDprRef.current) > 0.01) {
           current.dispose();

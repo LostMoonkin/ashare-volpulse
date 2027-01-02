@@ -56,6 +56,52 @@ import { WatchlistPanel } from './WatchlistPanel';
 
 const MANAGED_INDEX_SET = new Set<string>(ALL_INDEX_SYMBOLS);
 
+export interface ShellTransitionDecision {
+  ignoreStaleInitial: boolean;
+  applyFocus: boolean;
+  applyBossKeyInput: boolean;
+}
+
+/** 决定壳层状态快照是否应应用及是否覆盖当前焦点 Tab/标的（防止迟到的首次 getShellState 倒流覆盖新推送） */
+export function resolveShellStateTransition(params: {
+  isInitial: boolean;
+  hasReceivedState: boolean;
+  lastFocusSeq: number;
+  nextFocusSeq: number;
+  lastSavedBossKey: string | null;
+  nextBossKey: string;
+}): ShellTransitionDecision {
+  if (params.isInitial && params.hasReceivedState && params.nextFocusSeq <= params.lastFocusSeq) {
+    return {
+      ignoreStaleInitial: true,
+      applyFocus: false,
+      applyBossKeyInput: false,
+    };
+  }
+  const applyFocus = !params.hasReceivedState || params.nextFocusSeq > params.lastFocusSeq;
+  const applyBossKeyInput =
+    !params.hasReceivedState || params.nextBossKey !== params.lastSavedBossKey;
+  return {
+    ignoreStaleInitial: false,
+    applyFocus,
+    applyBossKeyInput,
+  };
+}
+
+/** 判定当前选中的详情标的在最新行情/自选列表中是否仍应保留（添加新自选后允许短暂等待下一轮行情补齐） */
+export function shouldKeepSelectedSymbol(params: {
+  selectedSymbol: string;
+  market: MarketDashboardState | null;
+  watchlistRows: readonly WatchlistItemRow[];
+}): boolean {
+  if (!params.market || params.selectedSymbol === MARKET_TOTAL_SYMBOL) return true;
+  return (
+    params.market.indices.some((i) => i.symbol === params.selectedSymbol) ||
+    params.market.watchlist.some((w) => w.symbol === params.selectedSymbol) ||
+    params.watchlistRows.some((w) => w.symbol === params.selectedSymbol)
+  );
+}
+
 export function DetailView() {
   const [market, setMarket] = useState<MarketDashboardState | null>(null);
   const [shell, setShell] = useState<DesktopShellState | null>(null);
@@ -77,6 +123,7 @@ export function DetailView() {
   const [pluginBadges, setPluginBadges] = useState<LivePluginBadgesPayload | null>(null);
   const [changelogModalOpen, setChangelogModalOpen] = useState<boolean>(false);
   const [childModalOpen, setChildModalOpen] = useState<boolean>(false);
+  const hasReceivedShellStateRef = useRef<boolean>(false);
   const lastFocusSeqRef = useRef<number>(-1);
   const lastCleanupPromptSeqRef = useRef<number>(0);
   const launchSeqRef = useRef<number>(0);
@@ -84,6 +131,7 @@ export function DetailView() {
   const modalOpenRef = useRef<boolean>(false);
   const alertScopeRef = useRef<AlertHistoryScope>('today');
   const activeTradeDateRef = useRef<string | undefined>(undefined);
+  const alertsReqSeqRef = useRef<number>(0);
   const lastReplayStepRef = useRef<number>(-1);
 
   const activeTradeDate = market?.status.tradeDate ?? undefined;
@@ -92,11 +140,18 @@ export function DetailView() {
 
   const loadAlerts = useCallback((scope?: AlertHistoryScope, tradeDate?: string) => {
     const resolvedScope = scope ?? alertScopeRef.current;
-    const resolvedDate = resolvedScope === 'today' ? (tradeDate ?? activeTradeDateRef.current) : undefined;
-    const scopeKey = resolvedScope === 'all' ? '__ALL__' : (resolvedDate ?? '__TODAY_UNKNOWN__');
+    const resolvedDate =
+      resolvedScope === 'today' ? (tradeDate ?? activeTradeDateRef.current) : undefined;
+    const reqSeq = ++alertsReqSeqRef.current;
+    if (resolvedScope === 'today' && !resolvedDate) {
+      // 当日交易日期尚未就绪时不误查全量历史告警，避免闪现历史记录；同时递增序号作废任何在途旧请求
+      return;
+    }
+    const scopeKey = resolvedScope === 'all' ? '__ALL__' : resolvedDate!;
     void window.api
       .getRecentAlerts(resolvedDate, 150)
       .then((rows) => {
+        if (alertsReqSeqRef.current !== reqSeq) return;
         setAlerts(rows);
         setAlertsLoadedScopeKey(scopeKey);
       })
@@ -132,10 +187,23 @@ export function DetailView() {
 
   useEffect(() => {
     const applyShellState = (next: DesktopShellState, isInitial: boolean) => {
+      const decision = resolveShellStateTransition({
+        isInitial,
+        hasReceivedState: hasReceivedShellStateRef.current,
+        lastFocusSeq: lastFocusSeqRef.current,
+        nextFocusSeq: next.detailFocusSeq,
+        lastSavedBossKey: lastSavedBossKeyRef.current,
+        nextBossKey: next.settings.bossKey,
+      });
+      if (decision.ignoreStaleInitial) {
+        return;
+      }
+
+      hasReceivedShellStateRef.current = true;
       setShell(next);
       setBossKeyFeedback(next.bossKeyStatus);
 
-      if (isInitial || next.detailFocusSeq !== lastFocusSeqRef.current) {
+      if (decision.applyFocus) {
         lastFocusSeqRef.current = next.detailFocusSeq;
         setActiveTab(next.activeDetailTab);
         setSelectedSymbol(next.activeDetailSymbol);
@@ -148,7 +216,7 @@ export function DetailView() {
         setPendingCleanupPromptSeq(next.cleanupPromptSeq);
       }
 
-      if (isInitial || next.settings.bossKey !== lastSavedBossKeyRef.current) {
+      if (decision.applyBossKeyInput) {
         lastSavedBossKeyRef.current = next.settings.bossKey;
         setBossKeyInput(next.settings.bossKey);
       }
@@ -294,16 +362,18 @@ export function DetailView() {
     }
   };
 
-  // 若用户在设置中关闭了当前正在查看的可选指数，自动安全回退至沪深两市总览
+  // 若用户在设置中关闭了当前正在查看的可选指数，自动安全回退至沪深两市总览；刚添加的自选股允许等待下一轮行情补齐
   useEffect(() => {
-    if (!market || selectedSymbol === MARKET_TOTAL_SYMBOL) return;
-    const stillVisible =
-      market.indices.some((i) => i.symbol === selectedSymbol) ||
-      market.watchlist.some((w) => w.symbol === selectedSymbol);
-    if (!stillVisible) {
+    if (
+      !shouldKeepSelectedSymbol({
+        selectedSymbol,
+        market,
+        watchlistRows,
+      })
+    ) {
       setSelectedSymbol(MARKET_TOTAL_SYMBOL);
     }
-  }, [market, selectedSymbol]);
+  }, [market, selectedSymbol, watchlistRows]);
 
   const handleJumpToChart = (symbol: string) => {
     setSelectedSymbol(symbol);
@@ -414,7 +484,9 @@ export function DetailView() {
   const displayName =
     selectedSymbol === MARKET_TOTAL_SYMBOL
       ? '沪深两市总成交额'
-      : selectedSnapshot?.name ?? selectedSymbol;
+      : selectedSnapshot?.name ??
+        watchlistRows.find((w) => w.symbol === selectedSymbol)?.name ??
+        selectedSymbol;
 
   const currentTurnover =
     selectedSymbol === MARKET_TOTAL_SYMBOL
@@ -453,8 +525,8 @@ export function DetailView() {
     ? alerts.filter((item) => item.tradeDate === activeTradeDate).length
     : 0;
   const alertsReady =
-    alertsLoadedScopeKey === '__ALL__' ||
-    (Boolean(activeTradeDate) && alertsLoadedScopeKey === activeTradeDate);
+    (alertScope === 'all' && alertsLoadedScopeKey === '__ALL__') ||
+    (alertScope === 'today' && Boolean(activeTradeDate) && alertsLoadedScopeKey === activeTradeDate);
   const showPostCloseGuide = shouldShowPostCloseReplayGuide({
     market,
     isCliReplay: Boolean(replay),
@@ -584,6 +656,18 @@ export function DetailView() {
                     {stock.name}
                   </button>
                 ))}
+                {watchlistRows
+                  .filter((row) => !(market?.watchlist ?? []).some((s) => s.symbol === row.symbol))
+                  .map((row) => (
+                    <button
+                      key={row.symbol}
+                      type="button"
+                      className={`pill-btn pill-stock ${selectedSymbol === row.symbol ? 'active' : ''}`}
+                      onClick={() => setSelectedSymbol(row.symbol)}
+                    >
+                      {row.name}
+                    </button>
+                  ))}
               </div>
 
               {/* 顶部关键指标卡 */}

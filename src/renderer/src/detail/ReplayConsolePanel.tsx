@@ -175,15 +175,142 @@ export function resolveReplayLaunchBehavior(
   return { mode: 'load_default' };
 }
 
+/** 生成动态播放帧声音去重键，防止 RPC 返回值与事件广播同帧重复触发两次提示音 */
+export function buildReplaySoundDedupKey(
+  state: Pick<ReplaySessionState, 'tradeDate' | 'stepIndex' | 'triggerReason' | 'newlyTriggeredAlerts'>
+): string | null {
+  if (state.triggerReason !== 'play' || state.newlyTriggeredAlerts.length === 0) {
+    return null;
+  }
+  const ids = state.newlyTriggeredAlerts
+    .map((ev) => `${ev.id}:${ev.symbol}:${ev.minuteIndex}`)
+    .join(',');
+  return `${state.tradeDate ?? ''}|${state.stepIndex}|${ids}`;
+}
+
+/** 将插件回放面板尚未失焦提交的输入草稿汇总为可提交的 configOverrides 补丁 */
+export function buildPendingPluginConfigOverridesPatch(
+  replayPlugins: ReplaySessionState['replayPlugins'] | null | undefined,
+  drafts: Record<string, string>
+): Record<string, PluginConfigValues> | null {
+  if (!replayPlugins || Object.keys(drafts).length === 0) return null;
+  const overrides: Record<string, PluginConfigValues> = {};
+
+  for (const plugin of replayPlugins.availablePlugins) {
+    const baseCfg: PluginConfigValues =
+      replayPlugins.configOverrides[plugin.id] ?? plugin.defaultConfig;
+    const nextGlobal: Record<string, number | boolean | string | null> = { ...baseCfg.global };
+    const nextPerSymbol: Record<string, Record<string, number | boolean | string | null>> = {
+      ...baseCfg.perSymbol,
+    };
+    let changed = false;
+
+    const globalFields = (plugin.configSchema?.global ?? []).filter((f) => f.type !== 'secret');
+    for (const field of globalFields) {
+      const draftKey = `${plugin.id}:global:${field.key}`;
+      if (!(draftKey in drafts)) continue;
+      const currentVal = baseCfg.global[field.key] ?? field.default;
+      if (field.type === 'number') {
+        const raw = drafts[draftKey].trim();
+        if (!raw) {
+          if (field.nullable && currentVal !== null) {
+            nextGlobal[field.key] = null;
+            changed = true;
+          }
+          continue;
+        }
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed !== currentVal) {
+          nextGlobal[field.key] = parsed;
+          changed = true;
+        }
+      } else if (field.type === 'string') {
+        const nextText = drafts[draftKey];
+        if (nextText !== String(currentVal ?? '')) {
+          nextGlobal[field.key] = nextText;
+          changed = true;
+        }
+      }
+    }
+
+    const perSymbolFields = (plugin.configSchema?.perSymbol ?? []).filter(
+      (f) => f.type !== 'secret'
+    );
+    if (perSymbolFields.length > 0) {
+      const fieldByKey = new Map(perSymbolFields.map((f) => [f.key, f]));
+      const symPrefix = `${plugin.id}:sym:`;
+      for (const [draftKey, rawDraft] of Object.entries(drafts)) {
+        if (!draftKey.startsWith(symPrefix)) continue;
+        const rest = draftKey.slice(symPrefix.length);
+        const sepIdx = rest.indexOf(':');
+        if (sepIdx <= 0) continue;
+        const sym = rest.slice(0, sepIdx);
+        const fieldKey = rest.slice(sepIdx + 1);
+        const field = fieldByKey.get(fieldKey);
+        if (!field) continue;
+        const existingSymCfg = nextPerSymbol[sym] ?? baseCfg.perSymbol[sym] ?? {};
+        const currentVal = existingSymCfg[fieldKey] ?? field.default;
+        if (field.type === 'number') {
+          const raw = rawDraft.trim();
+          if (!raw) {
+            if (field.nullable && currentVal !== null) {
+              nextPerSymbol[sym] = { ...existingSymCfg, [fieldKey]: null };
+              changed = true;
+            }
+            continue;
+          }
+          const parsed = Number(raw);
+          if (Number.isFinite(parsed) && parsed !== currentVal) {
+            nextPerSymbol[sym] = { ...existingSymCfg, [fieldKey]: parsed };
+            changed = true;
+          }
+        } else if (field.type === 'string') {
+          if (rawDraft !== String(currentVal ?? '')) {
+            nextPerSymbol[sym] = { ...existingSymCfg, [fieldKey]: rawDraft };
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      overrides[plugin.id] = {
+        global: nextGlobal,
+        perSymbol: nextPerSymbol,
+      };
+    }
+  }
+
+  return Object.keys(overrides).length > 0 ? overrides : null;
+}
+
 export type ReplayKeyboardAction = 'toggle_play' | 'step_back' | 'step_forward' | null;
 
-/** 解析回放控制台键盘快捷键：按钮获焦时不拦截 ←/→ 单步，仅屏蔽输入类控件与按钮上的 Space */
+/** 解析回放控制台键盘快捷键：过滤修饰键/输入法/长按重复/忙碌态，并屏蔽输入类控件与按钮上的 Space */
 export function resolveReplayKeyboardAction(params: {
   key: string;
   code: string;
   targetTag?: string | null;
   isContentEditable?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  repeat?: boolean;
+  defaultPrevented?: boolean;
+  isComposing?: boolean;
+  busy?: boolean;
 }): ReplayKeyboardAction {
+  if (
+    params.defaultPrevented ||
+    params.ctrlKey ||
+    params.metaKey ||
+    params.altKey ||
+    params.repeat ||
+    params.isComposing ||
+    params.busy
+  ) {
+    return null;
+  }
   const tag = params.targetTag?.toUpperCase() ?? '';
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || params.isContentEditable) {
     return null;
@@ -209,6 +336,7 @@ export interface ReplayConsoleContentProps {
   paramDraft: NumericParamDraftStrings | null;
   flashAlert: AlertDispatchPayload | null;
   applyTip: string | null;
+  applyError?: string | null;
   busy: boolean;
   alertSymbolFilter: 'ALL' | 'SELECTED';
   alertDirectionFilter: 'ALL' | AlertDirection | 'PLUGIN';
@@ -221,7 +349,7 @@ export interface ReplayConsoleContentProps {
   onPatchParams: (patch: Partial<ReplayMonitorParams>) => void;
   onCommitParamDraft: () => void;
   onResetParams: () => void;
-  onApplyParamsToLive: () => void;
+  onApplyParamsToLive: (pendingPluginOverrides?: Record<string, PluginConfigValues> | null) => void;
   onRestart: () => void;
   onStep: (delta: number) => void;
   onTogglePlay: () => void;
@@ -242,6 +370,7 @@ export function ReplayConsoleContent({
   paramDraft,
   flashAlert,
   applyTip,
+  applyError,
   busy,
   alertSymbolFilter,
   alertDirectionFilter,
@@ -408,7 +537,7 @@ export function ReplayConsoleContent({
               刷新日期
             </button>
             {replayState?.tradeDate && (
-              <span className={`badge ${playing ? 'badge-up' : 'badge-flat'}`}>
+              <span className={`badge ${playing ? 'badge-success' : 'badge-flat'}`}>
                 {playing ? `播放中 ${replayState.speed}x` : '已暂停'} · {currentTimeLabel} (
                 {stepIndex}/{maxStep})
               </span>
@@ -484,6 +613,18 @@ export function ReplayConsoleContent({
           </div>
         )}
 
+        {applyTip && (
+          <div className="replay-apply-tip tone-success" role="status">
+            ✓ {applyTip}
+          </div>
+        )}
+
+        {applyError && (
+          <div className="replay-apply-tip tone-danger" role="alert">
+            ⚠ {applyError}
+          </div>
+        )}
+
         {replayState?.error && (
           <div className="replay-error-banner">
             <span className="badge badge-warn">暂无可用回放数据</span>
@@ -501,13 +642,13 @@ export function ReplayConsoleContent({
               <span className="badge badge-muted">
                 {replayState?.isCustomParams ? '当前使用回放临时参数（未改动实盘）' : '当前继承实盘配置'}
               </span>
-              {applyTip && <span className="tone-up" style={{ fontSize: '11px' }}>{applyTip}</span>}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
               <button
                 type="button"
                 className="btn btn-sm"
                 disabled={busy}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={onCommitParamDraft}
               >
                 重新推演
@@ -516,6 +657,7 @@ export function ReplayConsoleContent({
                 type="button"
                 className="btn btn-sm"
                 disabled={busy || !replayState?.isCustomParams}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={onResetParams}
               >
                 重置为实盘配置
@@ -524,7 +666,17 @@ export function ReplayConsoleContent({
                 type="button"
                 className="btn btn-sm btn-accent"
                 disabled={busy}
-                onClick={onApplyParamsToLive}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  const pendingOverrides = buildPendingPluginConfigOverridesPatch(
+                    replayPlugins,
+                    pluginInputDrafts
+                  );
+                  if (pendingOverrides) {
+                    setPluginInputDrafts({});
+                  }
+                  onApplyParamsToLive(pendingOverrides);
+                }}
               >
                 应用为实盘配置
               </button>
@@ -986,29 +1138,41 @@ export function ReplayConsoleContent({
                 )}
               </span>
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                {replayPlugins.isCustomConfig && onUpdateReplayPlugins && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={busy}
-                      onClick={() => {
-                        setPluginInputDrafts({});
-                        onUpdateReplayPlugins({ resetConfigOverrides: true });
-                      }}
-                    >
-                      重置插件参数
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-accent"
-                      disabled={busy}
-                      onClick={onApplyParamsToLive}
-                    >
-                      应用插件参数到实盘
-                    </button>
-                  </>
-                )}
+                {(replayPlugins.isCustomConfig || Object.keys(pluginInputDrafts).length > 0) &&
+                  onUpdateReplayPlugins && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setPluginInputDrafts({});
+                          if (replayPlugins.isCustomConfig) {
+                            onUpdateReplayPlugins({ resetConfigOverrides: true });
+                          }
+                        }}
+                      >
+                        重置插件参数
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-accent"
+                        disabled={busy}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          const pendingOverrides = buildPendingPluginConfigOverridesPatch(
+                            replayPlugins,
+                            pluginInputDrafts
+                          );
+                          setPluginInputDrafts({});
+                          onApplyParamsToLive(pendingOverrides);
+                        }}
+                      >
+                        应用插件参数到实盘
+                      </button>
+                    </>
+                  )}
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -1249,7 +1413,7 @@ export function ReplayConsoleContent({
                           <div style={{ display: 'flex', gap: '8px', fontSize: '11px', color: 'var(--text-secondary)' }}>
                             <span>触发 {stat.triggerCount} 次</span>
                             <span>均耗 {stat.avgEvalMs.toFixed(2)}ms</span>
-                            {stat.error && <span className="tone-down">报错：{stat.error}</span>}
+                            {stat.error && <span className="tone-danger">报错：{stat.error}</span>}
                           </div>
                         )}
                       </div>
@@ -1524,6 +1688,7 @@ export function ReplayConsolePanel({
   const [paramDraft, setParamDraft] = useState<NumericParamDraftStrings | null>(null);
   const [flashAlert, setFlashAlert] = useState<AlertDispatchPayload | null>(null);
   const [applyTip, setApplyTip] = useState<string | null>(null);
+  const [applyError, setApplyError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [alertSymbolFilter, setAlertSymbolFilter] = useState<'ALL' | 'SELECTED'>('ALL');
   const [alertDirectionFilter, setAlertDirectionFilter] = useState<
@@ -1532,14 +1697,19 @@ export function ReplayConsolePanel({
 
   const selectedSymbolRef = useRef(selectedSymbol);
   const replayMutedRef = useRef(replayMuted);
+  const busyRef = useRef(busy);
   const playingRef = useRef(false);
+  const hasBootstrappedRef = useRef(false);
   const handledLaunchSeqRef = useRef<number>(-1);
   const lastSyncedParamsRef = useRef<ReplayMonitorParams | null>(null);
+  const lastSoundKeyRef = useRef<string | null>(null);
+  const pendingPluginUpdateRef = useRef<Promise<unknown> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const applyTipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   selectedSymbolRef.current = selectedSymbol;
   replayMutedRef.current = replayMuted;
+  busyRef.current = busy;
 
   const clearFlash = useCallback(() => {
     if (flashTimerRef.current) {
@@ -1559,16 +1729,21 @@ export function ReplayConsolePanel({
       }
 
       if (next.triggerReason !== 'play') {
+        lastSoundKeyRef.current = null;
         clearFlash();
         return;
       }
 
+      const soundDedupKey = buildReplaySoundDedupKey(next);
       const soundTarget = resolveReplaySoundTarget(
         next,
         selectedSymbolRef.current,
         replayMutedRef.current
       );
-      if (soundTarget) {
+      if (soundDedupKey === null) {
+        lastSoundKeyRef.current = null;
+      } else if (soundTarget && lastSoundKeyRef.current !== soundDedupKey) {
+        lastSoundKeyRef.current = soundDedupKey;
         void playAlertSound(soundTarget, false);
       }
 
@@ -1610,6 +1785,13 @@ export function ReplayConsolePanel({
 
   // 首次挂载或响应来自「分时能量」盘后引导跳转的标的/日期请求
   useEffect(() => {
+    if (
+      hasBootstrappedRef.current &&
+      (!launchRequest || launchRequest.seq === handledLaunchSeqRef.current)
+    ) {
+      return;
+    }
+
     let cancelled = false;
 
     const bootstrap = async () => {
@@ -1623,26 +1805,34 @@ export function ReplayConsolePanel({
           launchRequest,
           handledLaunchSeqRef.current
         );
-        if (action.consumedSeq !== undefined) {
-          handledLaunchSeqRef.current = action.consumedSeq;
-          onLaunchRequestConsumed?.(action.consumedSeq);
-        }
         if (action.symbol) {
           setSelectedSymbol(action.symbol);
         }
 
+        const finalizeBootstrap = (state: ReplaySessionState, consumedSeq?: number) => {
+          hasBootstrappedRef.current = true;
+          applyIncomingState(state, true);
+          setBusy(false);
+          if (consumedSeq !== undefined) {
+            handledLaunchSeqRef.current = consumedSeq;
+            onLaunchRequestConsumed?.(consumedSeq);
+          }
+        };
+
         if (action.mode === 'load_date') {
           const loaded = await window.api.loadReplayDate(action.tradeDate);
-          if (!cancelled) applyIncomingState(loaded, true);
+          if (cancelled) return;
+          finalizeBootstrap(loaded, action.consumedSeq);
           return;
         }
         if (action.mode === 'use_current') {
-          applyIncomingState(current, true);
+          finalizeBootstrap(current, action.consumedSeq);
           return;
         }
 
         const loaded = await window.api.loadReplayDate();
-        if (!cancelled) applyIncomingState(loaded, true);
+        if (cancelled) return;
+        finalizeBootstrap(loaded, action.consumedSeq);
       } catch {
         // IPC 异常时保持静默降级，避免未捕获 Promise 拒绝
       } finally {
@@ -1678,6 +1868,13 @@ export function ReplayConsolePanel({
         code: e.code,
         targetTag: target?.tagName,
         isContentEditable: target?.isContentEditable,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        repeat: e.repeat,
+        defaultPrevented: e.defaultPrevented,
+        isComposing: e.isComposing,
+        busy: busyRef.current,
       });
       if (!action) return;
 
@@ -1794,9 +1991,18 @@ export function ReplayConsolePanel({
       .catch(() => {});
   };
 
-  const handleApplyParamsToLive = async () => {
+  const handleApplyParamsToLive = async (
+    pendingPluginOverrides?: Record<string, PluginConfigValues> | null
+  ) => {
     setBusy(true);
+    setApplyError(null);
     try {
+      if (pendingPluginUpdateRef.current) {
+        await pendingPluginUpdateRef.current.catch(() => {});
+      }
+      if (pendingPluginOverrides && Object.keys(pendingPluginOverrides).length > 0) {
+        await window.api.updateReplayPlugins?.({ configOverrides: pendingPluginOverrides });
+      }
       const draftPatch = buildNumericPatchFromDraft();
       if (Object.keys(draftPatch).length > 0) {
         await window.api.updateReplayParams(draftPatch);
@@ -1812,8 +2018,9 @@ export function ReplayConsolePanel({
         setApplyTip(null);
         applyTipTimerRef.current = null;
       }, 2500);
-    } catch {
-      // 忽略异常防止未捕获拒绝
+    } catch (err: unknown) {
+      setApplyTip(null);
+      setApplyError(err instanceof Error ? err.message : '应用至实盘失败');
     } finally {
       setBusy(false);
     }
@@ -1846,6 +2053,7 @@ export function ReplayConsolePanel({
       paramDraft={resolvedDraft}
       flashAlert={flashAlert}
       applyTip={applyTip}
+      applyError={applyError}
       busy={busy}
       alertSymbolFilter={alertSymbolFilter}
       alertDirectionFilter={alertDirectionFilter}
@@ -1860,13 +2068,16 @@ export function ReplayConsolePanel({
       onPatchParams={handlePatchParams}
       onCommitParamDraft={handleCommitParamDraft}
       onResetParams={handleResetParams}
-      onApplyParamsToLive={() => void handleApplyParamsToLive()}
-      onRestart={() =>
+      onApplyParamsToLive={(pendingPluginOverrides) =>
+        void handleApplyParamsToLive(pendingPluginOverrides)
+      }
+      onRestart={() => {
+        lastSoundKeyRef.current = null;
         void window.api
           .restartReplay()
           .then((next) => applyIncomingState(next, false))
-          .catch(() => {})
-      }
+          .catch(() => {});
+      }}
       onStep={(delta) =>
         void window.api
           .stepReplay(delta)
@@ -1897,12 +2108,19 @@ export function ReplayConsolePanel({
       onAlertDirectionFilterChange={setAlertDirectionFilter}
       onClickAlertItem={handleClickAlertItem}
       onUpdateReplayPlugins={(patch) => {
+        const rpc = window.api.updateReplayPlugins?.(patch);
+        if (!rpc) return;
         setBusy(true);
-        void window.api
-          .updateReplayPlugins?.(patch)
+        const tracked = rpc
           .then((next) => applyIncomingState(next, false))
           .catch(() => {})
-          .finally(() => setBusy(false));
+          .finally(() => {
+            if (pendingPluginUpdateRef.current === tracked) {
+              pendingPluginUpdateRef.current = null;
+            }
+            setBusy(false);
+          });
+        pendingPluginUpdateRef.current = tracked;
       }}
     />
   );

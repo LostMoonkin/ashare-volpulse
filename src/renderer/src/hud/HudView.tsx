@@ -46,6 +46,21 @@ import {
 } from '../utils/format';
 
 const PULSE_DURATION_MS = 6000;
+export const HUD_ALERT_SOUND_MIN_INTERVAL_MS = 350;
+
+/** 同 Tick 并发多告警时的声音节流判定：静音不发声，距上次发声不足最小间隔则合并抑制防削波 */
+export function shouldPlayHudAlertSound(
+  lastPlayedAtMs: number | null,
+  nowMs: number,
+  muted: boolean,
+  minIntervalMs = HUD_ALERT_SOUND_MIN_INTERVAL_MS
+): boolean {
+  if (muted) return false;
+  if (lastPlayedAtMs !== null && nowMs - lastPlayedAtMs < minIntervalMs) {
+    return false;
+  }
+  return true;
+}
 
 /** 极简模式仅按当前自选股顺序取前 N 条（默认 3 条），不补占位假数据 */
 export function selectMinimalWatchlist(
@@ -266,25 +281,29 @@ export function HudContent({
             </div>
           </header>
 
-          {shell?.bossKeyStatus.conflictMessage && (
-            <div
-              className="hud-conflict-banner hud-conflict-banner-minimal no-drag"
-              role="alert"
-              onClick={() => onOpenDetail({ tab: 'settings' })}
-              title="点击前往设置改绑老板键"
-            >
-              ⚠ {shell.bossKeyStatus.conflictMessage}
-            </div>
-          )}
+          {(shell?.bossKeyStatus.conflictMessage || showTrayFallbackBanner) && (
+            <div className="hud-minimal-notice-overlay no-drag">
+              {shell?.bossKeyStatus.conflictMessage && (
+                <div
+                  className="hud-conflict-banner hud-conflict-banner-minimal no-drag"
+                  role="alert"
+                  onClick={() => onOpenDetail({ tab: 'settings' })}
+                  title="点击前往设置改绑老板键"
+                >
+                  ⚠ {shell.bossKeyStatus.conflictMessage}
+                </div>
+              )}
 
-          {showTrayFallbackBanner && (
-            <div
-              className="hud-conflict-banner hud-conflict-banner-minimal no-drag"
-              role="alert"
-              onClick={() => onOpenDetail({ tab: 'settings' })}
-              title="点击打开设置，可重建托盘或退出应用"
-            >
-              ⚠ 系统托盘未就绪 · 点击打开设置重试或退出
+              {showTrayFallbackBanner && (
+                <div
+                  className="hud-conflict-banner hud-conflict-banner-minimal no-drag"
+                  role="alert"
+                  onClick={() => onOpenDetail({ tab: 'settings' })}
+                  title="点击打开设置，可重建托盘或退出应用"
+                >
+                  ⚠ 系统托盘未就绪 · 点击打开设置重试或退出
+                </div>
+              )}
             </div>
           )}
 
@@ -296,7 +315,7 @@ export function HudContent({
           >
             <div className="hud-hero-top">
               <span className="hud-hero-label">沪深总成交</span>
-              <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                 {isDegraded && (
                   <span className="badge badge-compact badge-warn">
                     {status?.stale ? '陈旧' : '降级'}
@@ -542,7 +561,7 @@ export function HudContent({
         >
           <div className="hud-hero-top">
             <span className="hud-hero-label">沪深两市总成交额（沪+深，不含北证）</span>
-            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
               {isDegraded && (
                 <span className="badge badge-warn">{status?.stale ? '陈旧' : '降级'}</span>
               )}
@@ -607,38 +626,45 @@ export function HudContent({
                   stale: Boolean(status?.stale),
                 });
                 const toneClass = getSignedToneClass(pct);
+                const rowPluginBadges = selectHudPluginBadges(pluginBadges, item.symbol);
                 return (
                   <div
                     key={item.symbol}
-                    className="hud-quote-row"
+                    className="hud-quote-item"
                     onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
                     title={`点击查看 ${item.name}${item.scope ? ` (${item.scope})` : ''} 分时对比图`}
                   >
-                    <div className="hud-quote-name">
-                      <span className="quote-title">{item.name}</span>
-                      {item.scope && <span className="scope-tag">{item.scope}</span>}
-                    </div>
-                    <span className="hud-quote-price">{formatPrice(price, item.symbol)}</span>
-                    <span className={`hud-quote-pct ${toneClass}`}>{formatSignedPct(pct, 2)}</span>
-                    <span className="hud-quote-turn">
-                      {turnover !== null ? formatTurnover(turnover) : '降级'}
-                    </span>
-                    <span
-                      className={`badge badge-compact ${statusBadge.badgeClass}`}
-                      title={statusBadge.title}
-                    >
-                      {statusBadge.label}
-                    </span>
-                    {selectHudPluginBadges(pluginBadges, item.symbol).map((pb, idx) => (
-                      <span
-                        key={`idx-${pb.pluginId}-${idx}`}
-                        className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
-                        style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
-                        title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
-                      >
-                        {pb.text}
+                    <div className="hud-quote-row">
+                      <div className="hud-quote-name">
+                        <span className="quote-title">{item.name}</span>
+                        {item.scope && <span className="scope-tag">{item.scope}</span>}
+                      </div>
+                      <span className="hud-quote-price">{formatPrice(price, item.symbol)}</span>
+                      <span className={`hud-quote-pct ${toneClass}`}>{formatSignedPct(pct, 2)}</span>
+                      <span className="hud-quote-turn">
+                        {turnover !== null ? formatTurnover(turnover) : '降级'}
                       </span>
-                    ))}
+                      <span
+                        className={`badge badge-compact ${statusBadge.badgeClass}`}
+                        title={statusBadge.title}
+                      >
+                        {statusBadge.label}
+                      </span>
+                    </div>
+                    {rowPluginBadges.length > 0 && (
+                      <div className="hud-quote-plugin-badges">
+                        {rowPluginBadges.map((pb, idx) => (
+                          <span
+                            key={`idx-${pb.pluginId}-${idx}`}
+                            className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                            style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                            title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                          >
+                            {pb.text}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -684,38 +710,45 @@ export function HudContent({
                     stale: Boolean(status?.stale),
                   });
                   const toneClass = getSignedToneClass(pct);
+                  const rowPluginBadges = selectHudPluginBadges(pluginBadges, item.symbol);
                   return (
                     <div
                       key={item.symbol}
-                      className="hud-quote-row"
+                      className="hud-quote-item"
                       onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
                       title={`点击查看 ${item.name} (${item.symbol}) 分时能量图`}
                     >
-                      <div className="hud-quote-name">
-                        <span className="quote-title">{item.name}</span>
-                        <span className="quote-code">{item.symbol.slice(0, 6)}</span>
-                      </div>
-                      <span className="hud-quote-price">{formatPrice(price, item.symbol)}</span>
-                      <span className={`hud-quote-pct ${toneClass}`}>{formatSignedPct(pct, 2)}</span>
-                      <span className="hud-quote-turn">
-                        {turnover !== null ? formatTurnover(turnover) : '降级'}
-                      </span>
-                      <span
-                        className={`badge badge-compact ${statusBadge.badgeClass}`}
-                        title={statusBadge.title}
-                      >
-                        {statusBadge.label}
-                      </span>
-                      {selectHudPluginBadges(pluginBadges, item.symbol).map((pb, idx) => (
-                        <span
-                          key={`${pb.pluginId}-${idx}`}
-                          className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
-                          style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
-                          title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
-                        >
-                          {pb.text}
+                      <div className="hud-quote-row">
+                        <div className="hud-quote-name">
+                          <span className="quote-title">{item.name}</span>
+                          <span className="quote-code">{item.symbol.slice(0, 6)}</span>
+                        </div>
+                        <span className="hud-quote-price">{formatPrice(price, item.symbol)}</span>
+                        <span className={`hud-quote-pct ${toneClass}`}>{formatSignedPct(pct, 2)}</span>
+                        <span className="hud-quote-turn">
+                          {turnover !== null ? formatTurnover(turnover) : '降级'}
                         </span>
-                      ))}
+                        <span
+                          className={`badge badge-compact ${statusBadge.badgeClass}`}
+                          title={statusBadge.title}
+                        >
+                          {statusBadge.label}
+                        </span>
+                      </div>
+                      {rowPluginBadges.length > 0 && (
+                        <div className="hud-quote-plugin-badges">
+                          {rowPluginBadges.map((pb, idx) => (
+                            <span
+                              key={`${pb.pluginId}-${idx}`}
+                              className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                              style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                              title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                            >
+                              {pb.text}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -833,6 +866,7 @@ export function HudView() {
   const [watchlistExpanded, setWatchlistExpanded] = useState<boolean>(true);
   const [trayBannerDismissed, setTrayBannerDismissed] = useState<boolean>(false);
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSoundPlayedAtRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (shell?.trayStatus.available) {
@@ -878,8 +912,12 @@ export function HudView() {
         pulseTimerRef.current = null;
       }, PULSE_DURATION_MS);
 
-      // 仅由常驻 HUD 窗口统一发声，避免与详情浮层重复叠音；静音时不发声
-      void playAlertSound(payload, payload.muted);
+      // 仅由常驻 HUD 窗口统一发声并按最小间隔节流，避免多标的同 Tick 并发叠音削波；静音时不发声
+      const nowMs = Date.now();
+      if (shouldPlayHudAlertSound(lastSoundPlayedAtRef.current, nowMs, payload.muted)) {
+        lastSoundPlayedAtRef.current = nowMs;
+        void playAlertSound(payload, false);
+      }
     });
 
     return () => {

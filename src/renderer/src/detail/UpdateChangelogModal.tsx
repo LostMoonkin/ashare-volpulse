@@ -403,27 +403,36 @@ export function UpdateChangelogModal({
               </>
             )}
 
-            {phase === 'error' && (
-              <>
-                <button type="button" className="btn btn-accent" onClick={() => onStartDownload()}>
-                  {hasPartialDownload ? '继续下载' : '重试下载'}
+            {phase === 'error' &&
+              (release.asset ? (
+                <>
+                  <button type="button" className="btn btn-accent" onClick={() => onStartDownload()}>
+                    {hasPartialDownload ? '继续下载' : '重试下载'}
+                  </button>
+                  {canFallbackToFull && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => onStartDownload({ forceFullPackage: true })}
+                    >
+                      改用全量包
+                    </button>
+                  )}
+                  {hasPartialDownload && (
+                    <button type="button" className="btn" onClick={onCancelDownload}>
+                      取消
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-accent"
+                  onClick={() => onOpenExternalUrl(release.htmlUrl)}
+                >
+                  前往 Release 页面
                 </button>
-                {canFallbackToFull && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => onStartDownload({ forceFullPackage: true })}
-                  >
-                    改用全量包
-                  </button>
-                )}
-                {hasPartialDownload && (
-                  <button type="button" className="btn" onClick={onCancelDownload}>
-                    取消
-                  </button>
-                )}
-              </>
-            )}
+              ))}
 
             {phase === 'ready' &&
               (updateState.strategy === 'mac-dmg-open' ? (

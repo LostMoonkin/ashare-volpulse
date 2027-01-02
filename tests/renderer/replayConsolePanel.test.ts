@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ReplayConsoleContent,
+  buildPendingPluginConfigOverridesPatch,
+  buildReplaySoundDedupKey,
   resolveReplayKeyboardAction,
   resolveReplayLaunchBehavior,
   resolveReplaySoundDirection,
@@ -615,5 +617,120 @@ describe('ReplayConsolePanel helpers and UI', () => {
     expect(flashHtml).toContain('做T低吸');
     expect(flashHtml).toContain('09:25');
     expect(flashHtml).not.toContain('急缩量');
+  });
+
+  it('filters modifier/IME/repeat/busy keyboard events, flushes pending plugin drafts, deduplicates sound keys, and renders applyTip/errors with semantic status tones', () => {
+    // 1. Ctrl+Space（中文输入法切换）、Meta/Alt、长按 repeat、输入法合成中、默认已阻止、忙碌态均不触发播控
+    expect(
+      resolveReplayKeyboardAction({ key: ' ', code: 'Space', targetTag: 'DIV', ctrlKey: true })
+    ).toBeNull();
+    expect(
+      resolveReplayKeyboardAction({ key: ' ', code: 'Space', targetTag: 'DIV', metaKey: true })
+    ).toBeNull();
+    expect(
+      resolveReplayKeyboardAction({ key: ' ', code: 'Space', targetTag: 'DIV', altKey: true })
+    ).toBeNull();
+    expect(
+      resolveReplayKeyboardAction({ key: ' ', code: 'Space', targetTag: 'DIV', repeat: true })
+    ).toBeNull();
+    expect(
+      resolveReplayKeyboardAction({ key: ' ', code: 'Space', targetTag: 'DIV', isComposing: true })
+    ).toBeNull();
+    expect(
+      resolveReplayKeyboardAction({
+        key: ' ',
+        code: 'Space',
+        targetTag: 'DIV',
+        defaultPrevented: true,
+      })
+    ).toBeNull();
+    expect(
+      resolveReplayKeyboardAction({ key: 'ArrowRight', code: 'ArrowRight', targetTag: 'DIV', busy: true })
+    ).toBeNull();
+
+    // 2. 汇总未失焦插件草稿用于直点「应用插件参数到实盘」
+    const replayPlugins: NonNullable<ReplaySessionState['replayPlugins']> = {
+      availablePlugins: [
+        {
+          id: 'community.vwap',
+          name: '均价做T',
+          version: '1.0.0',
+          description: '均价线做T测试',
+          defaultConfig: { global: { buyDevPct: -1.5, tag: '默认' }, perSymbol: {} },
+          configSchema: {
+            global: [
+              { key: 'buyDevPct', label: '低吸偏离', type: 'number', default: -1.5 },
+              { key: 'tag', label: '标签', type: 'string', default: '默认' },
+            ],
+            perSymbol: [
+              { key: 'costPrice', label: '成本价', type: 'number', default: null, nullable: true },
+            ],
+          },
+        },
+      ],
+      enabledPluginIds: ['community.vwap'],
+      configOverrides: {},
+      isCustomConfig: false,
+      overlaysBySymbol: {},
+      badgesBySymbol: {},
+      stats: [
+        {
+          pluginId: 'community.vwap',
+          pluginName: '均价做T',
+          triggerCount: 0,
+          totalEvalMs: 0.4,
+          avgEvalMs: 0.4,
+          error: '模拟执行失败',
+        },
+      ],
+      error: null,
+    };
+    const pendingPatch = buildPendingPluginConfigOverridesPatch(replayPlugins, {
+      'community.vwap:global:buyDevPct': '-2.25',
+      'community.vwap:global:tag': '新标签',
+      'community.vwap:sym:600519.SH:costPrice': '1520.5',
+    });
+    expect(pendingPatch).toEqual({
+      'community.vwap': {
+        global: { buyDevPct: -2.25, tag: '新标签' },
+        perSymbol: { '600519.SH': { costPrice: 1520.5 } },
+      },
+    });
+    expect(buildPendingPluginConfigOverridesPatch(replayPlugins, {})).toBeNull();
+
+    // 3. 动态播放声音去重键（非 play 或空告警返回 null，同帧同告警返回一致键）
+    const step0Alert = makeReplayAlert({ id: -7, minuteIndex: -1 });
+    expect(
+      buildReplaySoundDedupKey({
+        tradeDate: '2026-11-25',
+        stepIndex: 0,
+        triggerReason: 'play',
+        newlyTriggeredAlerts: [step0Alert],
+      })
+    ).toBe('2026-11-25|0|-7:MARKET_TOTAL:-1');
+    expect(
+      buildReplaySoundDedupKey({
+        tradeDate: '2026-11-25',
+        stepIndex: 0,
+        triggerReason: 'seek',
+        newlyTriggeredAlerts: [step0Alert],
+      })
+    ).toBeNull();
+
+    // 4. 参数抽屉折叠时 applyTip 依然可见且使用绿色 tone-success；播放状态用 badge-success；applyError 用 tone-danger
+    const collapsedHtml = renderConsole({
+      paramsOpen: false,
+      applyTip: '已应用并热生效至实盘',
+      applyError: '保存失败',
+      replayState: makeReplayState({
+        playing: true,
+        replayPlugins,
+      }),
+    });
+    expect(collapsedHtml).toContain('replay-apply-tip tone-success');
+    expect(collapsedHtml).toContain('已应用并热生效至实盘');
+    expect(collapsedHtml).toContain('replay-apply-tip tone-danger');
+    expect(collapsedHtml).toContain('保存失败');
+    expect(collapsedHtml).toContain('badge badge-success">播放中');
   });
 });

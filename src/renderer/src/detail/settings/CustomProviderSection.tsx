@@ -253,7 +253,7 @@ export function CustomProviderSection({
           >
             查看协议文档
           </button>
-          <span className={`badge ${config?.enabled ? 'badge-down' : 'badge-muted'}`}>
+          <span className={`badge ${config?.enabled ? 'badge-success' : 'badge-muted'}`}>
             {config?.enabled ? '已启用' : '未启用'}
           </span>
         </div>
@@ -402,7 +402,7 @@ export function CustomProviderSection({
           </div>
         </div>
 
-        {feedback && <div className="setting-desc tone-down">{feedback}</div>}
+        {feedback && <div className="setting-desc tone-success">{feedback}</div>}
         {errorMsg && <div className="setting-desc tone-warn">{errorMsg}</div>}
 
         {healthDetail && (
@@ -410,7 +410,7 @@ export function CustomProviderSection({
             className="setting-row"
             style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '6px' }}
           >
-            <div className={healthDetail.ok ? 'tone-down' : 'tone-warn'}>
+            <div className={healthDetail.ok ? 'tone-success' : 'tone-warn'}>
               {healthDetail.ok
                 ? `连接正常 · 延迟 ${healthDetail.latencyMs}ms · 协议 v${healthDetail.protocolVersion ?? '?'}${healthDetail.serverName ? ` · ${healthDetail.serverName}` : ''}`
                 : `连接失败：${healthDetail.error ?? '未知错误'}`}
@@ -422,7 +422,7 @@ export function CustomProviderSection({
                   return (
                     <span
                       key={item.key}
-                      className={`badge ${supported ? 'badge-down' : 'badge-muted'}`}
+                      className={`badge ${supported ? 'badge-success' : 'badge-muted'}`}
                     >
                       {item.label}: {supported ? '支持' : '不支持'}
                     </span>
@@ -456,7 +456,7 @@ export function CustomProviderSection({
           <div style={{ flex: 1, minWidth: '180px' }}>
             <div>
               Bearer 认证令牌（可选）：
-              <span className={`badge ${tokenStatus?.configured ? 'badge-down' : 'badge-muted'}`} style={{ marginLeft: '6px' }}>
+              <span className={`badge ${tokenStatus?.configured ? 'badge-success' : 'badge-muted'}`} style={{ marginLeft: '6px' }}>
                 {tokenStatus?.configured ? '已配置' : '未配置'}
               </span>
             </div>
