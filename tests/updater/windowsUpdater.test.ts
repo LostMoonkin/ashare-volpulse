@@ -473,4 +473,168 @@ describe('windowsUpdater safety guards, staging validation and swap script', () 
     expect(fs.readFileSync(markerPath, 'utf8')).toBe('DETACHED_OK');
     expect(fs.existsSync(scriptPath)).toBe(false);
   }, 20_000);
+
+  it('blocks OneDrive known folders, %TEMP%, and unclean install dirs while allowing real Electron dist layouts', () => {
+    const userDataDir = 'C:\\Users\\alice\\AppData\\Roaming\\ashare-volpulse';
+    const homeDir = 'C:\\Users\\alice';
+    const env = {
+      OneDrive: 'C:\\Users\\alice\\OneDrive',
+      OneDriveCommercial: 'C:\\Users\\alice\\OneDrive - Corp',
+      TEMP: 'C:\\Users\\alice\\AppData\\Local\\Temp',
+      TMP: 'C:\\Users\\alice\\AppData\\Local\\Temp',
+    };
+
+    for (const blockedExec of [
+      'C:\\Users\\alice\\OneDrive\\A股能量看板.exe',
+      'C:\\Users\\alice\\OneDrive\\Desktop\\A股能量看板.exe',
+      'C:\\Users\\alice\\OneDrive - Corp\\桌面\\A股能量看板.exe',
+      'C:\\Users\\alice\\AppData\\Local\\Temp\\A股能量看板.exe',
+    ]) {
+      expect(
+        checkWindowsInstallEligibility({
+          platform: 'win32',
+          isPackaged: true,
+          execPath: blockedExec,
+          userDataDir,
+          homeDir,
+          env,
+          skipWriteProbe: true,
+        }).eligible,
+        `expected blocked for ${blockedExec}`
+      ).toBe(false);
+    }
+
+    // 真实 Electron 45 目录结构应被识别为洁净安装目录
+    const electronDistDir = createTempDir();
+    for (const name of [
+      'A股能量看板.exe',
+      'chrome_100_percent.pak',
+      'chrome_200_percent.pak',
+      'd3dcompiler_47.dll',
+      'dxcompiler.dll',
+      'electron_wer.dll',
+      'ffmpeg.dll',
+      'icudtl.dat',
+      'LICENSE',
+      'LICENSES.chromium.html',
+      'resources.pak',
+      'snapshot_blob.bin',
+      'v8_context_snapshot.bin',
+      'version',
+      'vk_swiftshader.dll',
+      'vk_swiftshader_icd.json',
+      'vulkan-1.dll',
+    ]) {
+      fs.writeFileSync(path.join(electronDistDir, name), 'ok');
+    }
+    fs.mkdirSync(path.join(electronDistDir, 'resources'), { recursive: true });
+    fs.mkdirSync(path.join(electronDistDir, 'locales'), { recursive: true });
+
+    if (process.platform === 'win32') {
+      expect(
+        checkWindowsInstallEligibility({
+          platform: 'win32',
+          isPackaged: true,
+          execPath: path.join(electronDistDir, 'A股能量看板.exe'),
+          userDataDir,
+          homeDir,
+          env,
+          skipWriteProbe: true,
+        }).eligible
+      ).toBe(true);
+    }
+
+    // 混入 3 个以上个人未知文件/目录时应拒绝全量覆盖
+    fs.writeFileSync(path.join(electronDistDir, 'personal-tax.xlsx'), 'x');
+    fs.writeFileSync(path.join(electronDistDir, 'family-photo.jpg'), 'x');
+    fs.mkdirSync(path.join(electronDistDir, 'MyProjects'), { recursive: true });
+    if (process.platform === 'win32') {
+      const uncleanRes = checkWindowsInstallEligibility({
+        platform: 'win32',
+        isPackaged: true,
+        execPath: path.join(electronDistDir, 'A股能量看板.exe'),
+        userDataDir,
+        homeDir,
+        env,
+        skipWriteProbe: true,
+      });
+      expect(uncleanRes.eligible).toBe(false);
+      expect(uncleanRes.reason).toContain('未知文件');
+    }
+  });
+
+  it('hardens swap/incremental scripts against smart quotes, child wait timeout, rollback failure preservation, precopy safety and PID healthcheck', async () => {
+    const smartDir = 'D:\\Apps\\O\u2019Brien; calc.exe\\App';
+    const fullScript = buildWindowsSwapScript({
+      pid: 12345,
+      installDir: smartDir,
+      stagingPayloadDir: `${smartDir}\\staging`,
+      exeName: 'A股能量看板.exe',
+      backupDir: `${smartDir}\\backup`,
+      cleanupDir: `${smartDir}\\cleanup`,
+      errorReportPath: `${smartDir}\\err.json`,
+      targetVersion: '0.5.3',
+    });
+    expect(fullScript).not.toContain('\u2019');
+    expect(fullScript).toContain('FromBase64String(');
+    expect(fullScript).toContain('if ($mainAlive -or $childAlive)');
+    expect(fullScript).toContain('$restoredOk = Restore-FromBackup $backupDir $installDir');
+    expect(fullScript).toContain('if ($restoredOk)');
+
+    const extractScript = buildWindowsIncrementalExtractScript(
+      `${smartDir}\\patch.zip`,
+      `${smartDir}\\staging`
+    );
+    expect(extractScript).not.toContain('\u2019');
+    expect(extractScript).toContain('FromBase64String(');
+
+    const incScript = buildWindowsIncrementalSwapScript({
+      pid: 12345,
+      installDir: smartDir,
+      stagingPayloadDir: `${smartDir}\\staging`,
+      exeName: 'A股能量看板.exe',
+      backupDir: `${smartDir}\\backup`,
+      cleanupDir: `${smartDir}\\cleanup`,
+      errorReportPath: `${smartDir}\\err.json`,
+      healthMarkerPath: `${smartDir}\\health.json`,
+      targetVersion: '0.5.3',
+    });
+    expect(incScript).not.toContain('\u2019');
+    expect(incScript).toContain('FromBase64String(');
+    expect(incScript).toContain('$swapTouchedLive = $false');
+    expect(incScript).toContain('precopy_failed');
+    expect(incScript).toContain('if ($mainAlive -or $childAlive)');
+    expect(incScript).toContain('([int]$marker.pid -eq $newProc.Id)');
+    expect(incScript).toContain('$staleMarkerDeleteErr');
+    expect(incScript).toContain('$restoredOk = Restore-WhitelistFromRollback');
+
+    if (process.platform !== 'win32') return;
+
+    // 在真实 PowerShell 5.1 中解析全部 3 份含弯引号路径的脚本，验证零语法错误
+    const root = createTempDir();
+    for (const [name, content] of [
+      ['full.ps1', fullScript],
+      ['extract.ps1', extractScript],
+      ['inc.ps1', incScript],
+    ]) {
+      const f = path.join(root, name);
+      fs.writeFileSync(f, `\uFEFF${content}`, 'utf8');
+      const parseCheck = [
+        '$errs = $null',
+        `$text = [System.IO.File]::ReadAllText('${f.replace(/'/g, "''")}')`,
+        '[void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs)',
+        'if ($errs.Count -gt 0) { throw ("ParseError in ' + name + ': " + $errs[0].Message) }',
+      ].join('\n');
+      await execFileAsync(
+        resolveWindowsPowerShellExe(),
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-EncodedCommand',
+          Buffer.from(parseCheck, 'utf16le').toString('base64'),
+        ],
+        { windowsHide: true, timeout: 15_000 }
+      );
+    }
+  }, 20_000);
 });

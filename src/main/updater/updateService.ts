@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -27,6 +26,7 @@ import {
   normalizeMirrorBaseUrl,
   resolveUpdateMirrorBaseUrl,
 } from '../../shared/updateMirrorConfig';
+import { runWindowsDetachedLauncher } from '../utils/windowsPowerShell';
 import {
   buildManifestUrlCandidates,
   normalizeUpdateMirrorPreference,
@@ -34,7 +34,13 @@ import {
   type UpdateManifestPayload,
 } from './manifestParser';
 import { rawFs } from './rawFs';
-import { compareSemver, isNewerVersion, parseSemver, resolvePlatformStrategy } from './releaseUtils';
+import {
+  compareSemver,
+  isNewerVersion,
+  isSafeExternalHttpsUrl,
+  parseSemver,
+  resolvePlatformStrategy,
+} from './releaseUtils';
 import {
   ResumableDownloadTask,
   computeFileSha256,
@@ -62,6 +68,7 @@ export interface UpdateSettingsStoreLike {
 
 export interface UpdateDownloaderTimingOptions {
   connectTimeoutMs?: number;
+  readIdleTimeoutMs?: number;
   lowSpeedWarmupMs?: number;
   lowSpeedWindowMs?: number;
   lowSpeedThresholdBytesPerSec?: number;
@@ -116,62 +123,13 @@ interface CachedManifestEntry {
 }
 
 const DEFAULT_STARTUP_DELAY_MS = 4000;
+const MAX_MANIFEST_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_MANIFEST_REDIRECT_HOPS = 5;
 const MAC_DMG_GUIDANCE =
   '已打开安装包 (.dmg)，请将「A股能量看板」拖入「应用程序 (Applications)」文件夹完成覆盖替换，然后重新启动应用。';
 
-/**
- * 执行短生命周期 Windows Start-Process 启动器，由其拉起真正独立脱离的 PowerShell 更新进程：
- * - 不对 powershell.exe 传入 detached: true，避免 libuv 附带 DETACHED_PROCESS 导致 Windows PowerShell 5.1
- *   ConsoleHost 在无控制台宿主下静默以退出码 0 夭折；
- * - 等待外层 Start-Process 启动器以退出码 0 返回后才继续退出主进程；若启动失败直接把 stderr 抛给 UI。
- */
 function defaultSpawnDetached(cmd: DetachedSpawnCommand): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const child = spawn(cmd.command, cmd.args, {
-      detached: false,
-      stdio: ['ignore', 'ignore', 'pipe'],
-      windowsHide: true,
-    });
-    let stderr = '';
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      if (stderr.length < 2000) {
-        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      }
-    });
-
-    let settled = false;
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      if (err) {
-        reject(err);
-      } else {
-        resolve();
-      }
-    };
-
-    const timeoutTimer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // 忽略超时终止异常
-      }
-      finish(new Error('启动更新脚本进程超时（> 15s）'));
-    }, 15_000);
-
-    child.once('error', (err) => finish(err));
-    child.once('exit', (code) => {
-      if (code === 0) {
-        finish();
-      } else {
-        const detail = stderr.trim().slice(0, 300);
-        finish(
-          new Error(`启动更新脚本失败（退出码 ${String(code)}${detail ? `：${detail}` : ''}）`)
-        );
-      }
-    });
-  });
+  return runWindowsDetachedLauncher(cmd, 15_000, '更新脚本');
 }
 
 function isBusyPhase(phase: UpdatePhase): boolean {
@@ -217,6 +175,7 @@ export class UpdateService {
 
   private state: UpdateState;
   private activeTask: ResumableDownloadTask | null = null;
+  private activeManifestController: AbortController | null = null;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly manifestEtagCache = new Map<string, CachedManifestEntry>();
   private lastParsedManifest: UpdateManifestPayload | null = null;
@@ -271,9 +230,24 @@ export class UpdateService {
         ? parseSemver(storedForceFull)!.normalized
         : null;
 
-    // 若上一次退出增量替换失败回滚，自动持久化锁定该目标版本改用全量包，防止死循环
-    const lastErrorRecord = this.readLastApplyErrorRecord();
+    // 若上一次退出增量替换失败回滚，自动持久化锁定该目标版本改用全量包，防止死循环；
+    // 若用户已手动升级到该目标版本或更高版本，自动清理过时的 last-update-error.json
+    let lastErrorRecord = this.readLastApplyErrorRecord();
     if (
+      lastErrorRecord &&
+      typeof lastErrorRecord.version === 'string' &&
+      parseSemver(lastErrorRecord.version) &&
+      !isNewerVersion(lastErrorRecord.version, parsedCurrent)
+    ) {
+      try {
+        if (fs.existsSync(this.lastErrorPath)) {
+          fs.unlinkSync(this.lastErrorPath);
+        }
+      } catch {
+        // ignore
+      }
+      lastErrorRecord = null;
+    } else if (
       lastErrorRecord?.mode === 'incremental' &&
       typeof lastErrorRecord.version === 'string' &&
       parseSemver(lastErrorRecord.version) &&
@@ -395,6 +369,7 @@ export class UpdateService {
           version: rebuilt.release.version,
           assetName: rebuilt.release.asset.name,
           expectedSize: rebuilt.release.asset.size,
+          expectedSha256: rebuilt.release.asset.sha256,
         });
         if (cached.status === 'ready') {
           nextPhase = 'ready';
@@ -523,6 +498,9 @@ export class UpdateService {
         }
       }
 
+      if (this.disposed) {
+        return this.getState();
+      }
       if (!winningManifest || !winningSource) {
         throw lastErr ?? new Error('检查更新失败，请稍后重试。');
       }
@@ -576,6 +554,7 @@ export class UpdateService {
           version: release.version,
           assetName: release.asset.name,
           expectedSize: release.asset.size,
+          expectedSha256: release.asset.sha256,
         });
 
         if (cached.status === 'ready') {
@@ -647,6 +626,9 @@ export class UpdateService {
       });
       return this.getState();
     } catch (err: unknown) {
+      if (this.disposed) {
+        return this.getState();
+      }
       const errMsg = this.formatNetworkError(err);
       if (prevState.hasUpdate && prevState.release) {
         this.patchState({
@@ -654,10 +636,11 @@ export class UpdateService {
           error: options?.silent ? prevState.error : errMsg,
         });
       } else if (options?.silent) {
+        // 静默启动检查失败不污染 state.error，避免用户未手动操作时界面持续红字报错
         this.patchState({
           phase: 'idle',
           lastCheckedAt: prevState.lastCheckedAt,
-          error: errMsg,
+          error: null,
         });
       } else {
         this.patchState({
@@ -766,6 +749,7 @@ export class UpdateService {
         fetchImpl: this.fetchImpl,
         allowInsecureHttpForTest: this.opts.allowInsecureHttpForTest,
         connectTimeoutMs: timing?.connectTimeoutMs,
+        readIdleTimeoutMs: timing?.readIdleTimeoutMs,
         lowSpeedWarmupMs: timing?.lowSpeedWarmupMs,
         lowSpeedWindowMs: timing?.lowSpeedWindowMs,
         lowSpeedThresholdBytesPerSec: timing?.lowSpeedThresholdBytesPerSec,
@@ -847,6 +831,7 @@ export class UpdateService {
         version: release.version,
         assetName: asset.name,
         expectedSize: asset.size,
+        expectedSha256: asset.sha256,
       });
       const progress: UpdateDownloadProgress | null =
         cached.status === 'paused'
@@ -884,11 +869,20 @@ export class UpdateService {
   }
 
   async cancelDownload(): Promise<UpdateState> {
+    // 正在解压或安装切换阶段拒绝取消，防止抹除下载状态或打断安装流程
+    if (this.state.phase === 'extracting' || this.state.phase === 'installing') {
+      return this.getState();
+    }
+
     if (this.activeTask) {
       await this.activeTask.cancel();
       this.activeTask = null;
     } else if (this.state.release?.asset) {
-      this.cleanupPartialFiles(this.state.release.version, this.state.release.asset.name);
+      if (this.state.phase === 'ready' || this.state.downloadedFilePath) {
+        this.cleanupCachedAssetFiles(this.state.release.version, this.state.release.asset.name);
+      } else {
+        this.cleanupPartialFiles(this.state.release.version, this.state.release.asset.name);
+      }
     }
 
     if (this.state.hasUpdate && this.state.release) {
@@ -910,6 +904,9 @@ export class UpdateService {
    * - macOS（M1）：打开已校验 .dmg 并展示拖入 /Applications 指引
    */
   async applyInstall(): Promise<UpdateState> {
+    if (this.disposed || isBusyPhase(this.state.phase)) {
+      return this.getState();
+    }
     if (this.state.phase !== 'ready' || !this.state.downloadedFilePath || !this.state.release) {
       this.patchState({
         error: '安装包尚未下载校验完成，无法执行安装。',
@@ -955,17 +952,24 @@ export class UpdateService {
         this.patchState({ phase: 'ready', error: '当前环境未挂载系统文件打开能力。' });
         return this.getState();
       }
-      const openErr = await openPathFn(filePath);
-      if (openErr) {
+      try {
+        const openErr = await openPathFn(filePath);
+        if (openErr) {
+          this.patchState({
+            phase: 'ready',
+            error: `打开安装包失败：${openErr}`,
+          });
+        } else {
+          this.patchState({
+            phase: 'ready',
+            error: null,
+            macInstallGuidance: MAC_DMG_GUIDANCE,
+          });
+        }
+      } catch (err: unknown) {
         this.patchState({
           phase: 'ready',
-          error: `打开安装包失败：${openErr}`,
-        });
-      } else {
-        this.patchState({
-          phase: 'ready',
-          error: null,
-          macInstallGuidance: MAC_DMG_GUIDANCE,
+          error: `打开安装包失败：${err instanceof Error ? err.message : String(err)}`,
         });
       }
       return this.getState();
@@ -1068,8 +1072,19 @@ export class UpdateService {
 
         const validation = validateWindowsStagingDir(stagingDir, eligibility.exeName);
         if (!validation.valid || !validation.payloadDir) {
+          // 清理损坏的全量缓存与 staging，避免用户再次点击安装时死循环卡在坏包上
+          this.cleanupCachedAssetFiles(release.version, asset.name);
+          try {
+            if (rawFs.existsSync(stagingDir)) {
+              rawFs.rmSync(stagingDir, { recursive: true, force: true });
+            }
+          } catch {
+            // ignore
+          }
           this.patchState({
             phase: 'error',
+            downloadedFilePath: null,
+            progress: null,
             error: validation.reason ?? '解压后的更新包校验失败。',
           });
           return this.getState();
@@ -1139,10 +1154,73 @@ export class UpdateService {
       clearTimeout(this.startupTimer);
       this.startupTimer = null;
     }
+    if (this.activeManifestController) {
+      this.activeManifestController.abort();
+      this.activeManifestController = null;
+    }
     if (this.activeTask) {
       void this.activeTask.pause().catch(() => {});
       this.activeTask = null;
     }
+  }
+
+  private isAllowedManifestUrl(raw: string): boolean {
+    if (isSafeExternalHttpsUrl(raw)) return true;
+    if (!this.opts.allowInsecureHttpForTest) return false;
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }
+
+  private async readResponseTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+    const contentLengthHeader = response.headers?.get?.('content-length');
+    if (contentLengthHeader) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        throw new Error(`更新清单体积超过安全上限（${maxBytes} 字节）`);
+      }
+    }
+
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              try {
+                await reader.cancel();
+              } catch {
+                // ignore
+              }
+              throw new Error(`更新清单体积超过安全上限（${maxBytes} 字节）`);
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      return Buffer.concat(chunks, total).toString('utf8');
+    }
+
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`更新清单体积超过安全上限（${maxBytes} 字节）`);
+    }
+    return text;
   }
 
   private async fetchSingleManifest(
@@ -1150,6 +1228,7 @@ export class UpdateService {
     timeoutMs: number
   ): Promise<UpdateManifestPayload> {
     const controller = new AbortController();
+    this.activeManifestController = controller;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const cached = this.manifestEtagCache.get(url);
 
@@ -1162,11 +1241,43 @@ export class UpdateService {
         headers['If-None-Match'] = cached.etag;
       }
 
-      const response = await this.fetchImpl(url, {
-        method: 'GET',
-        headers,
-        signal: controller.signal,
-      });
+      // 手动跟随重定向并逐跳校验协议，杜绝 https -> http 降级击穿 SHA-256 信任根
+      let currentUrl = url;
+      let response: Response | null = null;
+      for (let hop = 0; hop <= MAX_MANIFEST_REDIRECT_HOPS; hop++) {
+        if (!this.isAllowedManifestUrl(currentUrl)) {
+          throw new Error(`拒绝不安全的更新清单协议：${currentUrl}`);
+        }
+        const resp = await this.fetchImpl(currentUrl, {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        const isRedirect =
+          resp.status === 301 ||
+          resp.status === 302 ||
+          resp.status === 303 ||
+          resp.status === 307 ||
+          resp.status === 308;
+        if (!isRedirect) {
+          response = resp;
+          break;
+        }
+        const location = resp.headers?.get?.('location');
+        if (!location) {
+          throw new Error(`更新清单重定向缺少 Location 头（HTTP ${resp.status}）`);
+        }
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // ignore
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+      }
+      if (!response) {
+        throw new Error('更新清单重定向次数过多，已中止。');
+      }
 
       if (response.status === 304 && cached) {
         return cached.manifest;
@@ -1178,7 +1289,7 @@ export class UpdateService {
         throw new Error(`拉取更新清单失败（HTTP ${response.status}）`);
       }
 
-      const text = await response.text();
+      const text = await this.readResponseTextWithLimit(response, MAX_MANIFEST_RESPONSE_BYTES);
       const manifest = parseUpdateManifest(text);
       const respEtag = response.headers.get('etag')?.trim();
       if (respEtag) {
@@ -1187,6 +1298,9 @@ export class UpdateService {
       return manifest;
     } finally {
       clearTimeout(timer);
+      if (this.activeManifestController === controller) {
+        this.activeManifestController = null;
+      }
     }
   }
 
@@ -1205,6 +1319,7 @@ export class UpdateService {
           version: manifest.version,
           assetName: fullEntry.name,
           expectedSize: fullEntry.size,
+          expectedSha256: fullEntry.sha256,
         })
       : { status: 'none' as const };
     const hasCachedFullPackage = fullCache.status === 'ready' || fullCache.status === 'paused';
@@ -1268,7 +1383,12 @@ export class UpdateService {
           fallbackFullAsset: null,
           incrementalFallbackReason: '增量更新预检失败，已自动切换为全量安装包。',
         }
-      : release;
+      : {
+          ...release,
+          asset: null,
+          fallbackFullAsset: null,
+          incrementalFallbackReason: '增量更新预检失败且未找到同版本全量兜底安装包。',
+        };
 
     this.patchState({
       phase: 'error',

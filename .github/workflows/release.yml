@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -17,6 +17,7 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +86,9 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -116,7 +120,8 @@ jobs:
             --tag "${GITHUB_REF_NAME}" \
             --changelog CHANGELOG.md \
             --output release-notes.md \
-            --repo "${GITHUB_REPOSITORY}"
+            --repo "${GITHUB_REPOSITORY}" \
+            --strict
           cat release-notes.md
 
       - name: Build unified update manifest (latest.json)
@@ -127,7 +132,8 @@ jobs:
             --runtime-meta artifacts/runtime-meta.json \
             --notes-file release-notes.md \
             --output artifacts/latest.json \
-            --repo "${GITHUB_REPOSITORY}"
+            --repo "${GITHUB_REPOSITORY}" \
+            --require-assets
           cat artifacts/latest.json
 
       - name: Create GitHub Release

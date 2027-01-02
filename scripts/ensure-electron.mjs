@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,8 +24,15 @@ export function isElectronBinaryReady(electronDir, env = process.env) {
     return { ready: false, reason: 'INVALID_ELECTRON_PACKAGE' };
   }
 
+  const overrideDistPath = env.ELECTRON_OVERRIDE_DIST_PATH?.trim() || '';
   const pathTxtPath = join(electronDir, 'path.txt');
-  const distVersionPath = join(electronDir, 'dist', 'version');
+  const overrideVersionPath = overrideDistPath ? join(overrideDistPath, 'version') : '';
+  const defaultVersionPath = join(electronDir, 'dist', 'version');
+  const distVersionPath =
+    overrideVersionPath && existsSync(overrideVersionPath)
+      ? overrideVersionPath
+      : defaultVersionPath;
+
   if (!existsSync(pathTxtPath) || !existsSync(distVersionPath)) {
     return { ready: false, reason: 'MISSING_BINARY_METADATA' };
   }
@@ -43,11 +50,27 @@ export function isElectronBinaryReady(electronDir, env = process.env) {
     return { ready: false, reason: 'VERSION_MISMATCH' };
   }
 
-  const binaryPath = env.ELECTRON_OVERRIDE_DIST_PATH
-    ? env.ELECTRON_OVERRIDE_DIST_PATH
-    : join(electronDir, 'dist', relativeBinary);
+  // Electron 官方语义：ELECTRON_OVERRIDE_DIST_PATH 指向自定义 dist 目录（拼接 path.txt 相对可执行路径）；
+  // 若直接指向具体可执行文件则兼容放行，绝不把存在的空目录误判为二进制就绪。
+  let binaryPath = join(electronDir, 'dist', relativeBinary);
+  if (overrideDistPath) {
+    let isDirectFile = false;
+    try {
+      isDirectFile = existsSync(overrideDistPath) && statSync(overrideDistPath).isFile();
+    } catch {
+      isDirectFile = false;
+    }
+    binaryPath = isDirectFile ? overrideDistPath : join(overrideDistPath, relativeBinary);
+  }
 
-  if (!existsSync(binaryPath)) {
+  let binaryExistsAsFile = false;
+  try {
+    binaryExistsAsFile = existsSync(binaryPath) && statSync(binaryPath).isFile();
+  } catch {
+    binaryExistsAsFile = false;
+  }
+
+  if (!binaryExistsAsFile) {
     return { ready: false, reason: 'MISSING_BINARY_FILE' };
   }
 

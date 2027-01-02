@@ -109,8 +109,9 @@ function runNodeScript(scriptRelativePath, args, extraEnv = {}) {
   }
 }
 
-function escapePsSingleQuote(raw) {
-  return String(raw).replace(/'/g, "''");
+function psUtf8Base64Expr(raw) {
+  const b64 = Buffer.from(String(raw), 'utf8').toString('base64');
+  return `[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))`;
 }
 
 function resolveWindowsPowerShellExe() {
@@ -138,8 +139,8 @@ export function compressDirectoryToZipWindows(sourceDir, outZipPath) {
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
     'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-    `$src = '${escapePsSingleQuote(path.win32.resolve(sourceDir))}'`,
-    `$dst = '${escapePsSingleQuote(path.win32.resolve(outZipPath))}'`,
+    `$src = ${psUtf8Base64Expr(path.win32.resolve(sourceDir))}`,
+    `$dst = ${psUtf8Base64Expr(path.win32.resolve(outZipPath))}`,
     '[System.IO.Compression.ZipFile]::CreateFromDirectory($src, $dst, [System.IO.Compression.CompressionLevel]::Optimal, $false)',
   ].join('\n');
 

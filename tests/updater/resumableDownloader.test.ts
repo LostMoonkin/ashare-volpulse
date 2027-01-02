@@ -642,4 +642,215 @@ describe('ResumableDownloadTask', () => {
     expect(retryCalls).toBe(2);
     expect(fs.readFileSync(res2.filePath!).equals(payload)).toBe(true);
   });
+
+  it('catches writeStream errors without uncaught process crash, enforces readIdleTimeoutMs on last mirror, and caps oversized streams', async () => {
+    const targetDir = createTempDir();
+    const payload = Buffer.from('SAFE_DOWNLOAD_PAYLOAD_'.repeat(100));
+    const expectedHash = sha256Hex(payload);
+    const assetName = 'ashare-volpulse-0.5.3-win-x64-app.zip';
+
+    // 1) 把 .part 占位为目录触发 fs.createWriteStream EISDIR 异步错误，必须被捕获为可读错误而不崩溃进程
+    const { partPath } = getDownloadPaths(targetDir, assetName);
+    fs.mkdirSync(partPath, { recursive: true });
+    const writeErrTask = new ResumableDownloadTask({
+      targetDir,
+      version: '0.5.3',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: async () =>
+        new Response(makeChunkedStream(payload, 512), {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        }),
+    });
+    await expect(writeErrTask.start()).rejects.toThrow(/写入本地安装包缓存失败/);
+    fs.rmSync(partPath, { recursive: true, force: true });
+
+    // 2) 最后一道镜像（单镜像）流挂起无数据 -> 触发 readIdleTimeoutMs 超时而非永久卡死
+    const idleDir = createTempDir();
+    const idleTask = new ResumableDownloadTask({
+      targetDir: idleDir,
+      version: '0.5.3',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      readIdleTimeoutMs: 80,
+      fetchImpl: async (_input, init) => {
+        const stalled = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(payload.subarray(0, 64)));
+            init?.signal?.addEventListener('abort', () => {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+            });
+          },
+        });
+        return new Response(stalled, {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      },
+    });
+    await expect(idleTask.start()).rejects.toThrow(/读空闲超时/);
+
+    // 3) 响应体实际发送字节超出预期 totalBytes -> 立即中止并清理坏 .part
+    const overDir = createTempDir();
+    const overPaths = getDownloadPaths(overDir, assetName);
+    const oversized = Buffer.concat([payload, Buffer.from('EXTRA_OVERFLOW_BYTES')]);
+    const overTask = new ResumableDownloadTask({
+      targetDir: overDir,
+      version: '0.5.3',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: async () =>
+        new Response(makeChunkedStream(oversized, 512), {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        }),
+    });
+    await expect(overTask.start()).rejects.toThrow(/超出预期大小上限/);
+    expect(fs.existsSync(overPaths.partPath)).toBe(false);
+  });
+
+  it('re-downloads on HTTP 416 size mismatch, persists crossMirrorStitched across pause, checks expectedSha256 cache, and honors cancel during verifying', async () => {
+    const payload = Buffer.from('VERIFY_AND_416_PAYLOAD_'.repeat(120));
+    const expectedHash = sha256Hex(payload);
+    const assetName = 'ashare-volpulse-0.5.3-win-x64.zip';
+
+    // 1) HTTP 416 的 Content-Range 总长与 expectedSize 不一致 -> 绝不直接校验，改为从 0 重下
+    const dir416 = createTempDir();
+    const paths416 = getDownloadPaths(dir416, assetName);
+    fs.writeFileSync(paths416.partPath, Buffer.alloc(100, 0x11));
+    let req416Count = 0;
+    const task416 = new ResumableDownloadTask({
+      targetDir: dir416,
+      version: '0.5.3',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: async (_input, init) => {
+        req416Count += 1;
+        const headers = new Headers(init?.headers);
+        if (headers.get('range')) {
+          return new Response(null, {
+            status: 416,
+            headers: { 'content-range': 'bytes */100' },
+          });
+        }
+        return new Response(makeChunkedStream(payload, 1024), {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      },
+    });
+    const res416 = await task416.start();
+    expect(res416.status).toBe('completed');
+    expect(req416Count).toBe(2);
+
+    // 2) inspectCachedDownload 比对 expectedSha256 不一致时视为无效缓存
+    expect(
+      inspectCachedDownload({
+        targetDir: dir416,
+        version: '0.5.3',
+        assetName,
+        expectedSize: payload.length,
+        expectedSha256: expectedHash,
+      }).status
+    ).toBe('ready');
+    expect(
+      inspectCachedDownload({
+        targetDir: dir416,
+        version: '0.5.3',
+        assetName,
+        expectedSize: payload.length,
+        expectedSha256: '0'.repeat(64),
+      }).status
+    ).toBe('none');
+
+    // 3) 跨重启保留 crossMirrorStitched=true 标记，续传校验失败时自动单源重下
+    const dirStitch = createTempDir();
+    const pathsStitch = getDownloadPaths(dirStitch, assetName);
+    const badHalf = Buffer.alloc(1000, 0xee);
+    fs.writeFileSync(pathsStitch.partPath, badHalf);
+    writeDownloadMeta(pathsStitch.metaPath, {
+      version: '0.5.3',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+      validatorMirrorId: 'github',
+      etag: '"gh-etag"',
+      lastModified: null,
+      totalBytes: payload.length,
+      expectedSha256: expectedHash,
+      verified: false,
+      crossMirrorStitched: true,
+      updatedAt: Date.now(),
+    });
+    let stitchCalls = 0;
+    const stitchTask = new ResumableDownloadTask({
+      targetDir: dirStitch,
+      version: '0.5.3',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+      mirrors: [
+        {
+          id: 'github',
+          label: 'GitHub 官方',
+          url: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+        },
+      ],
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: async (_input, init) => {
+        stitchCalls += 1;
+        const headers = new Headers(init?.headers);
+        if (headers.get('range')) {
+          const rest = payload.subarray(badHalf.length);
+          return new Response(makeChunkedStream(rest, 1024), {
+            status: 206,
+            headers: {
+              'content-range': `bytes ${badHalf.length}-${payload.length - 1}/${payload.length}`,
+              'content-length': String(rest.length),
+            },
+          });
+        }
+        return new Response(makeChunkedStream(payload, 1024), {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      },
+    });
+    const stitchRes = await stitchTask.start();
+    expect(stitchRes.status).toBe('completed');
+    expect(stitchCalls).toBe(2);
+
+    // 4) verifying 阶段取消不得落盘孤儿 finalPath
+    const dirCancel = createTempDir();
+    const pathsCancel = getDownloadPaths(dirCancel, assetName);
+    let cancelTaskRef: ResumableDownloadTask | null = null;
+    cancelTaskRef = new ResumableDownloadTask({
+      targetDir: dirCancel,
+      version: '0.5.3',
+      assetName,
+      downloadUrl: 'https://github.com/LostMoonkin/ashare-volpulse/releases/download/v0.5.3/pkg.zip',
+      expectedSize: payload.length,
+      expectedSha256: expectedHash,
+      fetchImpl: async () =>
+        new Response(makeChunkedStream(payload, 1024), {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        }),
+      onVerifying: () => {
+        cancelTaskRef?.cancel();
+      },
+    });
+    const cancelRes = await cancelTaskRef.start();
+    expect(cancelRes.status).toBe('cancelled');
+    expect(fs.existsSync(pathsCancel.finalPath)).toBe(false);
+    expect(fs.existsSync(pathsCancel.partPath)).toBe(false);
+  });
 });

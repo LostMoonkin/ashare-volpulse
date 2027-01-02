@@ -28,6 +28,8 @@ export interface DownloadStateMeta {
   totalBytes: number | null;
   expectedSha256: string | null;
   verified: boolean;
+  /** 标记 .part 是否经过跨镜像源拼接，暂停/重启后仍需保留以触发单源自动重试 */
+  crossMirrorStitched?: boolean;
   updatedAt: number;
 }
 
@@ -69,6 +71,8 @@ export interface ResumableDownloadOptions {
   allowInsecureHttpForTest?: boolean;
   /** 可注入超时与低速熔断参数（便于单测毫秒级验证） */
   connectTimeoutMs?: number;
+  /** 最后一道镜像及无备源时的读空闲超时（毫秒），防止半开 TCP 永久挂死 */
+  readIdleTimeoutMs?: number;
   lowSpeedWarmupMs?: number;
   lowSpeedWindowMs?: number;
   lowSpeedThresholdBytesPerSec?: number;
@@ -89,6 +93,7 @@ export interface ResumableDownloadResult {
 const META_FILENAME = 'download-state.json';
 const MAX_REDIRECT_HOPS = 8;
 const PROGRESS_THROTTLE_MS = 120;
+const DEFAULT_READ_IDLE_TIMEOUT_MS = 45_000;
 
 export function getDownloadPaths(targetDir: string, assetName: string) {
   const safeBase = path.basename(assetName);
@@ -151,6 +156,7 @@ export function readDownloadMeta(metaPath: string): DownloadStateMeta | null {
           ? raw.expectedSha256.trim().toLowerCase()
           : null,
       verified: raw.verified === true,
+      crossMirrorStitched: raw.crossMirrorStitched === true,
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
     };
   } catch {
@@ -182,16 +188,23 @@ export function inspectCachedDownload(params: {
   version: string;
   assetName: string;
   expectedSize?: number | null;
+  expectedSha256?: string | null;
 }): CachedDownloadInspection {
   const { finalPath, partPath, metaPath } = getDownloadPaths(params.targetDir, params.assetName);
   const meta = readDownloadMeta(metaPath);
   const metaMatches =
     meta !== null && meta.version === params.version && meta.assetName === params.assetName;
 
+  const normalizedExpectedSha =
+    typeof params.expectedSha256 === 'string' && params.expectedSha256.trim()
+      ? params.expectedSha256.trim().toLowerCase()
+      : null;
+
   const hasValidSha256 =
     meta !== null &&
     meta.expectedSha256 !== null &&
-    /^[0-9a-f]{64}$/.test(meta.expectedSha256);
+    /^[0-9a-f]{64}$/.test(meta.expectedSha256) &&
+    (normalizedExpectedSha === null || meta.expectedSha256 === normalizedExpectedSha);
 
   if (metaMatches && meta.verified && hasValidSha256 && fs.existsSync(finalPath)) {
     try {
@@ -319,21 +332,59 @@ async function fetchWithRedirects(params: {
   throw new Error('下载重定向次数过多，已中止。');
 }
 
-function closeWriteStream(stream: fs.WriteStream): Promise<void> {
-  return new Promise<void>((resolve) => {
+function closeWriteStream(
+  stream: fs.WriteStream,
+  getRecordedError?: () => Error | null
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const existingErr = getRecordedError?.() ?? stream.errored ?? null;
+    if (existingErr) {
+      reject(existingErr);
+      return;
+    }
     if (stream.closed || stream.destroyed) {
       resolve();
       return;
     }
-    const done = () => resolve();
-    stream.once('close', done);
-    stream.once('error', done);
+    let settled = false;
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener('error', onError);
+      const lateErr = getRecordedError?.() ?? stream.errored ?? null;
+      if (lateErr) {
+        reject(lateErr);
+      } else {
+        resolve();
+      }
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener('close', onClose);
+      reject(err);
+    };
+    stream.once('close', onClose);
+    stream.once('error', onError);
     stream.end();
   });
 }
 
-function writeChunkWithBackpressure(stream: fs.WriteStream, chunk: Uint8Array): Promise<void> {
+function writeChunkWithBackpressure(
+  stream: fs.WriteStream,
+  chunk: Uint8Array,
+  getRecordedError?: () => Error | null
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    const existingErr = getRecordedError?.() ?? stream.errored ?? null;
+    if (existingErr) {
+      reject(existingErr);
+      return;
+    }
+    if (stream.destroyed) {
+      reject(new Error('写入流已意外关闭'));
+      return;
+    }
     const onError = (err: Error) => {
       stream.removeListener('drain', onDrain);
       reject(err);
@@ -346,7 +397,12 @@ function writeChunkWithBackpressure(stream: fs.WriteStream, chunk: Uint8Array): 
     const ok = stream.write(chunk);
     if (ok) {
       stream.removeListener('error', onError);
-      resolve();
+      const syncErr = getRecordedError?.() ?? stream.errored ?? null;
+      if (syncErr) {
+        reject(syncErr);
+      } else {
+        resolve();
+      }
     } else {
       stream.once('drain', onDrain);
     }
@@ -412,9 +468,13 @@ export class ResumableDownloadTask {
     } catch {
       // 取消由 AbortError 收敛
     }
-    const { partPath, metaPath } = getDownloadPaths(this.options.targetDir, this.options.assetName);
+    const { finalPath, partPath, metaPath } = getDownloadPaths(
+      this.options.targetDir,
+      this.options.assetName
+    );
     safeUnlink(partPath);
     safeUnlink(metaPath);
+    safeUnlink(finalPath);
   }
 
   private resolveMirrors(): { mirrors: UpdateMirrorCandidate[]; isMultiMirrorMode: boolean } {
@@ -483,6 +543,10 @@ export class ResumableDownloadTask {
     });
   }
 
+  private getStopIntent(): 'none' | 'pause' | 'cancel' {
+    return this.stopIntent;
+  }
+
   private async runDownloadPass(params: {
     mirrors: UpdateMirrorCandidate[];
     isMultiMirrorMode: boolean;
@@ -497,6 +561,7 @@ export class ResumableDownloadTask {
     const allowInsecureHttp = Boolean(this.options.allowInsecureHttpForTest);
     const nowFn = this.options.nowFn ?? Date.now;
     const connectTimeoutMs = this.options.connectTimeoutMs ?? MIRROR_CONNECT_TIMEOUT_MS;
+    const readIdleTimeoutMs = this.options.readIdleTimeoutMs ?? DEFAULT_READ_IDLE_TIMEOUT_MS;
     const lowSpeedWarmupMs = this.options.lowSpeedWarmupMs ?? LOW_SPEED_WARMUP_MS;
     const lowSpeedWindowMs = this.options.lowSpeedWindowMs ?? LOW_SPEED_WINDOW_MS;
     const lowSpeedThreshold =
@@ -536,6 +601,7 @@ export class ResumableDownloadTask {
       totalBytes,
       expectedSha256,
       verified: false,
+      crossMirrorStitched: Boolean(metaMatches && existingMeta?.crossMirrorStitched),
       updatedAt: nowFn(),
     };
 
@@ -547,7 +613,8 @@ export class ResumableDownloadTask {
     let lastError: unknown = null;
     let lastCompletedMirror: UpdateMirrorCandidate = mirrors[0];
     const touchedMirrorIds = new Set<UpdateMirrorId>();
-    let mayBeCrossMirrorStitched = offset > 0 && initialValidatorMirrorId === null;
+    let mayBeCrossMirrorStitched =
+      Boolean(activeMeta.crossMirrorStitched) || (offset > 0 && initialValidatorMirrorId === null);
     if (offset > 0 && initialValidatorMirrorId) {
       touchedMirrorIds.add(initialValidatorMirrorId);
     }
@@ -569,7 +636,9 @@ export class ResumableDownloadTask {
       resumedFromBytes = offset;
 
       const attemptController = new AbortController();
-      const attemptAbortState: { reason: 'none' | 'connect_timeout' | 'low_speed' } = {
+      const attemptAbortState: {
+        reason: 'none' | 'connect_timeout' | 'low_speed' | 'read_idle_timeout' | 'write_error';
+      } = {
         reason: 'none',
       };
       const onParentAbort = () => attemptController.abort();
@@ -616,11 +685,13 @@ export class ResumableDownloadTask {
       let writeFlags: 'a' | 'w' = 'w';
       let response: Response | null = null;
       let lowSpeedTimer: ReturnType<typeof setInterval> | null = null;
+      let idleWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+      let streamWriteError: Error | null = null;
 
       try {
         response = await performRequest(offset);
 
-        // 416 处理：若总长刚好等于本地偏移说明已完整，直接进入校验；否则重置重下
+        // 416 处理：仅当总长同时匹配本地偏移与清单预期大小才直接进入校验；否则重置重下
         if (response.status === 416 && offset > 0) {
           const parsed416 = parseContentRange(response.headers.get('content-range'));
           try {
@@ -628,7 +699,11 @@ export class ResumableDownloadTask {
           } catch {
             // ignore
           }
-          if (parsed416?.total !== null && parsed416?.total === offset) {
+          const expectedMatches416 =
+            !this.options.expectedSize ||
+            this.options.expectedSize <= 0 ||
+            parsed416?.total === Math.floor(this.options.expectedSize);
+          if (parsed416?.total !== null && parsed416?.total === offset && expectedMatches416) {
             totalBytes = parsed416.total;
             skipNetworkTransfer = true;
           } else {
@@ -788,15 +863,37 @@ export class ResumableDownloadTask {
             mayBeCrossMirrorStitched = false;
           }
           touchedMirrorIds.add(mirror.id);
+          if (touchedMirrorIds.size > 1) {
+            mayBeCrossMirrorStitched = true;
+          }
+          activeMeta = {
+            ...activeMeta,
+            crossMirrorStitched: mayBeCrossMirrorStitched,
+            updatedAt: nowFn(),
+          };
+          writeDownloadMeta(metaPath, activeMeta);
 
           const writeStream = fs.createWriteStream(partPath, { flags: writeFlags });
+          // 立刻挂载常驻 error 监听，防止 fs.open/刷盘 ENOSPC/EBUSY 触发未捕获 error 击溃主进程
+          writeStream.on('error', (err: Error) => {
+            if (!streamWriteError) {
+              streamWriteError = err;
+            }
+            if (attemptAbortState.reason === 'none') {
+              attemptAbortState.reason = 'write_error';
+              attemptController.abort();
+            }
+          });
           const reader = response.body.getReader();
 
           let lastEmitAt = 0;
           const transferStartAt = nowFn();
+          let lastDataAt = transferStartAt;
           let speedWindowStartAt = transferStartAt;
           let speedWindowBytes = 0;
           let currentSpeed = 0;
+          const trackRollingSamples =
+            hasFallbackMirror && lowSpeedWindowMs > 0 && lowSpeedThreshold > 0;
           const rollingSamples: Array<{ at: number; bytes: number }> = [];
 
           const emitProgress = (force: boolean) => {
@@ -827,8 +924,8 @@ export class ResumableDownloadTask {
             });
           };
 
-          // 仅当存在后续备选镜像时启用低速熔断看门狗（最后一道源永不因低速中止）
-          if (hasFallbackMirror && lowSpeedWindowMs > 0 && lowSpeedThreshold > 0) {
+          // 仅当存在后续备选镜像时启用低速熔断看门狗（最后一道源不因低速中止，但仍受读空闲超时保护）
+          if (trackRollingSamples) {
             const checkIntervalMs = Math.min(500, Math.max(25, Math.floor(lowSpeedWindowMs / 4)));
             lowSpeedTimer = setInterval(() => {
               const now = nowFn();
@@ -852,33 +949,85 @@ export class ResumableDownloadTask {
             }, checkIntervalMs);
           }
 
+          // 读空闲超时保护（覆盖最后一道镜像，杜绝半开 TCP 导致下载永久卡死）
+          if (readIdleTimeoutMs > 0) {
+            const idleIntervalMs = Math.min(1000, Math.max(20, Math.floor(readIdleTimeoutMs / 4)));
+            idleWatchdogTimer = setInterval(() => {
+              if (
+                nowFn() - lastDataAt >= readIdleTimeoutMs &&
+                attemptAbortState.reason === 'none'
+              ) {
+                attemptAbortState.reason = 'read_idle_timeout';
+                attemptController.abort();
+              }
+            }, idleIntervalMs);
+          }
+
           emitProgress(true);
 
           try {
             while (true) {
+              if (streamWriteError) {
+                throw streamWriteError;
+              }
               const { done, value } = await reader.read();
+              if (streamWriteError) {
+                throw streamWriteError;
+              }
               if (done) break;
               if (value && value.byteLength > 0) {
-                await writeChunkWithBackpressure(writeStream, value);
+                const nowTs = nowFn();
+                lastDataAt = nowTs;
+                if (
+                  totalBytes !== null &&
+                  totalBytes > 0 &&
+                  receivedBytes + value.byteLength > totalBytes
+                ) {
+                  throw new MirrorFailoverError(
+                    `下载响应体超出预期大小上限（已收 ${receivedBytes + value.byteLength} > 预期 ${totalBytes} 字节），已中止写入。`,
+                    '响应体大小异常'
+                  );
+                }
+                await writeChunkWithBackpressure(writeStream, value, () => streamWriteError);
                 receivedBytes += value.byteLength;
                 speedWindowBytes += value.byteLength;
-                rollingSamples.push({ at: nowFn(), bytes: value.byteLength });
+                if (trackRollingSamples) {
+                  rollingSamples.push({ at: nowTs, bytes: value.byteLength });
+                  const pruneCutoff = nowTs - lowSpeedWindowMs;
+                  while (rollingSamples.length > 0 && rollingSamples[0].at < pruneCutoff) {
+                    rollingSamples.shift();
+                  }
+                }
                 emitProgress(false);
               }
             }
-            await closeWriteStream(writeStream);
+            await closeWriteStream(writeStream, () => streamWriteError);
           } catch (streamErr) {
             try {
               await reader.cancel();
             } catch {
               // ignore
             }
-            await closeWriteStream(writeStream);
-            throw streamErr;
+            try {
+              await closeWriteStream(writeStream, () => streamWriteError);
+            } catch {
+              // 保留主异常（若 streamWriteError 存在则优先抛出磁盘异常）
+            }
+            if (streamErr instanceof MirrorFailoverError && streamErr.shortReason === '响应体大小异常') {
+              safeUnlink(partPath);
+              safeUnlink(metaPath);
+              receivedBytes = 0;
+              resumedFromBytes = 0;
+            }
+            throw streamWriteError ?? streamErr;
           } finally {
             if (lowSpeedTimer) {
               clearInterval(lowSpeedTimer);
               lowSpeedTimer = null;
+            }
+            if (idleWatchdogTimer) {
+              clearInterval(idleWatchdogTimer);
+              idleWatchdogTimer = null;
             }
           }
 
@@ -908,8 +1057,16 @@ export class ResumableDownloadTask {
           clearInterval(lowSpeedTimer);
           lowSpeedTimer = null;
         }
+        if (idleWatchdogTimer) {
+          clearInterval(idleWatchdogTimer);
+          idleWatchdogTimer = null;
+        }
         if (this.stopIntent === 'pause') {
-          activeMeta = { ...activeMeta, updatedAt: nowFn() };
+          activeMeta = {
+            ...activeMeta,
+            crossMirrorStitched: mayBeCrossMirrorStitched,
+            updatedAt: nowFn(),
+          };
           writeDownloadMeta(metaPath, activeMeta);
           return {
             status: 'paused',
@@ -931,22 +1088,34 @@ export class ResumableDownloadTask {
           };
         }
 
+        // 本地磁盘写错误（如磁盘满/权限拒绝）无需无意义切换镜像，直接暴露给用户
+        if (attemptAbortState.reason === 'write_error' || streamWriteError) {
+          const diskErr = streamWriteError ?? (err instanceof Error ? err : new Error(String(err)));
+          throw new Error(`写入本地安装包缓存失败：${diskErr.message}`);
+        }
+
         lastError =
           attemptAbortState.reason === 'connect_timeout'
             ? new MirrorFailoverError('连接镜像源超时', '连接超时')
             : attemptAbortState.reason === 'low_speed'
               ? new MirrorFailoverError('当前镜像下载速度持续过低', '下载较慢')
-              : err;
+              : attemptAbortState.reason === 'read_idle_timeout'
+                ? new MirrorFailoverError('下载数据流长时间无响应（读空闲超时）', '读取超时')
+                : err;
 
         if (hasFallbackMirror && nextMirror) {
           const shortReason =
             lastError instanceof MirrorFailoverError ? lastError.shortReason : '连接异常';
+          if (fs.existsSync(partPath) && fs.statSync(partPath).size > 0) {
+            mayBeCrossMirrorStitched = true;
+          }
           // 切源前显式落盘，且清空旧校验头归属以防误发 If-Range
           activeMeta = {
             ...activeMeta,
             validatorMirrorId: null,
             etag: null,
             lastModified: null,
+            crossMirrorStitched: mayBeCrossMirrorStitched,
             updatedAt: nowFn(),
           };
           writeDownloadMeta(metaPath, activeMeta);
@@ -1009,9 +1178,31 @@ export class ResumableDownloadTask {
       }
     }
 
-    // SHA-256 完整性校验
+    // SHA-256 完整性校验（期间若用户取消或暂停，校验返回后立即响应，绝不落盘孤儿 finalPath）
     this.options.onVerifying?.();
     const actualSha256 = await computeFileSha256(partPath);
+    const intentAfterVerify = this.getStopIntent();
+    if (intentAfterVerify === 'cancel') {
+      safeUnlink(partPath);
+      safeUnlink(metaPath);
+      safeUnlink(finalPath);
+      return { status: 'cancelled', receivedBytes: 0, totalBytes };
+    }
+    if (intentAfterVerify === 'pause') {
+      activeMeta = {
+        ...activeMeta,
+        crossMirrorStitched: mayBeCrossMirrorStitched,
+        updatedAt: nowFn(),
+      };
+      writeDownloadMeta(metaPath, activeMeta);
+      return {
+        status: 'paused',
+        receivedBytes,
+        totalBytes,
+        activeMirrorId: lastCompletedMirror.id,
+        fallbackNotice,
+      };
+    }
     if (actualSha256 !== expectedSha256) {
       safeUnlink(partPath);
       safeUnlink(metaPath);

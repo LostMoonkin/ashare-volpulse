@@ -845,4 +845,207 @@ describe('UpdateService end-to-end state machine, mirror failover & delivery sel
     expect(fullReady.release?.asset?.deliveryMode).toBe('win-full-replace');
     svc.dispose();
   });
+
+  it('enforces manifest HTTPS redirect safety, 2MB cap, silent-check error isolation, dispose abort, and stale apply error cleanup', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv();
+
+    // 1) 启动时 currentVersion >= lastError.version 自动清理过时错误记录
+    const errPath = path.join(userDataDir, UPDATE_CACHE_DIRNAME, UPDATE_LAST_ERROR_FILENAME);
+    fs.mkdirSync(path.dirname(errPath), { recursive: true });
+    fs.writeFileSync(
+      errPath,
+      JSON.stringify({ version: '0.5.0', message: '旧版本失败记录' }),
+      'utf8'
+    );
+
+    const svcStaleErr = new UpdateService({
+      database: db,
+      currentVersion: '0.5.3',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      mirrorBaseUrl: '',
+      pid: 4001,
+      skipInstallWriteProbeForTest: true,
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://evil.example/latest.json' },
+        }),
+    });
+    expect(svcStaleErr.getState().lastApplyFailureMessage).toBeNull();
+    expect(fs.existsSync(errPath)).toBe(false);
+
+    // 2) https -> http 重定向降级必须拒绝；静默检查失败不应写入 state.error
+    const silentRes = await svcStaleErr.checkForUpdates({ silent: true });
+    expect(silentRes.phase).toBe('idle');
+    expect(silentRes.error).toBeNull();
+
+    const loudRes = await svcStaleErr.checkForUpdates({ silent: false });
+    expect(loudRes.phase).toBe('error');
+    expect(loudRes.error).toContain('不安全');
+    svcStaleErr.dispose();
+
+    // 3) 超过 2MB 的清单响应体必须被拒绝
+    const svcLarge = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      mirrorBaseUrl: '',
+      pid: 4002,
+      skipInstallWriteProbeForTest: true,
+      fetchImpl: async () =>
+        new Response('x'.repeat(2 * 1024 * 1024 + 64), {
+          status: 200,
+          headers: { 'content-length': String(2 * 1024 * 1024 + 64) },
+        }),
+    });
+    const largeRes = await svcLarge.checkForUpdates({ silent: false });
+    expect(largeRes.phase).toBe('error');
+    expect(largeRes.error).toContain('安全上限');
+    svcLarge.dispose();
+
+    // 4) dispose() 必须中止在途清单请求
+    let abortedSignal = false;
+    const svcDispose = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      mirrorBaseUrl: '',
+      pid: 4003,
+      skipInstallWriteProbeForTest: true,
+      fetchImpl: async (_input, init) =>
+        await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            abortedSignal = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    });
+    const pendingCheck = svcDispose.checkForUpdates({ silent: false });
+    await new Promise((r) => setTimeout(r, 20));
+    svcDispose.dispose();
+    await pendingCheck;
+    expect(abortedSignal).toBe(true);
+  });
+
+  it('handles cancelDownload on ready/extracting, guards applyInstall when busy, recovers macOS openPath throw, and cleans bad full zip', async () => {
+    const { userDataDir, resourcesDir, db } = createEnv();
+    const fullZip = Buffer.from('FULL_ZIP_STATE_MACHINE_TEST_'.repeat(60));
+    const dmgBytes = Buffer.from('MAC_DMG_OPEN_THROW_TEST_'.repeat(60));
+    const manifest = createManifestJson({
+      version: '0.5.6',
+      winFullBytes: fullZip,
+      macArm64Bytes: dmgBytes,
+    });
+
+    // 1) ready 态调用 cancelDownload 应彻底删除 finalPath
+    let releaseExtract: (() => void) | null = null;
+    const svc = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: MOCK_WIN_EXEC_PATH,
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      mirrorBaseUrl: '',
+      pid: 4010,
+      skipInstallWriteProbeForTest: true,
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('latest.json')) {
+          return new Response(JSON.stringify(manifest), { status: 200 });
+        }
+        return new Response(fullZip, {
+          status: 200,
+          headers: { 'content-length': String(fullZip.length) },
+        });
+      },
+      extractZip: async () => {
+        await new Promise<void>((r) => {
+          releaseExtract = r;
+        });
+        // 故意不写出 exe / app.asar 触发全量校验失败
+      },
+    });
+
+    await svc.checkForUpdates({ silent: false });
+    const ready1 = await svc.startDownload();
+    expect(ready1.phase).toBe('ready');
+    const cachedFile = ready1.downloadedFilePath!;
+    expect(fs.existsSync(cachedFile)).toBe(true);
+
+    const cancelled = await svc.cancelDownload();
+    expect(cancelled.phase).toBe('available');
+    expect(cancelled.downloadedFilePath).toBeNull();
+    expect(fs.existsSync(cachedFile)).toBe(false);
+
+    // 2) 重新下载并进入 extracting：期间 cancelDownload 与重复 applyInstall 均不得破坏状态；解压校验失败应删坏包
+    const ready2 = await svc.startDownload();
+    expect(ready2.phase).toBe('ready');
+    const file2 = ready2.downloadedFilePath!;
+    const applyPromise = svc.applyInstall();
+    await vi.waitFor(() => expect(svc.getState().phase).toBe('extracting'), { timeout: 2000 });
+    expect((await svc.cancelDownload()).phase).toBe('extracting');
+    const dupApply = await svc.applyInstall();
+    expect(dupApply.phase).toBe('extracting');
+    expect(dupApply.error).toBeNull();
+
+    releaseExtract!();
+    const failedStaging = await applyPromise;
+    expect(failedStaging.phase).toBe('error');
+    expect(fs.existsSync(file2)).toBe(false);
+    svc.dispose();
+
+    // 3) macOS openPath 抛异常时捕获并安全从 verifying 恢复回 ready 态且记录 error
+    const macSvc = new UpdateService({
+      database: db,
+      currentVersion: '0.5.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      isPackaged: true,
+      execPath: '/Applications/A股能量看板.app/Contents/MacOS/A股能量看板',
+      userDataDir,
+      resourcesDir,
+      electronVersion: '45.4.1',
+      mirrorBaseUrl: '',
+      pid: 4011,
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('latest.json')) {
+          return new Response(JSON.stringify(manifest), { status: 200 });
+        }
+        return new Response(dmgBytes, {
+          status: 200,
+          headers: { 'content-length': String(dmgBytes.length) },
+        });
+      },
+      openPath: async () => {
+        throw new Error('LaunchServices failed');
+      },
+    });
+    await macSvc.checkForUpdates({ silent: false });
+    await macSvc.startDownload();
+    const macRes = await macSvc.applyInstall();
+    expect(macRes.phase).toBe('ready');
+    expect(macRes.error).toContain('LaunchServices failed');
+    macSvc.dispose();
+  });
 });

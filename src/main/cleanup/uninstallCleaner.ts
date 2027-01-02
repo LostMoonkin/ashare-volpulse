@@ -1,5 +1,4 @@
 import { execFile, spawn } from 'node:child_process';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -20,6 +19,15 @@ import type {
   UninstallCleanupPreview,
   UninstallCleanupResult,
 } from '../../shared/types';
+import { rawFs } from '../updater/rawFs';
+import {
+  encodePowerShellUtf16Base64,
+  psSafeStringExpr,
+  psUtf8Base64Expr,
+  resolveWindowsPowerShellExe,
+  runWindowsDetachedLauncher,
+  writeAndBuildWindowsDetachedPsLauncherCommand,
+} from '../utils/windowsPowerShell';
 
 const execFileAsync = promisify(execFile);
 
@@ -77,10 +85,10 @@ export interface CleanupFsOps {
 }
 
 const DEFAULT_FS_OPS: CleanupFsOps = {
-  existsSync: (filePath) => fs.existsSync(filePath),
-  readFileSync: (filePath) => fs.readFileSync(filePath),
-  unlinkSync: (filePath) => fs.unlinkSync(filePath),
-  rmSync: (targetPath, options) => fs.rmSync(targetPath, options),
+  existsSync: (filePath) => rawFs.existsSync(filePath),
+  readFileSync: (filePath) => rawFs.readFileSync(filePath),
+  unlinkSync: (filePath) => rawFs.unlinkSync(filePath),
+  rmSync: (targetPath, options) => rawFs.rmSync(targetPath, options),
 };
 
 export interface UninstallCleanupContext {
@@ -102,7 +110,7 @@ export interface UninstallCleanupContext {
   onExternalCleanupAborted?: () => void | Promise<void>;
   /** 阶段 2（不可逆）：外部清理全部成功后调用，关闭数据库连接、注销托盘/老板键并准备退出 */
   beforeDatabaseRemoval?: () => void | Promise<void>;
-  spawnDeferred?: (cmd: DeferredRemoveCommand) => void;
+  spawnDeferred?: (cmd: DeferredRemoveCommand) => unknown;
 }
 
 function formatGuidLittleEndian(buf: Buffer, offset: number): string {
@@ -392,40 +400,78 @@ export function isSafeUserDataDirToDelete(
 }
 
 /**
+ * 构造 Windows 进程退出后延迟删除 userDataDir 的 PowerShell 脚本正文：
+ * - 等待主进程 PID 及其关联子进程（ParentProcessId 或同安装目录下进程）全部退出（最长 15 秒）
+ * - 超时后若仍有主进程或关联子进程存活则直接退出，绝不强删运行中实例的数据目录
+ * - 路径使用 psSafeStringExpr 编码，彻底免疫空格、中文、ASCII 单引号及 Unicode 弯引号（U+2018–U+201B）
+ */
+export function buildDeferredRemoveScript(
+  pid: number,
+  userDataDir: string,
+  execPath?: string | null
+): string {
+  const safePid = Math.max(1, Math.floor(pid));
+  const resolvedDir = path.win32.resolve(userDataDir);
+  const trimmedExec = execPath?.trim();
+  const installDir =
+    trimmedExec && /^[a-zA-Z]:\\/.test(trimmedExec)
+      ? path.win32.dirname(path.win32.resolve(trimmedExec))
+      : '';
+
+  const lines = [
+    `$pidToWait = ${safePid}`,
+    `$targetDir = ${psSafeStringExpr(resolvedDir)}`,
+    installDir
+      ? `$installPrefix = (${psSafeStringExpr(installDir)}.TrimEnd("\\") + "\\").ToLowerInvariant()`
+      : '$installPrefix = ""',
+    '$mainAlive = $true',
+    '$childAlive = $false',
+    'for ($i = 0; $i -lt 60; $i++) {',
+    '  $mainAlive = $null -ne (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)',
+    '  $childAlive = $false',
+    '  if (-not $mainAlive) {',
+    '    try {',
+    '      $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {',
+    '        ($_.ParentProcessId -eq $pidToWait) -or ($installPrefix -ne "" -and $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($installPrefix))',
+    '      }',
+    '      if ($procs) { $childAlive = $true }',
+    '    } catch {}',
+    '  }',
+    '  if (-not $mainAlive -and -not $childAlive) { break }',
+    '  Start-Sleep -Milliseconds 250',
+    '}',
+    'if ($mainAlive -or $childAlive) { exit 0 }',
+    'for ($j = 0; $j -lt 10; $j++) {',
+    '  if (-not (Test-Path -LiteralPath $targetDir)) { break }',
+    '  Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '  if (-not (Test-Path -LiteralPath $targetDir)) { break }',
+    '  Start-Sleep -Milliseconds 300',
+    '}',
+  ];
+  return lines.join('\n');
+}
+
+/**
  * 构造进程退出后延迟清空 userData 目录的跨平台分离命令：
- * - 等待主进程 PID 退出（最多 15 秒）；若超时后进程仍存活则直接退出脚本，绝不强删运行中进程的数据目录
- * - Windows 使用 PowerShell -EncodedCommand（UTF-16LE Base64），零引号/空格/中文转义注入风险
+ * - 等待主进程 PID 及关联子进程退出（最多 15 秒）；若超时后仍存活则直接退出脚本，绝不强删运行中进程的数据目录
+ * - Windows 使用绝对路径 PowerShell + UTF-16LE Base64，零引号/弯引号/空格/中文转义注入风险
  * - macOS / POSIX 使用 /bin/sh 位置参数传递 PID 与目录路径，零 shell 注入风险
  */
 export function buildDeferredRemoveCommand(
   platform: NodeJS.Platform,
   pid: number,
-  userDataDir: string
+  userDataDir: string,
+  execPath?: string | null
 ): DeferredRemoveCommand {
   const safePid = Math.max(1, Math.floor(pid));
   const resolvedDir =
     platform === 'win32' ? path.win32.resolve(userDataDir) : path.posix.resolve(userDataDir);
 
   if (platform === 'win32') {
-    const escapedPath = resolvedDir.replace(/'/g, "''");
-    const psScript = [
-      `$pidToWait = ${safePid}`,
-      `$targetDir = '${escapedPath}'`,
-      'for ($i = 0; $i -lt 60; $i++) {',
-      '  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }',
-      '  Start-Sleep -Milliseconds 250',
-      '}',
-      'if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) { exit 0 }',
-      'for ($j = 0; $j -lt 10; $j++) {',
-      '  if (-not (Test-Path -LiteralPath $targetDir)) { break }',
-      '  Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue',
-      '  if (-not (Test-Path -LiteralPath $targetDir)) { break }',
-      '  Start-Sleep -Milliseconds 300',
-      '}',
-    ].join('\n');
-    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    const psScript = buildDeferredRemoveScript(safePid, resolvedDir, execPath);
+    const encoded = encodePowerShellUtf16Base64(psScript);
     return {
-      command: 'powershell.exe',
+      command: resolveWindowsPowerShellExe(),
       args: [
         '-NoProfile',
         '-NonInteractive',
@@ -458,9 +504,9 @@ function hkcuToSubKeyPath(hkcuPath: string): string {
 
 async function runPowerShellUtf8Async(script: string): Promise<string> {
   const wrapped = `$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n${script}`;
-  const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
+  const encoded = encodePowerShellUtf16Base64(wrapped);
   const { stdout } = await execFileAsync(
-    'powershell.exe',
+    resolveWindowsPowerShellExe(),
     ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
     {
       encoding: 'utf8',
@@ -488,11 +534,12 @@ export function createWindowsRegistryAdapter(): WindowsRegistryAdapter {
   return {
     async scanAll(extraClsid?: string | null): Promise<WindowsRegistryScanResult> {
       const normalizedExtra = normalizeClsid(extraClsid) ?? '';
-      const escapedExtra = normalizedExtra.replace(/'/g, "''");
-      const escapedAumid = hkcuToSubKeyPath(WIN_AUMID_KEY).replace(/'/g, "''");
+      const extraExpr = psUtf8Base64Expr(normalizedExtra);
+      const aumidExpr = psUtf8Base64Expr(hkcuToSubKeyPath(WIN_AUMID_KEY));
       const script = `
 $hkcu = [Microsoft.Win32.Registry]::CurrentUser
-$extra = '${escapedExtra}'
+$extra = ${extraExpr}
+$aumidSubKey = ${aumidExpr}
 $activators = @()
 $clsidRoot = $hkcu.OpenSubKey('Software\\Classes\\CLSID', $false)
 if ($null -ne $clsidRoot) {
@@ -535,7 +582,7 @@ if ($null -ne $clsidRoot) {
 }
 
 $aumidExists = $false
-$aumidKey = $hkcu.OpenSubKey('${escapedAumid}', $false)
+$aumidKey = $hkcu.OpenSubKey($aumidSubKey, $false)
 if ($null -ne $aumidKey) {
   $aumidExists = $true
   $aumidKey.Close()
@@ -634,19 +681,20 @@ $runs | ConvertTo-Json -Compress
     },
 
     async deleteKey(hkcuPath: string): Promise<void> {
-      const subKey = hkcuToSubKeyPath(hkcuPath).replace(/'/g, "''");
+      const subKeyExpr = psUtf8Base64Expr(hkcuToSubKeyPath(hkcuPath));
       await runPowerShellUtf8Async(
-        `[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('${subKey}', $false)`
+        `$subKey = ${subKeyExpr}\n[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($subKey, $false)`
       );
     },
 
     async deleteRunValue(name: string): Promise<void> {
-      const escapedName = name.replace(/'/g, "''");
+      const nameExpr = psUtf8Base64Expr(name);
       const script = `
+$valName = ${nameExpr}
 $runKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Run', $true)
 if ($null -ne $runKey) {
   try {
-    $runKey.DeleteValue('${escapedName}', $false)
+    $runKey.DeleteValue($valName, $false)
   } finally {
     $runKey.Close()
   }
@@ -980,9 +1028,16 @@ export async function executeUninstallCleanup(
   }
 
   // 1. 取消开机自启（Windows & macOS）
-  if (errors.length === 0 && ctx.disableAutoLaunch) {
+  if (
+    errors.length === 0 &&
+    (ctx.platform === 'win32' || ctx.platform === 'darwin') &&
+    ctx.disableAutoLaunch
+  ) {
     try {
-      ctx.disableAutoLaunch();
+      const disabled = ctx.disableAutoLaunch();
+      if (disabled === false) {
+        errors.push('关闭开机自启失败：系统未能移除登录启动项。');
+      }
     } catch (err: unknown) {
       errors.push(`关闭开机自启失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1081,6 +1136,18 @@ export async function executeUninstallCleanup(
     }
   }
 
+  // 若关库或停止外壳服务失败，立即中止后续文件删除与延迟删目录，避免破坏已损坏状态或引发句柄锁冲突
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      willQuit: false,
+      irreversible: true,
+      removedTargets,
+      scheduledDeferredUserDataCleanup: false,
+      errors,
+    };
+  }
+
   const dbPath = joinForPlatform(ctx.platform, ctx.userDataDir, DATABASE_FILENAME);
   const directFiles = [
     dbPath,
@@ -1123,11 +1190,33 @@ export async function executeUninstallCleanup(
   // 仅当全部删除均成功时才调度退出后延迟清理 userDataDir（绝不在不退出时后台强删目录）
   let scheduledDeferredUserDataCleanup = false;
   if (errors.length === 0 && fsOps.existsSync(ctx.userDataDir)) {
-    const cmd = buildDeferredRemoveCommand(ctx.platform, ctx.pid, ctx.userDataDir);
     try {
       if (ctx.spawnDeferred) {
-        ctx.spawnDeferred(cmd);
+        const cmd = buildDeferredRemoveCommand(
+          ctx.platform,
+          ctx.pid,
+          ctx.userDataDir,
+          ctx.execPath
+        );
+        await ctx.spawnDeferred(cmd);
+      } else if (ctx.platform === 'win32') {
+        const scriptBody = buildDeferredRemoveScript(ctx.pid, ctx.userDataDir, ctx.execPath);
+        const tmpScriptPath = path.join(
+          os.tmpdir(),
+          `ashare-volpulse-cleanup-${Math.max(1, Math.floor(ctx.pid))}-${Date.now()}.ps1`
+        );
+        const launcherCmd = writeAndBuildWindowsDetachedPsLauncherCommand(
+          scriptBody,
+          tmpScriptPath
+        );
+        await runWindowsDetachedLauncher(launcherCmd, 15_000, '卸载清理脚本');
       } else {
+        const cmd = buildDeferredRemoveCommand(
+          ctx.platform,
+          ctx.pid,
+          ctx.userDataDir,
+          ctx.execPath
+        );
         const child = spawn(cmd.command, cmd.args, {
           detached: true,
           stdio: 'ignore',

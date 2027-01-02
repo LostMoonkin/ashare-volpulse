@@ -32,6 +32,7 @@ export function buildUpdateManifest(options) {
     notes = '',
     repo = 'LostMoonkin/ashare-volpulse',
     publishedAt = new Date().toISOString(),
+    requireAllAssets = false,
   } = options;
 
   const version = normalizeVersionFromTag(tag);
@@ -63,11 +64,15 @@ export function buildUpdateManifest(options) {
   ];
 
   const assets = {};
+  const missingSpecs = [];
   let assetCount = 0;
 
   for (const spec of assetSpecs) {
     const fullPath = path.join(artifactsDir, spec.fileName);
-    if (!fs.existsSync(fullPath)) continue;
+    if (!fs.existsSync(fullPath)) {
+      missingSpecs.push(`${spec.key} (${spec.fileName})`);
+      continue;
+    }
     const stat = fs.statSync(fullPath);
     if (!stat.isFile() || stat.size <= 0) {
       throw new Error(`Release artifact is empty or not a file: ${fullPath}`);
@@ -82,6 +87,12 @@ export function buildUpdateManifest(options) {
       sha256: sha256File(fullPath),
     };
     assetCount += 1;
+  }
+
+  if (requireAllAssets && missingSpecs.length > 0) {
+    throw new Error(
+      `Missing required release artifacts in ${artifactsDir} for version ${version}: ${missingSpecs.join(', ')}`
+    );
   }
 
   if (assetCount === 0) {
@@ -148,6 +159,7 @@ function parseCliArgs(argv) {
     notesFile: '',
     output: 'artifacts/latest.json',
     repo: process.env.GITHUB_REPOSITORY ?? 'LostMoonkin/ashare-volpulse',
+    requireAllAssets: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -158,6 +170,7 @@ function parseCliArgs(argv) {
     else if (arg === '--notes-file' && argv[i + 1]) args.notesFile = argv[++i];
     else if (arg === '--output' && argv[i + 1]) args.output = argv[++i];
     else if (arg === '--repo' && argv[i + 1]) args.repo = argv[++i];
+    else if (arg === '--require-assets') args.requireAllAssets = true;
   }
   return args;
 }
@@ -179,6 +192,7 @@ function main() {
     runtimeMetaPath,
     notes,
     repo: args.repo,
+    requireAllAssets: args.requireAllAssets,
   });
 
   const outputPath = path.resolve(ROOT_DIR, args.output);

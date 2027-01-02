@@ -5,6 +5,7 @@ export declare function buildUpdateManifest(options: {
   notes?: string;
   repo?: string;
   publishedAt?: string;
+  requireAllAssets?: boolean;
 }): {
   schemaVersion: 1;
   version: string;

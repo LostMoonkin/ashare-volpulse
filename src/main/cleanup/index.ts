@@ -1,5 +1,6 @@
 export {
   buildDeferredRemoveCommand,
+  buildDeferredRemoveScript,
   buildUninstallCleanupPreview,
   createWindowsRegistryAdapter,
   executeUninstallCleanup,

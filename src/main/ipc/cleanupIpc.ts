@@ -28,11 +28,13 @@ export function registerCleanupIpcHandlers(ctx: MainIpcContext): void {
         };
       }
       runtime.isCleanupInProgress = true;
+      const wasIrreversible = runtime.isCleanupQuitting;
       let shouldQuit = false;
       try {
         const result = await executeUninstallCleanup(ctx.createUninstallCleanupContext());
+        const irreversible = wasIrreversible || result.irreversible;
         shouldQuit = result.willQuit;
-        if (!result.irreversible) {
+        if (!irreversible) {
           runtime.isCleanupQuitting = false;
         }
         if (result.willQuit) {
@@ -40,7 +42,7 @@ export function registerCleanupIpcHandlers(ctx: MainIpcContext): void {
             ctx.requestQuit({ skipFlush: true });
           }, 180);
         }
-        return result;
+        return { ...result, irreversible };
       } finally {
         if (!shouldQuit) {
           runtime.isCleanupInProgress = false;

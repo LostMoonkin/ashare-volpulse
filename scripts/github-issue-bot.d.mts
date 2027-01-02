@@ -2,6 +2,7 @@ export const DEFAULT_API_BASE_URL: string;
 export const DEFAULT_CONFIG_FILENAME: string;
 export const GITHUB_API_VERSION: string;
 export const USER_AGENT: string;
+export const DEFAULT_REQUEST_TIMEOUT_MS: number;
 
 export interface BotConfig {
   configPath: string;
@@ -119,6 +120,18 @@ export function parseRepoSlug(raw: string): { owner: string; repo: string };
 
 export function sanitizeErrorMessage(message: string, secrets?: readonly string[]): string;
 
+export function stripControlChars(input: string): string;
+
+export function resolveTokenPermissionsForCommand(parsed: ParsedCliArgs): Record<string, string>;
+
+export function formatIssueListText(
+  items: ReadonlyArray<IssueSummary & { lastCommentAuthor?: string }>,
+  repoFullName: string,
+  needsReplyOnly: boolean,
+): string;
+
+export function formatIssueDetailText(detail: IssueDetail, repoFullName: string): string;
+
 export function resolveConfig(options?: ResolveConfigOptions): BotConfig;
 
 export function filterRealIssues<T extends { pull_request?: unknown }>(items: readonly T[]): T[];
@@ -141,8 +154,11 @@ export function exchangeInstallationToken(options: {
   appId: string | number;
   installationId: string | number;
   privateKeyPem: string;
+  repositories?: readonly string[];
+  permissions?: Record<string, string>;
   apiBaseUrl?: string;
   fetchImpl?: FetchLike;
+  timeoutMs?: number;
 }): Promise<InstallationTokenResult>;
 
 export function fetchRepoMetadata(options: {

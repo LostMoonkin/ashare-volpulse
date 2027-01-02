@@ -85,4 +85,44 @@ describe('build-update-manifest script', () => {
       })
     ).toThrow();
   });
+
+  it('enforces all 4 platform assets when requireAllAssets is enabled', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashare-manifest-req-'));
+    tempDirs.push(root);
+    const runtimeMetaPath = path.join(root, 'runtime-meta.json');
+    fs.writeFileSync(
+      runtimeMetaPath,
+      JSON.stringify({
+        electronVersion: '45.4.1',
+        runtimeRevision: 1,
+        runtimeFingerprint: 'e'.repeat(64),
+      })
+    );
+    fs.writeFileSync(path.join(root, 'ashare-volpulse-0.5.3-win-x64-app.zip'), 'PATCH');
+    fs.writeFileSync(path.join(root, 'ashare-volpulse-0.5.3-win-x64.zip'), 'FULL');
+    fs.writeFileSync(path.join(root, 'ashare-volpulse-0.5.3-mac-arm64.dmg'), 'MAC_ARM');
+
+    expect(() =>
+      buildUpdateManifest({
+        tag: 'v0.5.3',
+        artifactsDir: root,
+        runtimeMetaPath,
+        requireAllAssets: true,
+      })
+    ).toThrow(/mac-x64/);
+
+    fs.writeFileSync(path.join(root, 'ashare-volpulse-0.5.3-mac-x64.dmg'), 'MAC_X64');
+    const built = buildUpdateManifest({
+      tag: 'v0.5.3',
+      artifactsDir: root,
+      runtimeMetaPath,
+      requireAllAssets: true,
+    });
+    expect(Object.keys(built.assets).sort()).toEqual([
+      'mac-arm64',
+      'mac-x64',
+      'win-x64',
+      'win-x64-app',
+    ]);
+  });
 });

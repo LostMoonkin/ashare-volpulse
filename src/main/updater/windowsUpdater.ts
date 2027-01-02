@@ -11,8 +11,17 @@ import {
   UPDATE_STARTUP_HEALTH_FILENAME,
   WINDOWS_INCREMENTAL_WHITELIST_TARGETS,
 } from '../../shared/constants';
+import {
+  encodePowerShellUtf16Base64,
+  psSafeStringExpr,
+  resolveWindowsPowerShellExe,
+  writeAndBuildWindowsDetachedPsLauncherCommand,
+  type DetachedPsCommand,
+} from '../utils/windowsPowerShell';
 import { rawFs as fs } from './rawFs';
 import { computeFileSha256 } from './resumableDownloader';
+
+export { resolveWindowsPowerShellExe, writeAndBuildWindowsDetachedPsLauncherCommand };
 
 const execFileAsync = promisify(execFile);
 
@@ -29,10 +38,7 @@ export interface WindowsStagingValidationResult {
   reason: string | null;
 }
 
-export interface DetachedSpawnCommand {
-  command: string;
-  args: string[];
-}
+export type DetachedSpawnCommand = DetachedPsCommand;
 
 export interface WindowsSwapCommandOptions {
   pid: number;
@@ -49,32 +55,50 @@ function normalizeWinPathForCompare(p: string): string {
   return path.win32.resolve(p).toLowerCase();
 }
 
-/** 优先定位绝对路径的 Windows PowerShell，避免受异常 PATH 影响 */
-export function resolveWindowsPowerShellExe(): string {
-  const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-  const candidate = path.win32.join(
-    systemRoot,
-    'System32',
-    'WindowsPowerShell',
-    'v1.0',
-    'powershell.exe'
-  );
-  if (process.platform === 'win32') {
-    try {
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    } catch {
-      // 回退到 PATH 查找
-    }
-  }
-  return 'powershell.exe';
-}
+const KNOWN_ELECTRON_TOP_LEVEL_ENTRIES = new Set([
+  'resources',
+  'locales',
+  'swiftshader',
+  'vk_swiftshader_icd.json',
+  'vulkan-1.dll',
+  'd3dcompiler_47.dll',
+  'dxcompiler.dll',
+  'dxil.dll',
+  'electron_wer.dll',
+  'ffmpeg.dll',
+  'libegl.dll',
+  'libglesv2.dll',
+  'vk_swiftshader.dll',
+  'icudtl.dat',
+  'chrome_100_percent.pak',
+  'chrome_200_percent.pak',
+  'resources.pak',
+  'snapshot_blob.bin',
+  'v8_context_snapshot.bin',
+  'license',
+  'license.electron.txt',
+  'licenses.chromium.html',
+  'version',
+  'debug.log',
+]);
+
+const SHARED_KNOWN_SUBDIRS = [
+  'Desktop',
+  'Downloads',
+  'Documents',
+  'Pictures',
+  'Videos',
+  'Music',
+  '桌面',
+  '文档',
+  '下载',
+];
 
 /**
  * 校验 Windows 安装目录是否安全可覆盖：
  * - 拒绝非 Windows 平台或开发态（防止覆盖 node_modules/electron）
- * - 拒绝盘符根目录、系统目录、桌面/下载等用户共享目录以及与 userDataDir 重叠/包含的目录
+ * - 拒绝盘符根目录、系统目录、%TEMP%、桌面/下载/OneDrive 重定向已知目录以及与 userDataDir 重叠/包含的目录
+ * - 校验安装目录洁净度（不含 >= 3 个非本应用未知文件/目录，防全量更新误清空个人文件夹）
  * - 通过临时探针文件验证目录确实具有写权限
  */
 export function checkWindowsInstallEligibility(params: {
@@ -83,7 +107,9 @@ export function checkWindowsInstallEligibility(params: {
   execPath: string;
   userDataDir: string;
   homeDir?: string;
+  env?: NodeJS.ProcessEnv;
   skipWriteProbe?: boolean;
+  skipCleanDirCheck?: boolean;
 }): WindowsInstallEligibilityResult {
   const exeName = APP_WINDOWS_EXE_NAME;
 
@@ -127,20 +153,39 @@ export function checkWindowsInstallEligibility(params: {
     };
   }
 
+  const env = params.env ?? process.env;
   const normInstall = normalizeWinPathForCompare(installDir);
   const homeDir = params.homeDir ?? os.homedir();
   const userCommonSubDirs =
     homeDir && homeDir.trim()
-      ? ['Desktop', 'Downloads', 'Documents', 'Pictures', 'Videos', 'Music'].map((sub) =>
-          path.win32.join(homeDir, sub)
-        )
+      ? SHARED_KNOWN_SUBDIRS.map((sub) => path.win32.join(homeDir, sub))
       : [];
+
+  // 拦截 OneDrive 根目录及其重定向的已知文件夹（桌面/文档/下载等）
+  const oneDriveRoots = [
+    env.OneDrive,
+    env.OneDriveConsumer,
+    env.OneDriveCommercial,
+    homeDir && homeDir.trim() ? path.win32.join(homeDir, 'OneDrive') : null,
+  ].filter((d): d is string => Boolean(d && d.trim()));
+  const oneDriveForbiddenDirs: string[] = [];
+  for (const odRoot of oneDriveRoots) {
+    oneDriveForbiddenDirs.push(odRoot);
+    for (const sub of SHARED_KNOWN_SUBDIRS) {
+      oneDriveForbiddenDirs.push(path.win32.join(odRoot, sub));
+    }
+  }
+
   const forbiddenDirs = [
     homeDir,
     ...userCommonSubDirs,
+    ...oneDriveForbiddenDirs,
+    env.TEMP,
+    env.TMP,
+    os.tmpdir(),
     params.userDataDir,
-    process.env.WINDIR,
-    process.env.SYSTEMROOT,
+    env.WINDIR,
+    env.SYSTEMROOT,
     'C:\\Users',
     'C:\\Windows',
     'C:\\Windows\\System32',
@@ -156,7 +201,7 @@ export function checkWindowsInstallEligibility(params: {
       installDir,
       exeName,
       reason:
-        '当前程序位于桌面/下载/系统等共享目录，为避免影响同目录其他文件已禁止自动覆盖，请打开下载目录后手动解压替换。',
+        '当前程序位于桌面/下载/OneDrive/临时或系统等共享目录，为避免影响同目录其他文件已禁止自动覆盖，请将程序移至独立子目录后重试或手动解压替换。',
     };
   }
 
@@ -181,6 +226,37 @@ export function checkWindowsInstallEligibility(params: {
   const effectiveExeName = resolvedExeBase.toLowerCase().endsWith('.exe')
     ? resolvedExeBase
     : APP_WINDOWS_EXE_NAME;
+
+  // 安装目录洁净度检查：若存在多个非本应用未知顶层文件/目录，拒绝全目录清空以防误删个人文件
+  if (!params.skipCleanDirCheck && fs.existsSync(installDir)) {
+    try {
+      const topEntries = fs.readdirSync(installDir);
+      const allowedExeLower = effectiveExeName.toLowerCase();
+      let unknownCount = 0;
+      for (const name of topEntries) {
+        const lower = name.toLowerCase();
+        if (
+          lower === allowedExeLower ||
+          KNOWN_ELECTRON_TOP_LEVEL_ENTRIES.has(lower) ||
+          lower.startsWith('.ashare-volpulse-write-probe-')
+        ) {
+          continue;
+        }
+        unknownCount += 1;
+      }
+      if (unknownCount >= 3) {
+        return {
+          eligible: false,
+          installDir,
+          exeName: effectiveExeName,
+          reason:
+            '当前程序目录包含多个非本应用的未知文件或文件夹，为防全量覆盖误删个人文件已禁止自动更新，请将程序移至独立子目录或手动解压覆盖。',
+        };
+      }
+    } catch {
+      // 无法列出目录时留给下方写权限探针统一判断
+    }
+  }
 
   if (!params.skipWriteProbe) {
     const probePath = path.join(installDir, `.ashare-volpulse-write-probe-${process.pid}.tmp`);
@@ -255,10 +331,6 @@ export function validateWindowsStagingDir(
   };
 }
 
-function escapePsSingleQuote(raw: string): string {
-  return raw.replace(/'/g, "''");
-}
-
 /**
  * 使用 Windows 内置 .NET System.IO.Compression.ZipFile 解压 ZIP 到暂存目录（零原生 C++ 依赖）。
  */
@@ -274,12 +346,12 @@ export async function extractWindowsZipToStaging(
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
     'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-    `$zipPath = '${escapePsSingleQuote(path.win32.resolve(zipPath))}'`,
-    `$destDir = '${escapePsSingleQuote(path.win32.resolve(stagingDir))}'`,
+    `$zipPath = ${psSafeStringExpr(path.win32.resolve(zipPath))}`,
+    `$destDir = ${psSafeStringExpr(path.win32.resolve(stagingDir))}`,
     '[System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $destDir)',
   ].join('\n');
 
-  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  const encoded = encodePowerShellUtf16Base64(psScript);
   await execFileAsync(
     resolveWindowsPowerShellExe(),
     ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
@@ -293,28 +365,28 @@ export async function extractWindowsZipToStaging(
 
 /**
  * 构造脱离主进程执行的 PowerShell 原子替换 + 逐文件容错回滚 + 自动重启脚本源码。
- * 所有路径均通过单引号安全转义并按 UTF-16LE Base64 传入 -EncodedCommand，免疫空格/中文/引号注入。
+ * 所有路径均经单引号/弯引号安全编码并按 UTF-16LE Base64 传入，免疫空格/中文/引号/弯引号注入。
  */
 export function buildWindowsSwapScript(options: WindowsSwapCommandOptions): string {
   const safePid = Math.max(1, Math.floor(options.pid));
-  const installDir = escapePsSingleQuote(path.win32.resolve(options.installDir));
-  const stagingDir = escapePsSingleQuote(path.win32.resolve(options.stagingPayloadDir));
-  const backupDir = escapePsSingleQuote(path.win32.resolve(options.backupDir));
-  const cleanupDir = escapePsSingleQuote(path.win32.resolve(options.cleanupDir));
-  const errorReportPath = escapePsSingleQuote(path.win32.resolve(options.errorReportPath));
-  const exeName = escapePsSingleQuote(path.win32.basename(options.exeName));
-  const targetVersion = escapePsSingleQuote(options.targetVersion);
+  const installDirExpr = psSafeStringExpr(path.win32.resolve(options.installDir));
+  const stagingDirExpr = psSafeStringExpr(path.win32.resolve(options.stagingPayloadDir));
+  const backupDirExpr = psSafeStringExpr(path.win32.resolve(options.backupDir));
+  const cleanupDirExpr = psSafeStringExpr(path.win32.resolve(options.cleanupDir));
+  const errorReportPathExpr = psSafeStringExpr(path.win32.resolve(options.errorReportPath));
+  const exeNameExpr = psSafeStringExpr(path.win32.basename(options.exeName));
+  const targetVersionExpr = psSafeStringExpr(options.targetVersion);
 
   return [
     "$ErrorActionPreference = 'Stop'",
     `$pidToWait = ${safePid}`,
-    `$installDir = '${installDir}'`,
-    `$stagingDir = '${stagingDir}'`,
-    `$backupDir = '${backupDir}'`,
-    `$cleanupDir = '${cleanupDir}'`,
-    `$errorReportPath = '${errorReportPath}'`,
-    `$exeName = '${exeName}'`,
-    `$targetVersion = '${targetVersion}'`,
+    `$installDir = ${installDirExpr}`,
+    `$stagingDir = ${stagingDirExpr}`,
+    `$backupDir = ${backupDirExpr}`,
+    `$cleanupDir = ${cleanupDirExpr}`,
+    `$errorReportPath = ${errorReportPathExpr}`,
+    `$exeName = ${exeNameExpr}`,
+    `$targetVersion = ${targetVersionExpr}`,
     '$exePath = Join-Path $installDir $exeName',
     '$asarPath = Join-Path $installDir "resources\\app.asar"',
     '',
@@ -334,25 +406,31 @@ export function buildWindowsSwapScript(options: WindowsSwapCommandOptions): stri
     '}',
     '',
     'function Restore-FromBackup([string]$srcRoot, [string]$dstRoot) {',
-    '  if (-not (Test-Path -LiteralPath $srcRoot)) { return }',
+    '  $ok = $true',
+    '  if (-not (Test-Path -LiteralPath $srcRoot)) { return $false }',
     '  if (-not (Test-Path -LiteralPath $dstRoot)) {',
-    '    try { New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null } catch {}',
+    '    try { New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null } catch { $ok = $false }',
     '  }',
     '  Get-ChildItem -LiteralPath $srcRoot -Force -ErrorAction SilentlyContinue | ForEach-Object {',
     '    $targetPath = Join-Path $dstRoot $_.Name',
     '    if ($_.PSIsContainer) {',
-    '      Restore-FromBackup $_.FullName $targetPath',
+    '      if (-not (Restore-FromBackup $_.FullName $targetPath)) { $ok = $false }',
     '    } else {',
     '      try {',
     '        Copy-Item -LiteralPath $_.FullName -Destination $targetPath -Force',
-    '      } catch {}',
+    '      } catch {',
+    '        $ok = $false',
+    '      }',
     '    }',
     '  }',
+    '  return $ok',
     '}',
     '',
     '# 1. 等待主进程退出并释放所有子进程对安装目录的文件锁（最多 30 秒）',
     '$resolvedInstallDir = try { (Get-Item -LiteralPath $installDir -ErrorAction Stop).FullName } catch { $installDir }',
     '$normPrefix = ($resolvedInstallDir.TrimEnd("\\") + "\\").ToLowerInvariant()',
+    '$mainAlive = $true',
+    '$childAlive = $false',
     'for ($i = 0; $i -lt 120; $i++) {',
     '  $mainAlive = $null -ne (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)',
     '  $childAlive = $false',
@@ -367,8 +445,8 @@ export function buildWindowsSwapScript(options: WindowsSwapCommandOptions): stri
     '  if (-not $mainAlive -and -not $childAlive) { break }',
     '  Start-Sleep -Milliseconds 250',
     '}',
-    'if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {',
-    '  Write-UpdateError "等待旧版本进程退出超时，已放弃覆盖替换。"',
+    'if ($mainAlive -or $childAlive) {',
+    '  Write-UpdateError "等待旧版本主进程及关联子进程退出超时，已放弃覆盖替换。"',
     '  exit 1',
     '}',
     '',
@@ -395,7 +473,7 @@ export function buildWindowsSwapScript(options: WindowsSwapCommandOptions): stri
     '  exit 1',
     '}',
     '',
-    '# 4. 清空旧程序文件并拷入新版本，异常时逐文件容错回滚（单个锁定文件不阻断其余文件恢复）',
+    '# 4. 清空旧程序文件并拷入新版本，异常时逐文件容错回滚（回滚失败绝不销毁唯一备份目录）',
     'try {',
     '  $cleared = $false',
     '  $lastClearErr = $null',
@@ -427,9 +505,13 @@ export function buildWindowsSwapScript(options: WindowsSwapCommandOptions): stri
     '  Get-ChildItem -LiteralPath $installDir -Force -ErrorAction SilentlyContinue | ForEach-Object {',
     '    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue',
     '  }',
-    '  Restore-FromBackup $backupDir $installDir',
-    '  Write-UpdateError ("替换新版本失败并已回滚旧版本：" + $errMsg)',
-    '  if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }',
+    '  $restoredOk = Restore-FromBackup $backupDir $installDir',
+    '  if ($restoredOk) {',
+    '    Write-UpdateError ("替换新版本失败并已回滚旧版本：" + $errMsg)',
+    '    if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }',
+    '  } else {',
+    '    Write-UpdateError ("替换新版本失败且部分文件回滚受阻，已保留备份目录以便人工恢复（" + $backupDir + "）：" + $errMsg)',
+    '  }',
     '  if (Test-Path -LiteralPath $exePath) { Start-Process -FilePath $exePath -WorkingDirectory $installDir }',
     '  exit 1',
     '}',
@@ -444,7 +526,7 @@ export function buildWindowsSwapScript(options: WindowsSwapCommandOptions): stri
 
 export function buildWindowsSwapCommand(options: WindowsSwapCommandOptions): DetachedSpawnCommand {
   const script = buildWindowsSwapScript(options);
-  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const encoded = encodePowerShellUtf16Base64(script);
   return {
     command: resolveWindowsPowerShellExe(),
     args: [
@@ -504,14 +586,14 @@ export function isSafeIncrementalRelativePath(rawPath: string): boolean {
  * 先使用 ZipFile.OpenRead 枚举全部条目并归一化路径，任一越界或非白名单条目立即抛错且零文件落盘。
  */
 export function buildWindowsIncrementalExtractScript(zipPath: string, stagingDir: string): string {
-  const safeZip = escapePsSingleQuote(path.win32.resolve(zipPath));
-  const safeDest = escapePsSingleQuote(path.win32.resolve(stagingDir));
+  const safeZipExpr = psSafeStringExpr(path.win32.resolve(zipPath));
+  const safeDestExpr = psSafeStringExpr(path.win32.resolve(stagingDir));
 
   return [
     "$ErrorActionPreference = 'Stop'",
     'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-    `$zipPath = '${safeZip}'`,
-    `$destDir = '${safeDest}'`,
+    `$zipPath = ${safeZipExpr}`,
+    `$destDir = ${safeDestExpr}`,
     '$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)',
     'try {',
     '  foreach ($entry in $archive.Entries) {',
@@ -560,7 +642,7 @@ export async function extractAndValidateWindowsIncrementalZip(
   stagingDir: string
 ): Promise<void> {
   const psScript = buildWindowsIncrementalExtractScript(zipPath, stagingDir);
-  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  const encoded = encodePowerShellUtf16Base64(psScript);
   await execFileAsync(
     resolveWindowsPowerShellExe(),
     ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
@@ -824,14 +906,14 @@ export function buildWindowsIncrementalSwapScript(
   options: WindowsIncrementalSwapCommandOptions
 ): string {
   const safePid = Math.max(1, Math.floor(options.pid));
-  const installDir = escapePsSingleQuote(path.win32.resolve(options.installDir));
-  const stagingDir = escapePsSingleQuote(path.win32.resolve(options.stagingPayloadDir));
-  const backupDir = escapePsSingleQuote(path.win32.resolve(options.backupDir));
-  const cleanupDir = escapePsSingleQuote(path.win32.resolve(options.cleanupDir));
-  const errorReportPath = escapePsSingleQuote(path.win32.resolve(options.errorReportPath));
-  const healthMarkerPath = escapePsSingleQuote(path.win32.resolve(options.healthMarkerPath));
-  const exeName = escapePsSingleQuote(path.win32.basename(options.exeName));
-  const targetVersion = escapePsSingleQuote(options.targetVersion);
+  const installDirExpr = psSafeStringExpr(path.win32.resolve(options.installDir));
+  const stagingDirExpr = psSafeStringExpr(path.win32.resolve(options.stagingPayloadDir));
+  const backupDirExpr = psSafeStringExpr(path.win32.resolve(options.backupDir));
+  const cleanupDirExpr = psSafeStringExpr(path.win32.resolve(options.cleanupDir));
+  const errorReportPathExpr = psSafeStringExpr(path.win32.resolve(options.errorReportPath));
+  const healthMarkerPathExpr = psSafeStringExpr(path.win32.resolve(options.healthMarkerPath));
+  const exeNameExpr = psSafeStringExpr(path.win32.basename(options.exeName));
+  const targetVersionExpr = psSafeStringExpr(options.targetVersion);
   const healthTimeoutSec = Math.max(
     1,
     Math.floor(options.healthTimeoutSec ?? INCREMENTAL_HEALTHCHECK_TIMEOUT_SEC)
@@ -841,14 +923,14 @@ export function buildWindowsIncrementalSwapScript(
   return [
     "$ErrorActionPreference = 'Stop'",
     `$pidToWait = ${safePid}`,
-    `$installDir = '${installDir}'`,
-    `$stagingDir = '${stagingDir}'`,
-    `$backupDir = '${backupDir}'`,
-    `$cleanupDir = '${cleanupDir}'`,
-    `$errorReportPath = '${errorReportPath}'`,
-    `$healthMarkerPath = '${healthMarkerPath}'`,
-    `$exeName = '${exeName}'`,
-    `$targetVersion = '${targetVersion}'`,
+    `$installDir = ${installDirExpr}`,
+    `$stagingDir = ${stagingDirExpr}`,
+    `$backupDir = ${backupDirExpr}`,
+    `$cleanupDir = ${cleanupDirExpr}`,
+    `$errorReportPath = ${errorReportPathExpr}`,
+    `$healthMarkerPath = ${healthMarkerPathExpr}`,
+    `$exeName = ${exeNameExpr}`,
+    `$targetVersion = ${targetVersionExpr}`,
     '$exePath = Join-Path $installDir $exeName',
     '$asarPath = Join-Path $installDir "resources\\app.asar"',
     `$runtimeMetaPath = Join-Path $installDir "resources\\${UPDATE_RUNTIME_META_FILENAME}"`,
@@ -883,43 +965,49 @@ export function buildWindowsIncrementalSwapScript(
     '}',
     '',
     'function Restore-TreeBestEffort([string]$srcRoot, [string]$dstRoot) {',
-    '  if (-not (Test-Path -LiteralPath $srcRoot)) { return }',
+    '  $ok = $true',
+    '  if (-not (Test-Path -LiteralPath $srcRoot)) { return $false }',
     '  $srcItem = Get-Item -LiteralPath $srcRoot -Force -ErrorAction SilentlyContinue',
-    '  if ($null -eq $srcItem) { return }',
+    '  if ($null -eq $srcItem) { return $false }',
     '  if (-not $srcItem.PSIsContainer) {',
     '    $parent = Split-Path -Parent $dstRoot',
     '    if ($parent -and -not (Test-Path -LiteralPath $parent)) {',
-    '      try { New-Item -ItemType Directory -Path $parent -Force | Out-Null } catch {}',
+    '      try { New-Item -ItemType Directory -Path $parent -Force | Out-Null } catch { $ok = $false }',
     '    }',
-    '    try { Copy-Item -LiteralPath $srcRoot -Destination $dstRoot -Force } catch {}',
-    '    return',
+    '    try { Copy-Item -LiteralPath $srcRoot -Destination $dstRoot -Force } catch { $ok = $false }',
+    '    return $ok',
     '  }',
     '  if (-not (Test-Path -LiteralPath $dstRoot)) {',
-    '    try { New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null } catch {}',
+    '    try { New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null } catch { $ok = $false }',
     '  }',
     '  Get-ChildItem -LiteralPath $srcRoot -Force -ErrorAction SilentlyContinue | ForEach-Object {',
     '    $childDst = Join-Path $dstRoot $_.Name',
     '    if ($_.PSIsContainer) {',
-    '      Restore-TreeBestEffort $_.FullName $childDst',
+    '      if (-not (Restore-TreeBestEffort $_.FullName $childDst)) { $ok = $false }',
     '    } else {',
-    '      try { Copy-Item -LiteralPath $_.FullName -Destination $childDst -Force } catch {}',
+    '      try { Copy-Item -LiteralPath $_.FullName -Destination $childDst -Force } catch { $ok = $false }',
     '    }',
     '  }',
+    '  return $ok',
     '}',
     '',
     'function Restore-WhitelistFromRollback() {',
+    '  $allOk = $true',
     '  foreach ($rel in $whitelistTargets) {',
     '    $livePath = Join-Path $installDir $rel',
     '    $newPath = $livePath + ".new"',
     '    $oldPath = $livePath + ".old"',
     '    $bakPath = Join-Path $backupDir $rel',
     '    if (Test-Path -LiteralPath $newPath) { Remove-Item -LiteralPath $newPath -Recurse -Force -ErrorAction SilentlyContinue }',
+    '    $hasOld = Test-Path -LiteralPath $oldPath',
+    '    $hasBak = Test-Path -LiteralPath $bakPath',
+    '    if (-not $hasOld -and -not $hasBak) { continue }',
     '    for ($r = 0; $r -lt 10; $r++) {',
     '      if (-not (Test-Path -LiteralPath $livePath)) { break }',
     '      try { Remove-Item -LiteralPath $livePath -Recurse -Force; break } catch { Start-Sleep -Milliseconds 300 }',
     '    }',
     '    # 仅在 $livePath 已彻底清空时才使用 Move-Item，避免 PowerShell 5.1 对已存在目录触发嵌套移动',
-    '    if (-not (Test-Path -LiteralPath $livePath) -and (Test-Path -LiteralPath $oldPath)) {',
+    '    if (-not (Test-Path -LiteralPath $livePath) -and $hasOld) {',
     '      $movedBack = $false',
     '      for ($m = 0; $m -lt 8; $m++) {',
     '        try {',
@@ -932,14 +1020,15 @@ export function buildWindowsIncrementalSwapScript(
     '      }',
     '      if ($movedBack) { continue }',
     '    }',
-    '    if (Test-Path -LiteralPath $oldPath) {',
-    '      Restore-TreeBestEffort $oldPath $livePath',
+    '    if ($hasOld) {',
+    '      if (-not (Restore-TreeBestEffort $oldPath $livePath)) { $allOk = $false }',
     '      continue',
     '    }',
-    '    if (Test-Path -LiteralPath $bakPath) {',
-    '      Restore-TreeBestEffort $bakPath $livePath',
+    '    if ($hasBak) {',
+    '      if (-not (Restore-TreeBestEffort $bakPath $livePath)) { $allOk = $false }',
     '    }',
     '  }',
+    '  return $allOk',
     '}',
     '',
     'function Cleanup-TempSwapArtifacts() {',
@@ -956,6 +1045,8 @@ export function buildWindowsIncrementalSwapScript(
     '# 1. 等待旧主进程与安装目录下所有子进程退出（最长 30 秒）',
     '$resolvedInstallDir = try { (Get-Item -LiteralPath $installDir -ErrorAction Stop).FullName } catch { $installDir }',
     '$normPrefix = ($resolvedInstallDir.TrimEnd("\\") + "\\").ToLowerInvariant()',
+    '$mainAlive = $true',
+    '$childAlive = $false',
     'for ($i = 0; $i -lt 120; $i++) {',
     '  $mainAlive = $null -ne (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)',
     '  $childAlive = $false',
@@ -970,8 +1061,8 @@ export function buildWindowsIncrementalSwapScript(
     '  if (-not $mainAlive -and -not $childAlive) { break }',
     '  Start-Sleep -Milliseconds 250',
     '}',
-    'if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {',
-    '  Write-IncrementalUpdateError "wait_timeout" "等待旧版本进程退出超时，已放弃增量替换。"',
+    'if ($mainAlive -or $childAlive) {',
+    '  Write-IncrementalUpdateError "wait_timeout" "等待旧版本主进程及关联子进程退出超时，已放弃增量替换。"',
     '  exit 1',
     '}',
     '',
@@ -1003,6 +1094,8 @@ export function buildWindowsIncrementalSwapScript(
     '}',
     '',
     '# 4. 同盘预复制 (*.new) + 原子重命名 (*.old -> 正式路径) 交换白名单目标',
+    '#    预复制失败时绝不触碰完好的原 $livePath，仅清理 *.new 与备份',
+    '$swapTouchedLive = $false',
     'try {',
     '  foreach ($rel in $whitelistTargets) {',
     '    $livePath = Join-Path $installDir $rel',
@@ -1016,6 +1109,7 @@ export function buildWindowsIncrementalSwapScript(
     '    }',
     '  }',
     '',
+    '  $swapTouchedLive = $true',
     '  foreach ($rel in $whitelistTargets) {',
     '    $livePath = Join-Path $installDir $rel',
     '    $newPath = $livePath + ".new"',
@@ -1057,16 +1151,31 @@ export function buildWindowsIncrementalSwapScript(
     '  }',
     '} catch {',
     '  $errMsg = $_.Exception.Message',
-    '  Restore-WhitelistFromRollback',
-    '  Write-IncrementalUpdateError "swap_failed" ("增量替换失败并已回滚旧版本：" + $errMsg)',
-    '  Cleanup-TempSwapArtifacts',
+    '  if (-not $swapTouchedLive) {',
+    '    Write-IncrementalUpdateError "precopy_failed" ("预复制增量资源失败，原程序未被改动：" + $errMsg)',
+    '    Cleanup-TempSwapArtifacts',
+    '  } else {',
+    '    $restoredOk = Restore-WhitelistFromRollback',
+    '    if ($restoredOk) {',
+    '      Write-IncrementalUpdateError "swap_failed" ("增量替换失败并已回滚旧版本：" + $errMsg)',
+    '      Cleanup-TempSwapArtifacts',
+    '    } else {',
+    '      Write-IncrementalUpdateError "swap_failed" ("增量替换失败且部分回滚受阻，已保留备份与 .old 副本以便恢复：" + $errMsg)',
+    '    }',
+    '  }',
     '  Start-Process -FilePath $exePath -WorkingDirectory $installDir',
     '  exit 1',
     '}',
     '',
-    `# 5. 拉起新版本并等待最多 ${healthTimeoutSec} 秒验证启动健康标记（startup-health.json）`,
+    `# 5. 拉起新版本并等待最多 ${healthTimeoutSec} 秒验证启动健康标记（严格核验 version、pid 与 readyAt）`,
+    '$launchMinMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+    '$staleMarkerDeleteErr = $null',
     'if (Test-Path -LiteralPath $healthMarkerPath) {',
-    '  Remove-Item -LiteralPath $healthMarkerPath -Force -ErrorAction SilentlyContinue',
+    '  try {',
+    '    Remove-Item -LiteralPath $healthMarkerPath -Force',
+    '  } catch {',
+    '    $staleMarkerDeleteErr = $_.Exception.Message',
+    '  }',
     '}',
     '$newProc = $null',
     '$healthy = $false',
@@ -1080,7 +1189,7 @@ export function buildWindowsIncrementalSwapScript(
     '    if (Test-Path -LiteralPath $healthMarkerPath) {',
     '      try {',
     '        $marker = Get-Content -LiteralPath $healthMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json',
-    '        if ($marker -and $marker.version -eq $targetVersion) {',
+    '        if ($marker -and $marker.version -eq $targetVersion -and $newProc -and ([int]$marker.pid -eq $newProc.Id) -and ($null -ne $marker.readyAt) -and ([int64]$marker.readyAt -ge ($launchMinMs - 2000))) {',
     '          $healthy = $true',
     '          break',
     '        }',
@@ -1091,7 +1200,7 @@ export function buildWindowsIncrementalSwapScript(
     '      if (Test-Path -LiteralPath $healthMarkerPath) {',
     '        try {',
     '          $marker2 = Get-Content -LiteralPath $healthMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json',
-    '          if ($marker2 -and $marker2.version -eq $targetVersion) { $healthy = $true; break }',
+    '          if ($marker2 -and $marker2.version -eq $targetVersion -and ([int]$marker2.pid -eq $newProc.Id) -and ($null -ne $marker2.readyAt) -and ([int64]$marker2.readyAt -ge ($launchMinMs - 2000))) { $healthy = $true; break }',
     '        } catch {}',
     '      }',
     '      $healthFailMsg = ("新版本启动后异常退出（退出码 " + $newProc.ExitCode + "），已自动回滚旧版本。")',
@@ -1103,6 +1212,9 @@ export function buildWindowsIncrementalSwapScript(
     '}',
     '',
     'if (-not $healthy) {',
+    '  if ($staleMarkerDeleteErr) {',
+    '    $healthFailMsg = ($healthFailMsg + "（前置清理旧健康标记失败：" + $staleMarkerDeleteErr + "）")',
+    '  }',
     '  if ($newProc -and -not $newProc.HasExited) {',
     '    try { Stop-Process -Id $newProc.Id -Force -ErrorAction SilentlyContinue } catch {}',
     '  }',
@@ -1131,9 +1243,13 @@ export function buildWindowsIncrementalSwapScript(
     '    if (-not $stillRunning) { break }',
     '    Start-Sleep -Milliseconds 250',
     '  }',
-    '  Restore-WhitelistFromRollback',
-    '  Write-IncrementalUpdateError "healthcheck_failed" $healthFailMsg',
-    '  Cleanup-TempSwapArtifacts',
+    '  $restoredOk = Restore-WhitelistFromRollback',
+    '  if ($restoredOk) {',
+    '    Write-IncrementalUpdateError "healthcheck_failed" $healthFailMsg',
+    '    Cleanup-TempSwapArtifacts',
+    '  } else {',
+    '    Write-IncrementalUpdateError "healthcheck_failed" ($healthFailMsg + "（部分回滚受阻，已保留备份与 .old 副本）")',
+    '  }',
     '  Start-Process -FilePath $exePath -WorkingDirectory $installDir',
     '  exit 1',
     '}',
@@ -1149,64 +1265,9 @@ export function buildWindowsIncrementalSwapCommand(
   options: WindowsIncrementalSwapCommandOptions
 ): DetachedSpawnCommand {
   const script = buildWindowsIncrementalSwapScript(options);
-  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const encoded = encodePowerShellUtf16Base64(script);
   return {
     command: resolveWindowsPowerShellExe(),
-    args: [
-      '-NoProfile',
-      '-NonInteractive',
-      '-WindowStyle',
-      'Hidden',
-      '-EncodedCommand',
-      encoded,
-    ],
-  };
-}
-
-/**
- * 将完整 Windows 更新替换脚本以 UTF-8 BOM 写入独立 `.ps1` 文件（执行结束自动自清理），
- * 并返回一个极短的 `Start-Process -WindowStyle Hidden` 启动器命令：
- * - 避免 Node.js `spawn(..., { detached: true })` 附带 `DETACHED_PROCESS` 导致 Windows PowerShell 5.1
- *   ConsoleHost 在无控制台宿主下静默以退出码 0 夭折；
- * - 彻底消除长脚本 `-EncodedCommand` 撞击 Windows `CreateProcess` 32,767 字符命令行长度上限的风险。
- */
-export function writeAndBuildWindowsDetachedPsLauncherCommand(
-  scriptBody: string,
-  scriptPath: string
-): DetachedSpawnCommand {
-  const diskScriptPath = path.resolve(scriptPath);
-  const psScriptArgPath =
-    process.platform === 'win32' ? path.win32.resolve(scriptPath) : diskScriptPath;
-  if (/["\0\r\n]/.test(psScriptArgPath)) {
-    throw new Error(`非法更新脚本路径：${psScriptArgPath}`);
-  }
-
-  fs.mkdirSync(path.dirname(diskScriptPath), { recursive: true });
-  const selfCleaningScript = [
-    '$__volpulseSelfScriptPath = $PSCommandPath',
-    'try {',
-    scriptBody,
-    '} finally {',
-    '  if ($__volpulseSelfScriptPath) {',
-    '    Remove-Item -LiteralPath $__volpulseSelfScriptPath -Force -ErrorAction SilentlyContinue',
-    '  }',
-    '}',
-  ].join('\r\n');
-  // 必须带 UTF-8 BOM，确保 Windows PowerShell 5.1 按 UTF-8 解析中文路径与日志文案
-  fs.writeFileSync(diskScriptPath, `\uFEFF${selfCleaningScript}`, 'utf8');
-
-  const psExe = resolveWindowsPowerShellExe();
-  const launcherScript = [
-    "$ErrorActionPreference = 'Stop'",
-    `$psExe = '${escapePsSingleQuote(psExe)}'`,
-    `$scriptPath = '${escapePsSingleQuote(psScriptArgPath)}'`,
-    '$argStr = \'-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "\' + $scriptPath + \'"\'',
-    'Start-Process -FilePath $psExe -ArgumentList $argStr -WindowStyle Hidden',
-  ].join('\n');
-  const encoded = Buffer.from(launcherScript, 'utf16le').toString('base64');
-
-  return {
-    command: psExe,
     args: [
       '-NoProfile',
       '-NonInteractive',

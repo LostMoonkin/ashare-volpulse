@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildDeferredRemoveCommand,
+  buildDeferredRemoveScript,
   buildUninstallCleanupPreview,
   executeUninstallCleanup,
   inspectWindowsShortcutBuffer,
@@ -15,6 +16,10 @@ import {
   type WindowsRunEntry,
   type WindowsToastActivatorEntry,
 } from '../../src/main/cleanup';
+import { registerCleanupIpcHandlers } from '../../src/main/ipc/cleanupIpc';
+import type { MainIpcContext } from '../../src/main/ipc/types';
+import { createMainRuntimeContainer } from '../../src/main/shellController';
+import { IPC_CHANNELS } from '../../src/shared/ipc';
 import {
   APP_START_MENU_SHORTCUT_FILENAME,
   APP_USER_MODEL_ID,
@@ -338,14 +343,16 @@ describe('uninstallCleaner pure matchers and safety guards', () => {
     const winCmd = buildDeferredRemoveCommand(
       'win32',
       4321,
-      "C:\\Users\\O'Neil\\AppData\\Roaming\\ashare-volpulse"
+      "C:\\Users\\O'Neil\\AppData\\Roaming\\ashare-volpulse",
+      'D:\\Apps\\ashare-volpulse\\A股能量看板.exe'
     );
-    expect(winCmd.command).toBe('powershell.exe');
+    expect(winCmd.command.toLowerCase()).toContain('powershell.exe');
     expect(winCmd.args).toContain('-EncodedCommand');
     const decoded = Buffer.from(winCmd.args[winCmd.args.length - 1], 'base64').toString('utf16le');
     expect(decoded).toContain('$pidToWait = 4321');
     expect(decoded).toContain("C:\\Users\\O''Neil\\AppData\\Roaming\\ashare-volpulse");
-    expect(decoded).toContain('if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) { exit 0 }');
+    expect(decoded).toContain('Win32_Process');
+    expect(decoded).toContain('if ($mainAlive -or $childAlive) { exit 0 }');
 
     const macCmd = buildDeferredRemoveCommand(
       'darwin',
@@ -501,7 +508,7 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
     expect(deletedRunValues).toEqual(['A股能量看板']);
     expect(runs.map((r) => r.name)).toEqual(['SomeOtherApp']);
     expect(spawned).toHaveLength(1);
-    expect(spawned[0].command).toBe('powershell.exe');
+    expect(spawned[0].command.toLowerCase()).toContain('powershell.exe');
 
     // 全局 credentials.env 与未纳管的旧目录完好无损
     expect(virtualFiles.has(globalCredPath)).toBe(true);
@@ -744,5 +751,107 @@ describe('buildUninstallCleanupPreview and executeUninstallCleanup', () => {
     expect(fs.existsSync(pluginDataDir)).toBe(false);
     expect(fs.existsSync(pluginSecretsPath)).toBe(false);
     expect(spawned).toHaveLength(1);
+  });
+
+  it('aborts stage-1 when disableAutoLaunch returns false, stops stage-2 when beforeDatabaseRemoval throws, encodes smart quotes safely, and preserves irreversible IPC state', async () => {
+    const homeDir = 'C:\\Users\\alice';
+    const appDataDir = 'C:\\Users\\alice\\AppData\\Roaming';
+    const userDataDir = `${appDataDir}\\ashare-volpulse`;
+    const dbPath = `${userDataDir}\\${DATABASE_FILENAME}`;
+    const { store: virtualFiles, fsOps } = createVirtualFs([
+      [userDataDir, Buffer.alloc(0)],
+      [dbPath, 'keep-sqlite'],
+    ]);
+    const { adapter } = createFakeRegistry();
+
+    // 1) disableAutoLaunch() 返回 false 必须在阶段 1 报错回滚，不得进入关库/删库阶段
+    const onAborted = vi.fn();
+    const beforeDb1 = vi.fn();
+    const spawn1 = vi.fn();
+    const failAutoLaunchRes = await executeUninstallCleanup({
+      platform: 'win32',
+      isPackaged: true,
+      userDataDir,
+      execPath: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
+      pid: 7001,
+      appDataDir,
+      homeDir,
+      registry: adapter,
+      fsOps,
+      disableAutoLaunch: () => false,
+      onExternalCleanupAborted: onAborted,
+      beforeDatabaseRemoval: beforeDb1,
+      spawnDeferred: spawn1,
+    });
+    expect(failAutoLaunchRes.ok).toBe(false);
+    expect(failAutoLaunchRes.irreversible).toBe(false);
+    expect(failAutoLaunchRes.errors.some((e) => e.includes('关闭开机自启失败'))).toBe(true);
+    expect(onAborted).toHaveBeenCalledTimes(1);
+    expect(beforeDb1).not.toHaveBeenCalled();
+    expect(spawn1).not.toHaveBeenCalled();
+    expect(virtualFiles.has(dbPath)).toBe(true);
+
+    // 2) Stage 2 beforeDatabaseRemoval() 抛错时必须立即中止，不得继续删 SQLite 或调度延迟删目录
+    const spawn2 = vi.fn();
+    const failStage2Res = await executeUninstallCleanup({
+      platform: 'win32',
+      isPackaged: true,
+      userDataDir,
+      execPath: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
+      pid: 7002,
+      appDataDir,
+      homeDir,
+      registry: adapter,
+      fsOps,
+      disableAutoLaunch: () => true,
+      beforeDatabaseRemoval: async () => {
+        throw new Error('database close timeout');
+      },
+      spawnDeferred: spawn2,
+    });
+    expect(failStage2Res.ok).toBe(false);
+    expect(failStage2Res.willQuit).toBe(false);
+    expect(failStage2Res.irreversible).toBe(true);
+    expect(failStage2Res.scheduledDeferredUserDataCleanup).toBe(false);
+    expect(failStage2Res.errors.some((e) => e.includes('database close timeout'))).toBe(true);
+    expect(virtualFiles.has(dbPath)).toBe(true);
+    expect(spawn2).not.toHaveBeenCalled();
+
+    // 3) 含 Unicode 弯引号路径的延迟删除脚本使用 Base64 编码，无原始弯引号注入风险
+    const smartScript = buildDeferredRemoveScript(
+      7003,
+      'C:\\Users\\O\u2019Neil; calc\\AppData\\Roaming\\ashare-volpulse',
+      'D:\\O\u2019App\\A股能量看板.exe'
+    );
+    expect(smartScript).not.toContain('\u2019');
+    expect(smartScript).toContain('FromBase64String(');
+
+    // 4) cleanupIpc: 已进入不可逆态（isCleanupQuitting=true）后再次重试并在阶段 1 失败，绝不可把 isCleanupQuitting 重置为 false
+    const runtime = createMainRuntimeContainer(false);
+    runtime.isCleanupQuitting = true;
+    const handlers = new Map<string, () => Promise<unknown>>();
+    const mockIpcCtx = {
+      ipcMain: {
+        handle: (channel: string, handler: () => Promise<unknown>) => {
+          handlers.set(channel, handler);
+        },
+      },
+      runtime,
+      createUninstallCleanupContext: () => ({
+        platform: 'win32' as const,
+        isPackaged: true,
+        userDataDir: 'C:\\', // 故意触发阶段 1 安全校验失败（返回 irreversible: false）
+        execPath: `D:\\Release\\${APP_WINDOWS_EXE_NAME}`,
+        pid: 7004,
+      }),
+      requestQuit: vi.fn(),
+    } as unknown as MainIpcContext;
+
+    registerCleanupIpcHandlers(mockIpcCtx);
+    const executeHandler = handlers.get(IPC_CHANNELS.APP_EXECUTE_UNINSTALL_CLEANUP)!;
+    const ipcRes = (await executeHandler()) as { ok: boolean; irreversible: boolean };
+    expect(ipcRes.ok).toBe(false);
+    expect(ipcRes.irreversible).toBe(true);
+    expect(runtime.isCleanupQuitting).toBe(true);
   });
 });

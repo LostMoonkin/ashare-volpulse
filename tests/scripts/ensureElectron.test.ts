@@ -115,4 +115,37 @@ describe('scripts/ensure-electron.mjs', () => {
     expect(secondRun.repaired).toBe(false);
     expect(runInstaller).toHaveBeenCalledTimes(2);
   });
+
+  it('treats ELECTRON_OVERRIDE_DIST_PATH as a dist directory (rejecting empty dirs) while supporting direct binary paths', () => {
+    const { rootDir, electronDir } = createFakeRepo();
+    fs.mkdirSync(path.join(electronDir, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(electronDir, 'path.txt'), 'electron.exe');
+    fs.writeFileSync(path.join(electronDir, 'dist', 'version'), 'v45.4.1');
+
+    const emptyOverrideDir = path.join(rootDir, 'custom-empty-dist');
+    fs.mkdirSync(emptyOverrideDir, { recursive: true });
+    expect(
+      isElectronBinaryReady(electronDir, { ELECTRON_OVERRIDE_DIST_PATH: emptyOverrideDir })
+    ).toMatchObject({
+      ready: false,
+      reason: 'MISSING_BINARY_FILE',
+    });
+
+    const overrideBinary = path.join(emptyOverrideDir, 'electron.exe');
+    fs.writeFileSync(overrideBinary, 'custom-exe');
+    expect(
+      isElectronBinaryReady(electronDir, { ELECTRON_OVERRIDE_DIST_PATH: emptyOverrideDir })
+    ).toMatchObject({
+      ready: true,
+      binaryPath: overrideBinary,
+    });
+
+    // 兼容直接传入可执行文件路径
+    expect(
+      isElectronBinaryReady(electronDir, { ELECTRON_OVERRIDE_DIST_PATH: overrideBinary })
+    ).toMatchObject({
+      ready: true,
+      binaryPath: overrideBinary,
+    });
+  });
 });

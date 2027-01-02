@@ -438,6 +438,9 @@ export function createUninstallCleanupContext(rt: MainRuntimeContainer): Uninsta
       rt.monitorSettingsStore = null;
       rt.settingsStore = null;
       rt.secretStore = null;
+      rt.customProviderSettingsStore = null;
+      rt.customProviderTokenStore = null;
+      rt.customHttpProvider = null;
       rt.pluginSecretStore = null;
     },
   };
