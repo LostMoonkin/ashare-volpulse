@@ -53,7 +53,9 @@ import { DashboardStateBuilder } from './dashboardStateBuilder';
 import { IntradayBackfillService } from './intradayBackfillService';
 import { MinuteBarAggregator } from './minuteBarAggregator';
 import {
+  SEC_09_15,
   SEC_15_00_SETTLE,
+  SEC_15_10,
   buildSymbolNameLookup,
   clearSchedulerMarketStore,
   collectMonitoredSymbols,
@@ -156,6 +158,8 @@ export class PollingScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight: Promise<MarketDashboardState> | null = null;
   private queuedRefresh: Promise<MarketDashboardState> | null = null;
+  private customConfigUpdateQueue: Promise<unknown> = Promise.resolve();
+  private pluginContextGeneration = 0;
   private configRevision = 0;
   private lastTickConfigRevision = 0;
 
@@ -226,6 +230,11 @@ export class PollingScheduler {
       isStopped,
       onDirtyTradeDate: markDirtyDate,
       onBackfillUpdated: (ts) => this.failover.markUpdatedAt(ts),
+      onBarsPersisted: (symbol, tradeDate, maxMinuteIndex) => {
+        if (tradeDate === this.displayTradeDate) {
+          this.minuteAggregator.prunePendingBarsUpTo(symbol, maxMinuteIndex);
+        }
+      },
     });
 
     this.calendarService = new TradingCalendarService({
@@ -252,8 +261,8 @@ export class PollingScheduler {
     this.stateBuilder = new DashboardStateBuilder({
       database: this.db,
       store: this.store,
-      getPredictionProfile: (sym, tradeDate) =>
-        this.backfillService.getPredictionProfile(sym, tradeDate),
+      getPredictionProfile: (sym, tradeDate, cybGroup) =>
+        this.backfillService.getPredictionProfile(sym, tradeDate, cybGroup),
       getMultiDayBaseline: (sym, tradeDate, cybGroup) =>
         this.backfillService.getMultiDayBaseline(sym, tradeDate, cybGroup),
       baselineMode: options.baselineMode,
@@ -287,7 +296,7 @@ export class PollingScheduler {
     return state;
   }
 
-  /** 停止所有定时轮询并落盘尚未闭合的待提交分钟线（之后在途异步回调不再触碰 SQLite） */
+  /** 停止所有定时轮询并仅落盘已闭合分钟线（拒绝落盘 elapsedSeconds < 60 的半成品分钟，避免重启后假缩量/假急放） */
   stop(): void {
     this.running = false;
     if (this.timer !== null) {
@@ -295,7 +304,7 @@ export class PollingScheduler {
       this.timer = null;
     }
     if (!this.stopped) {
-      this.minuteAggregator.flushAllPendingBars(this.displayTradeDate);
+      this.minuteAggregator.flushAllPendingBars(this.displayTradeDate, { onlyClosed: true });
       this.stopped = true;
     }
   }
@@ -406,39 +415,60 @@ export class PollingScheduler {
     };
   }
 
-  /** 热更新自定义 HTTP 数据源配置（无需重启应用），按需失效当日日历缓存并立即刷新 */
+  /** 热更新自定义 HTTP 数据源配置（无需重启应用），串行等待在途 tick 结束后原子切换并立即刷新 */
   async applyCustomProviderConfig(
     next: CustomHttpProviderConfig,
     options?: { reloadCalendar?: boolean }
   ): Promise<MarketDashboardState> {
-    this.customProviderConfig = next;
-    const effective = this.resolveEffectiveProviders(next);
-    this.failover.updateProviders(
-      {
-        primarySnapshotProvider: effective.primarySnapshot,
-        secondarySnapshotProvider: effective.secondarySnapshot,
-      },
-      this.nowFn()
-    );
-    this.minuteAggregator.updateCustomCybScopeGroup(next.cybScopeGroup);
-    this.backfillService.updateProviders({
-      primaryIntradayProvider: effective.primaryIntraday,
-      secondaryIntradayProvider: effective.secondaryIntraday,
-      customCybScopeGroup: next.cybScopeGroup,
-    });
-    this.calendarService.updateSnapshotProviders(
-      effective.primarySnapshot,
-      effective.secondarySnapshot
-    );
-    this.stateBuilder.updateCustomProviderMeta(
-      next.cybScopeGroup,
-      next.enabled ? next.displayName : null
-    );
-    if (options?.reloadCalendar) {
-      this.calendarService.invalidateTodayCacheAndReload();
-    }
-    this.configRevision += 1;
-    return this.refreshNow();
+    const task = async (): Promise<MarketDashboardState> => {
+      while (this.pollInFlight) {
+        await this.pollInFlight.catch(() => {});
+      }
+      if (this.stopped) {
+        return this.buildStoppedFallbackState();
+      }
+
+      const prevEffective = this.resolveEffectiveProviders(this.customProviderConfig);
+      const prevCybGroup = this.customProviderConfig.cybScopeGroup;
+      this.customProviderConfig = next;
+      const effective = this.resolveEffectiveProviders(next);
+      if (
+        prevEffective.primarySnapshot.id !== effective.primarySnapshot.id ||
+        prevCybGroup !== next.cybScopeGroup
+      ) {
+        this.store.latestSnapshots.clear();
+      }
+      this.failover.updateProviders(
+        {
+          primarySnapshotProvider: effective.primarySnapshot,
+          secondarySnapshotProvider: effective.secondarySnapshot,
+        },
+        this.nowFn()
+      );
+      this.minuteAggregator.updateCustomCybScopeGroup(next.cybScopeGroup);
+      this.backfillService.updateProviders({
+        primaryIntradayProvider: effective.primaryIntraday,
+        secondaryIntradayProvider: effective.secondaryIntraday,
+        customCybScopeGroup: next.cybScopeGroup,
+      });
+      this.calendarService.updateSnapshotProviders(
+        effective.primarySnapshot,
+        effective.secondarySnapshot
+      );
+      this.stateBuilder.updateCustomProviderMeta(
+        next.cybScopeGroup,
+        next.enabled ? next.displayName : null
+      );
+      if (options?.reloadCalendar) {
+        this.calendarService.invalidateTodayCacheAndReload();
+      }
+      this.configRevision += 1;
+      return this.refreshNow();
+    };
+
+    const queued = this.customConfigUpdateQueue.then(task, task);
+    this.customConfigUpdateQueue = queued.catch(() => {});
+    return queued;
   }
 
   /** 按优先级执行标的搜索（自定义源搜索 → 同花顺权威优先 → 东财快速联想 → 腾讯兜底） */
@@ -586,13 +616,15 @@ export class PollingScheduler {
     if (!this.running || this.stopped) return;
 
     // 非交易时段先做纯本地时钟与自选股签名快判，无变化时零网络请求直接继续休眠
-    if (
-      this.mode !== 'LIVE' &&
-      this.latestState !== null &&
-      !this.calendarService.needsTodayReprobe()
-    ) {
-      const nowMs = this.nowFn();
-      const { dateStr: todayStr } = getShanghaiParts(nowMs);
+    const wakeNowMs = this.nowFn();
+    const { dateStr: wakeTodayStr, secondsOfDay: wakeSecOfDay } = getShanghaiParts(wakeNowMs);
+    const activeReprobeWindow =
+      this.calendarService.needsTodayReprobe() &&
+      wakeSecOfDay >= SEC_09_15 &&
+      wakeSecOfDay <= SEC_15_10;
+    if (this.mode !== 'LIVE' && this.latestState !== null && !activeReprobeWindow) {
+      const nowMs = wakeNowMs;
+      const todayStr = wakeTodayStr;
       const nextPhase = getMarketPhase(nowMs, this.calendarService.getOpenTradingDaySet());
       const watchlistItems = this.db.getWatchlist();
       const watchlistSig = computeWatchlistSignature(watchlistItems);
@@ -651,7 +683,8 @@ export class PollingScheduler {
       this.stateBuilder.resetAlertContextForDate(displayDate);
     }
 
-    // 跨日或基线日切换时重置插件分时同步状态、丢弃前日待评估帧并清空前端残留叠加层/胶囊
+    // 跨日或基线日切换时递增插件评估代数，重置分时同步状态、丢弃前日待评估帧并清空前端残留叠加层/胶囊
+    this.pluginContextGeneration += 1;
     const hadPluginUi = Boolean(
       (this.latestPluginOverlays &&
         (Object.keys(this.latestPluginOverlays.bySymbol).length > 0 ||
@@ -729,6 +762,7 @@ export class PollingScheduler {
     const watchlistItems = this.db.getWatchlist();
     this.lastWatchlistSignature = computeWatchlistSignature(watchlistItems);
     const monitoredSymbols = this.collectSymbols(watchlistItems);
+    this.minuteAggregator.prunePendingBarsOutside(new Set(monitoredSymbols));
     const nameLookup = buildSymbolNameLookup(watchlistItems);
 
     // 从连续交易阶段刚跨入午休或盘后时，补拉一次终态收盘快照捕获 11:30:xx / 15:00:xx 集合竞价，再刷盘待闭合分钟
@@ -814,6 +848,8 @@ export class PollingScheduler {
   ): void {
     if (!this.pluginHost || this.stopped) return;
     if (this.pluginHost.getActiveLivePluginIds().length === 0) {
+      this.pluginContextGeneration += 1;
+      this.pendingPluginEval = null;
       const hasCachedOverlays = Boolean(
         this.latestPluginOverlays &&
           (Object.keys(this.latestPluginOverlays.bySymbol).length > 0 ||
@@ -1010,9 +1046,16 @@ export class PollingScheduler {
     }
     this.pluginHost.updateMarketSummary(mapDashboardToPluginMarketSummary(state));
 
+    const evalGen = this.pluginContextGeneration;
     const frame = this.buildWorkerLiveFrame(state, nowMs);
     const evalRes = await this.pluginHost.evaluateLiveFrame(frame);
-    if (this.stopped) return;
+    if (
+      this.stopped ||
+      evalGen !== this.pluginContextGeneration ||
+      this.pluginHost.getActiveLivePluginIds().length === 0
+    ) {
+      return;
+    }
 
     // 将跨插件全局截断告警（12 条曲线 / 3 个胶囊）写入插件日志避免静默丢失
     if (evalRes.warnings.length > 0) {

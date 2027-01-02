@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CustomProviderTokenStatus } from '../../shared/types';
@@ -25,6 +26,8 @@ export class CustomProviderTokenStore {
   private encryptionAvailableCache: boolean | null = null;
   private cachedToken: string | null = null;
   private cachedEncryptedFileMtimeMs: number | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private stateGeneration = 0;
 
   constructor(options: CustomProviderTokenStoreOptions) {
     this.encryptedFilePath = options.encryptedFilePath;
@@ -61,9 +64,15 @@ export class CustomProviderTokenStore {
     }
   }
 
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const run = this.writeQueue.then(task, task);
+    this.writeQueue = run.catch(() => {});
+    return run;
+  }
+
   private writeEncryptedAtomically(encrypted: Buffer): void {
     fs.mkdirSync(path.dirname(this.encryptedFilePath), { recursive: true });
-    const tmpPath = `${this.encryptedFilePath}.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = `${this.encryptedFilePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     try {
       fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
       fs.renameSync(tmpPath, this.encryptedFilePath);
@@ -80,7 +89,9 @@ export class CustomProviderTokenStore {
   }
 
   private async refreshCacheAsync(): Promise<void> {
+    const gen = this.stateGeneration;
     const available = await this.checkAsyncEncryptionAvailable();
+    if (gen !== this.stateGeneration) return;
     if (!available || !fs.existsSync(this.encryptedFilePath)) {
       this.cachedToken = null;
       this.cachedEncryptedFileMtimeMs = null;
@@ -101,6 +112,7 @@ export class CustomProviderTokenStore {
       }
 
       const decryptedObj = await this.safeStorage?.decryptStringAsync?.(encrypted);
+      if (gen !== this.stateGeneration) return;
       const decrypted = decryptedObj?.result.trim() ?? '';
       this.cachedToken = decrypted || null;
       this.cachedEncryptedFileMtimeMs = stat.mtimeMs;
@@ -112,6 +124,7 @@ export class CustomProviderTokenStore {
       ) {
         try {
           const reEncrypted = await this.safeStorage.encryptStringAsync(decrypted);
+          if (gen !== this.stateGeneration) return;
           this.writeEncryptedAtomically(reEncrypted);
           this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
         } catch {
@@ -119,6 +132,7 @@ export class CustomProviderTokenStore {
         }
       }
     } catch {
+      if (gen !== this.stateGeneration) return;
       this.cachedToken = null;
       this.cachedEncryptedFileMtimeMs = null;
     }
@@ -185,6 +199,7 @@ export class CustomProviderTokenStore {
       throw new Error('OS safeStorage encryption is not available.');
     }
     const encrypted = this.safeStorage.encryptString(trimmed);
+    this.stateGeneration += 1;
     this.writeEncryptedAtomically(encrypted);
   }
 
@@ -198,21 +213,28 @@ export class CustomProviderTokenStore {
       return;
     }
 
-    const available = await this.checkAsyncEncryptionAvailable();
-    if (!available || typeof this.safeStorage?.encryptStringAsync !== 'function') {
-      throw new Error('OS safeStorage encryption is not available.');
-    }
-    const encrypted = await this.safeStorage.encryptStringAsync(trimmed);
-    this.writeEncryptedAtomically(encrypted);
-    this.cachedToken = trimmed;
-    try {
-      this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
-    } catch {
-      this.cachedEncryptedFileMtimeMs = null;
-    }
+    const writeGen = ++this.stateGeneration;
+    await this.enqueueWrite(async () => {
+      if (writeGen !== this.stateGeneration) return;
+      const available = await this.checkAsyncEncryptionAvailable();
+      if (writeGen !== this.stateGeneration) return;
+      if (!available || typeof this.safeStorage?.encryptStringAsync !== 'function') {
+        throw new Error('OS safeStorage encryption is not available.');
+      }
+      const encrypted = await this.safeStorage.encryptStringAsync(trimmed);
+      if (writeGen !== this.stateGeneration) return;
+      this.writeEncryptedAtomically(encrypted);
+      this.cachedToken = trimmed;
+      try {
+        this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
+      } catch {
+        this.cachedEncryptedFileMtimeMs = null;
+      }
+    });
   }
 
   clearToken(): void {
+    this.stateGeneration += 1;
     if (fs.existsSync(this.encryptedFilePath)) {
       fs.unlinkSync(this.encryptedFilePath);
     }

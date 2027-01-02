@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -119,6 +120,8 @@ export class SecretStore {
   private encryptionAvailableCache: boolean | null = null;
   private cachedSafeStorageKey: string | null = null;
   private cachedEncryptedFileMtimeMs: number | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private stateGeneration = 0;
 
   constructor(options: SecretStoreOptions) {
     this.encryptedFilePath = options.encryptedFilePath;
@@ -160,8 +163,34 @@ export class SecretStore {
     }
   }
 
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const run = this.writeQueue.then(task, task);
+    this.writeQueue = run.catch(() => {});
+    return run;
+  }
+
+  private writeEncryptedAtomically(encrypted: Buffer): void {
+    fs.mkdirSync(path.dirname(this.encryptedFilePath), { recursive: true });
+    const tmpPath = `${this.encryptedFilePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
+      fs.renameSync(tmpPath, this.encryptedFilePath);
+    } catch (err) {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // 忽略临时文件清理失败
+        }
+      }
+      throw err;
+    }
+  }
+
   private async refreshSafeStorageCacheAsync(): Promise<void> {
+    const gen = this.stateGeneration;
     const available = await this.checkAsyncEncryptionAvailable();
+    if (gen !== this.stateGeneration) return;
     if (!available || !fs.existsSync(this.encryptedFilePath)) {
       this.cachedSafeStorageKey = null;
       this.cachedEncryptedFileMtimeMs = null;
@@ -182,6 +211,7 @@ export class SecretStore {
       }
 
       const decryptedObj = await this.safeStorage?.decryptStringAsync?.(encrypted);
+      if (gen !== this.stateGeneration) return;
       const decrypted = decryptedObj?.result.trim() ?? '';
       this.cachedSafeStorageKey = decrypted || null;
       this.cachedEncryptedFileMtimeMs = stat.mtimeMs;
@@ -193,13 +223,15 @@ export class SecretStore {
       ) {
         try {
           const reEncrypted = await this.safeStorage.encryptStringAsync(decrypted);
-          fs.writeFileSync(this.encryptedFilePath, reEncrypted, { mode: 0o600 });
+          if (gen !== this.stateGeneration) return;
+          this.writeEncryptedAtomically(reEncrypted);
           this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
         } catch {
           // 重加密失败不影响已解密内存态与后续读取
         }
       }
     } catch {
+      if (gen !== this.stateGeneration) return;
       // 解密失败时静默降级至后续来源，且绝不泄露原始凭据内容
       this.cachedSafeStorageKey = null;
       this.cachedEncryptedFileMtimeMs = null;
@@ -321,8 +353,8 @@ export class SecretStore {
       throw new Error('OS safeStorage encryption is not available.');
     }
     const encrypted = this.safeStorage.encryptString(trimmed);
-    fs.mkdirSync(path.dirname(this.encryptedFilePath), { recursive: true });
-    fs.writeFileSync(this.encryptedFilePath, encrypted, { mode: 0o600 });
+    this.stateGeneration += 1;
+    this.writeEncryptedAtomically(encrypted);
   }
 
   /**
@@ -338,26 +370,32 @@ export class SecretStore {
       return;
     }
 
-    const available = await this.checkAsyncEncryptionAvailable();
-    if (!available || typeof this.safeStorage?.encryptStringAsync !== 'function') {
-      throw new Error('OS safeStorage encryption is not available.');
-    }
+    const writeGen = ++this.stateGeneration;
+    await this.enqueueWrite(async () => {
+      if (writeGen !== this.stateGeneration) return;
+      const available = await this.checkAsyncEncryptionAvailable();
+      if (writeGen !== this.stateGeneration) return;
+      if (!available || typeof this.safeStorage?.encryptStringAsync !== 'function') {
+        throw new Error('OS safeStorage encryption is not available.');
+      }
 
-    const encrypted = await this.safeStorage.encryptStringAsync(trimmed);
-    fs.mkdirSync(path.dirname(this.encryptedFilePath), { recursive: true });
-    fs.writeFileSync(this.encryptedFilePath, encrypted, { mode: 0o600 });
-    this.cachedSafeStorageKey = trimmed;
-    try {
-      this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
-    } catch {
-      this.cachedEncryptedFileMtimeMs = null;
-    }
+      const encrypted = await this.safeStorage.encryptStringAsync(trimmed);
+      if (writeGen !== this.stateGeneration) return;
+      this.writeEncryptedAtomically(encrypted);
+      this.cachedSafeStorageKey = trimmed;
+      try {
+        this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
+      } catch {
+        this.cachedEncryptedFileMtimeMs = null;
+      }
+    });
   }
 
   /**
    * 清除软件内加密存储的 API Key。清除后将自动按优先级回落至环境变量或 credentials.env。
    */
   clearStoredApiKey(): void {
+    this.stateGeneration += 1;
     if (fs.existsSync(this.encryptedFilePath)) {
       fs.unlinkSync(this.encryptedFilePath);
     }

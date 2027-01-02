@@ -45,6 +45,7 @@ export class SnapshotFailoverManager {
   private lastPrimaryProbeAt = 0;
   private lastUpdatedAt: number | null = null;
   private lastLatencyMs: number | null = null;
+  private providerGeneration = 0;
 
   constructor(options: SnapshotFailoverManagerOptions) {
     this.primarySnapshot = options.primarySnapshotProvider;
@@ -100,6 +101,7 @@ export class SnapshotFailoverManager {
     },
     nowMs: number
   ): void {
+    this.providerGeneration += 1;
     this.primarySnapshot = next.primarySnapshotProvider;
     this.secondarySnapshot = next.secondarySnapshotProvider;
     this.activeSnapshotProvider = next.primarySnapshotProvider.id;
@@ -136,25 +138,31 @@ export class SnapshotFailoverManager {
     if (this.activeSnapshotProvider === this.primarySnapshot.id) return;
     if (nowMs - this.lastPrimaryProbeAt < PRIMARY_RECOVERY_PROBE_INTERVAL_MS) return;
 
+    const gen = this.providerGeneration;
+    const primary = this.primarySnapshot;
+    const secondary = this.secondarySnapshot;
     this.lastPrimaryProbeAt = nowMs;
 
     try {
-      const primaryHealth = await this.primarySnapshot.healthCheck();
+      const primaryHealth = await primary.healthCheck();
+      if (gen !== this.providerGeneration) return;
       if (primaryHealth.ok) {
-        this.activeSnapshotProvider = this.primarySnapshot.id;
+        this.activeSnapshotProvider = primary.id;
         this.consecutiveFailures = 0;
         return;
       }
     } catch {
+      if (gen !== this.providerGeneration) return;
       // 探测异常视作未恢复
     }
 
     // 若当前滞留在同花顺紧急低频兜底，且主源仍不可用，顺带探测第一备源（新浪）是否已恢复
     if (this.activeSnapshotProvider === 'hithink') {
       try {
-        const secondaryHealth = await this.secondarySnapshot.healthCheck();
+        const secondaryHealth = await secondary.healthCheck();
+        if (gen !== this.providerGeneration) return;
         if (secondaryHealth.ok) {
-          this.activeSnapshotProvider = this.secondarySnapshot.id;
+          this.activeSnapshotProvider = secondary.id;
           this.consecutiveFailures = 0;
         }
       } catch {
@@ -165,7 +173,7 @@ export class SnapshotFailoverManager {
 
   /**
    * 拉取批量实时快照，内置主源恢复探测与触发切源后的即时备源补拉。
-   * 返回成功拉取到的快照 Map；若全部尝试均失败或调度已停止则返回 null。
+   * 返回成功拉取到的快照 Map；若全部尝试均失败、热切源作废或调度已停止则返回 null。
    */
   async pollSnapshots(params: {
     symbols: readonly string[];
@@ -174,17 +182,19 @@ export class SnapshotFailoverManager {
     isStopped?: () => boolean;
   }): Promise<Map<string, QuoteSnapshot> | null> {
     const { symbols, nameLookup, nowMs, isStopped } = params;
+    const gen = this.providerGeneration;
 
     // 若当前滞留在同花顺兜底但运行期已无可用 Key，立即切回主公开源，避免继续请求空凭据并死等 5 分钟探测冷却
     this.recoverFromClearedHithinkKey(nowMs);
 
     await this.maybeProbePrimaryRecovery(nowMs);
-    if (isStopped?.()) return null;
+    if (isStopped?.() || gen !== this.providerGeneration) return null;
 
-    const attemptPoll = async (providerId: ProviderId): Promise<Map<string, QuoteSnapshot>> => {
+    const attemptPoll = async (providerId: ProviderId): Promise<Map<string, QuoteSnapshot> | null> => {
       const provider = this.getProviderById(providerId);
       const started = performance.now();
       const snapshots = await provider.fetchBatchSnapshots(symbols, nameLookup);
+      if (gen !== this.providerGeneration) return null;
       this.lastLatencyMs = Math.round((performance.now() - started) * 10) / 10;
       this.lastUpdatedAt = nowMs;
       return snapshots;
@@ -192,21 +202,23 @@ export class SnapshotFailoverManager {
 
     try {
       const snapshots = await attemptPoll(this.activeSnapshotProvider);
-      if (isStopped?.()) return null;
+      if (isStopped?.() || gen !== this.providerGeneration || snapshots === null) return null;
       this.recordSuccess();
       return snapshots;
     } catch (err) {
-      if (isStopped?.()) return null;
+      if (isStopped?.() || gen !== this.providerGeneration) return null;
       const switched = this.recordFailure(err, nowMs);
       if (switched) {
         // 刚刚触发主备切换时立即用新备源补拉一次，避免多等一个周期
         try {
           const fallbackSnapshots = await attemptPoll(this.activeSnapshotProvider);
-          if (isStopped?.()) return null;
+          if (isStopped?.() || gen !== this.providerGeneration || fallbackSnapshots === null) {
+            return null;
+          }
           this.recordSuccess();
           return fallbackSnapshots;
         } catch (fallbackErr) {
-          if (isStopped?.()) return null;
+          if (isStopped?.() || gen !== this.providerGeneration) return null;
           this.recordFailure(fallbackErr, nowMs);
         }
       }

@@ -6,22 +6,96 @@ import { ProviderRequestError, type FetchLike } from './types';
 export const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+/** 行情接口单次响应体最大字节上限（16 MB），防止异常/恶意上游流式耗尽主进程内存 */
+export const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+export async function readResponseBufferWithLimit(
+  response: Response,
+  maxBytes: number,
+  provider: ProviderId
+): Promise<Buffer> {
+  const contentLengthHeader = response.headers?.get?.('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore
+      }
+      throw new ProviderRequestError({
+        provider,
+        message: `Response body exceeds max limit (${maxBytes} bytes)`,
+        httpStatus: response.status,
+        retryable: false,
+      });
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            throw new ProviderRequestError({
+              provider,
+              message: `Response body exceeds max limit (${maxBytes} bytes)`,
+              httpStatus: response.status,
+              retryable: false,
+            });
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes);
+  }
+
+  const arrayBuf = await response.arrayBuffer();
+  if (arrayBuf.byteLength > maxBytes) {
+    throw new ProviderRequestError({
+      provider,
+      message: `Response body exceeds max limit (${maxBytes} bytes)`,
+      httpStatus: response.status,
+      retryable: false,
+    });
+  }
+  return Buffer.from(arrayBuf);
+}
+
 export interface TimedFetchResult {
   readonly status: number;
   readonly buffer: Buffer;
   readonly latencyMs: number;
 }
 
-/** 带超时的 GET 请求封装，自动分类 403/429 限流与 5xx 可重试错误 */
+/** 带超时的 GET 请求封装，禁止自动重定向防 SSRF/头泄漏，设响应体积上限，并分类限流与 5xx 可重试错误 */
 export async function fetchBufferWithTimeout(params: {
   provider: ProviderId;
   url: string;
   headers?: Record<string, string>;
   timeoutMs?: number;
   fetchImpl?: FetchLike;
+  maxResponseBytes?: number;
+  treat403AsRateLimit?: boolean;
 }): Promise<TimedFetchResult> {
   const fetchFn = params.fetchImpl ?? globalThis.fetch;
   const timeoutMs = params.timeoutMs ?? 10_000;
+  const maxBytes = params.maxResponseBytes ?? MAX_HTTP_RESPONSE_BYTES;
+  const treat403AsRateLimit = params.treat403AsRateLimit ?? true;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = performance.now();
@@ -29,17 +103,19 @@ export async function fetchBufferWithTimeout(params: {
   try {
     const response = await fetchFn(params.url, {
       method: 'GET',
+      redirect: 'error',
       headers: {
         'User-Agent': DEFAULT_USER_AGENT,
         ...(params.headers ?? {}),
       },
       signal: controller.signal,
     });
-    const arrayBuf = await response.arrayBuffer();
+    const buffer = await readResponseBufferWithLimit(response, maxBytes, params.provider);
     const latencyMs = Math.round((performance.now() - startedAt) * 10) / 10;
 
     if (!response.ok) {
-      const rateLimited = response.status === 429 || response.status === 403;
+      const rateLimited =
+        response.status === 429 || (treat403AsRateLimit && response.status === 403);
       const retryable = rateLimited || response.status >= 500;
       throw new ProviderRequestError({
         provider: params.provider,
@@ -52,7 +128,7 @@ export async function fetchBufferWithTimeout(params: {
 
     return {
       status: response.status,
-      buffer: Buffer.from(arrayBuf),
+      buffer,
       latencyMs,
     };
   } catch (err) {

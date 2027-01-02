@@ -994,4 +994,64 @@ describe('HithinkProvider security, parsing & code=4001 backoff', () => {
     const txSearch = parseTencentSearchResponse(txRaw, 10);
     expect(txSearch.map((r) => r.symbol)).toEqual(['600519.SH', '159915.SZ']);
   });
+
+  it('tolerates empty tail chunk (>50 symbols), avoids -100% on halted Sina price=0, and surfaces Hithink ETF 4001 rate-limit', async () => {
+    // 1. 腾讯 >50 只标的拆批，第 2 批（第 51 只退市股）返回空串不得拖垮第 1 批 50 只有效快照
+    const syms51 = ['000001.SH', ...Array.from({ length: 50 }, (_, i) => `${String(600000 + i)}.SH`)];
+    const txProvider = new TencentProvider({
+      fetchImpl: async (url) => {
+        const urlStr = String(url);
+        if (urlStr.includes('sh000001')) {
+          return new Response(
+            'v_sh000001="1~上证指数~000001~3500.00~3490.00~3495.00~100000~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261124100000~10.00~0.29~3510.00~3490.00~3500.00/100000/500000000000~100000~50000000~";',
+            { status: 200 }
+          );
+        }
+        return new Response('v_pv_none_match="1";', { status: 200 });
+      },
+    });
+    const txSnaps = await txProvider.fetchBatchSnapshots(syms51);
+    expect(txSnaps.has('000001.SH')).toBe(true);
+
+    // 2. 新浪停牌 / 盘前 price=0 时 changePct 与 changeAmt 必须为 0，不得误算 -100%
+    const sinaRaw =
+      'var hq_str_sh600519="贵州茅台,0.000,1460.000,0.000,0.000,0.000,0,0,0,0.000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-11-24,09:20:00,00,";';
+    const sinaSnaps = parseSinaSnapshotResponse(sinaRaw);
+    expect(sinaSnaps.get('600519.SH')?.changePct).toBe(0);
+    expect(sinaSnaps.get('600519.SH')?.changeAmt).toBe(0);
+
+    // 3. 同花顺批量快照：指数成功但 ETF 遇到 code=4001 限流时，必须上抛限流异常而非吞错；无时区时间戳按北京时间解析
+    const naiveSnaps = parseHithinkSnapshotData(
+      {
+        timestamp: '2026-11-24 10:00:00',
+        item: [{ thscode: '000001.SH', last_price: 3500, turnover: 5e11 }],
+      },
+      0
+    );
+    expect(naiveSnaps.get('000001.SH')?.timestampMs).toBe(Date.parse('2026-11-24T10:00:00+08:00'));
+
+    const rateLimitedHithink = new HithinkProvider({
+      secretStore: { getApiKey: () => 'test-key' },
+      maxRetries: 0,
+      sleepImpl: async () => {},
+      fetchImpl: async (url) => {
+        if (String(url).includes('/api/fund/market/snapshot')) {
+          return new Response(JSON.stringify({ code: 4001, message: 'rate limit' }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              timestamp: 1795503600000,
+              item: [{ thscode: '000001.SH', last_price: 3500, turnover: 5e11 }],
+            },
+          }),
+          { status: 200 }
+        );
+      },
+    });
+    await expect(
+      rateLimitedHithink.fetchBatchSnapshots(['000001.SH', '510300.SH'])
+    ).rejects.toMatchObject({ rateLimited: true });
+  });
 });

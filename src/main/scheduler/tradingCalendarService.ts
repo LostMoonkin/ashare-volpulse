@@ -238,6 +238,13 @@ export class TradingCalendarService {
       }
     }
 
+    // 将公开分时与快照探测确认的真实开市日增量写入 trading_days（不写 SETTING_CALENDAR_SYNC_DATE，
+    // 确保后续配置同花顺/自定义日历时仍执行权威覆盖，同时让无 Key 用户的留存清理长期生效）
+    const newlyConfirmedOpen = [...mergedDates].filter((d) => !cachedOpenDays.includes(d));
+    if (newlyConfirmedOpen.length > 0 && !this.isStopped()) {
+      this.db.upsertTradingDays(newlyConfirmedOpen.map((date) => ({ date, isOpen: true })));
+    }
+
     this.setOpenTradingDays([...mergedDates], 'inferred_degraded', true);
   }
 
@@ -266,6 +273,9 @@ export class TradingCalendarService {
     if (this.isStopped()) return;
 
     if (openedToday) {
+      if (!this.isStopped()) {
+        this.db.upsertTradingDays([{ date: todayStr, isOpen: true }]);
+      }
       this.setOpenTradingDays(
         [...this.openTradingDays, todayStr],
         this.calendarSource,

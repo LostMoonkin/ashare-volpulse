@@ -952,4 +952,57 @@ describe('AppDatabase', () => {
     expect(loaded2?.manifestJson).toContain('"version":"1.0.0"');
     db2.close();
   });
+
+  it('prunes based on recorded intraday_bars dates when trading_days is empty or stale (zero-config users)', () => {
+    const db = new AppDatabase(':memory:');
+    // 1. trading_days 为空但已录制 8 个交易日，按 keepDays=5 清理应删除最早 3 天
+    for (let i = 0; i < 8; i++) {
+      db.upsertIntradayBars([
+        {
+          symbol: '000001.SH',
+          tradeDate: makeDate(i),
+          minuteIndex: 0,
+          minuteStr: '09:30',
+          price: 3300,
+          cumVolume: 1000,
+          cumTurnover: 1e9,
+          barTurnover: 1e9,
+          source: 'tencent',
+        },
+      ]);
+    }
+    const emptyCalRes = db.pruneOlderThanTradingDays(5, makeDate(7));
+    expect(emptyCalRes.pruned).toBe(true);
+    expect(emptyCalRes.cutoffDate).toBe(makeDate(3));
+    expect(emptyCalRes.deleted.intradayBars).toBe(3);
+    expect(db.getRetentionStats().distinctBarDatesCount).toBe(5);
+
+    // 2. trading_days 停更在旧日期（makeDate(3)..makeDate(5)），但新录制了 makeDate(8)..makeDate(10)
+    db.upsertTradingDays([
+      { date: makeDate(3), isOpen: true },
+      { date: makeDate(4), isOpen: true },
+      { date: makeDate(5), isOpen: true },
+    ]);
+    for (let i = 8; i <= 10; i++) {
+      db.upsertIntradayBars([
+        {
+          symbol: '000001.SH',
+          tradeDate: makeDate(i),
+          minuteIndex: 0,
+          minuteStr: '09:30',
+          price: 3300,
+          cumVolume: 1000,
+          cumTurnover: 1e9,
+          barTurnover: 1e9,
+          source: 'tencent',
+        },
+      ]);
+    }
+    const staleCalRes = db.pruneOlderThanTradingDays(5, makeDate(10));
+    expect(staleCalRes.pruned).toBe(true);
+    expect(staleCalRes.cutoffDate).toBe(makeDate(6));
+    expect(db.getIntradayBars('000001.SH', makeDate(5))).toHaveLength(0);
+    expect(db.getIntradayBars('000001.SH', makeDate(6))).toHaveLength(1);
+    db.close();
+  });
 });

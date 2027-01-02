@@ -1027,11 +1027,27 @@ export class AppDatabase {
   // 30 交易日滚动清理与留存统计
   // ---------------------------------------------------------------------------
 
+  private getRecordedBarDatesUpTo(asOfDate?: string): string[] {
+    if (asOfDate) {
+      const rows = this.db
+        .prepare(
+          'SELECT DISTINCT trade_date FROM intraday_bars WHERE trade_date <= ? ORDER BY trade_date DESC'
+        )
+        .all(asOfDate) as Array<{ trade_date: string }>;
+      return rows.map((r) => r.trade_date);
+    }
+    const rows = this.db
+      .prepare('SELECT DISTINCT trade_date FROM intraday_bars ORDER BY trade_date DESC')
+      .all() as Array<{ trade_date: string }>;
+    return rows.map((r) => r.trade_date);
+  }
+
   /**
-   * 依据 trading_days 中最近 keepDays 个开市日，清理更早的日内行情、竞价与告警记录。
+   * 依据最近 keepDays 个交易日清理更早的日内行情、竞价与告警记录：
    * - 不触碰 watchlist、app_settings、trading_days
-   * - trading_days 为空或开市日不足 keepDays 时不删除任何数据
-   * - 传入 asOfDate（YYYY-MM-DD）时仅统计 date <= asOfDate 的开市日，防止日历含未来日期时误删当日/近期数据
+   * - 优先使用 trading_days 开市日；若 trading_days 停更滞后于最新录制日，则将严格更新于日历末日的实际录制交易日并入前沿
+   * - 若 trading_days 为空（如默认零配置无同花顺 Key 用户），自动回退以 intraday_bars 实际录制交易日计数
+   * - 有效交易日不足 keepDays 时绝不删除任何数据
    */
   pruneOlderThanTradingDays(
     keepDays = DEFAULT_RETENTION_TRADING_DAYS,
@@ -1041,12 +1057,46 @@ export class AppDatabase {
       throw new Error(`Invalid keepDays: ${keepDays}`);
     }
 
-    const recentOpenDays = this.getRecentOpenTradingDays(keepDays, asOfDate);
-    if (recentOpenDays.length < keepDays) {
+    const recentCalendarDays = this.getRecentOpenTradingDays(keepDays, asOfDate);
+    let effectiveOpenDays: string[];
+
+    if (recentCalendarDays.length === 0) {
+      // 无日历记录时兜底采用本地已录制交易日（仍须满 keepDays 才触发清理）
+      effectiveOpenDays = this.getRecordedBarDatesUpTo(asOfDate).slice(0, keepDays);
+    } else {
+      const latestCalendarDay = recentCalendarDays[0];
+      const newerRecordedDays = asOfDate
+        ? (
+            this.db
+              .prepare(
+                'SELECT DISTINCT trade_date FROM intraday_bars WHERE trade_date > ? AND trade_date <= ? ORDER BY trade_date DESC'
+              )
+              .all(latestCalendarDay, asOfDate) as Array<{ trade_date: string }>
+          ).map((r) => r.trade_date)
+        : (
+            this.db
+              .prepare(
+                'SELECT DISTINCT trade_date FROM intraday_bars WHERE trade_date > ? ORDER BY trade_date DESC'
+              )
+              .all(latestCalendarDay) as Array<{ trade_date: string }>
+          ).map((r) => r.trade_date);
+
+      if (newerRecordedDays.length > 0) {
+        const merged = [...new Set([...newerRecordedDays, ...recentCalendarDays])].sort((a, b) =>
+          b.localeCompare(a)
+        );
+        effectiveOpenDays = merged.slice(0, keepDays);
+      } else {
+        effectiveOpenDays = recentCalendarDays;
+      }
+    }
+
+    if (effectiveOpenDays.length < keepDays) {
       return {
         pruned: false,
         keepDays,
-        openTradingDaysCount: recentOpenDays.length,
+        openTradingDaysCount:
+          recentCalendarDays.length > 0 ? effectiveOpenDays.length : recentCalendarDays.length,
         cutoffDate: null,
         deleted: {
           intradayBars: 0,
@@ -1056,7 +1106,7 @@ export class AppDatabase {
       };
     }
 
-    const cutoffDate = recentOpenDays[recentOpenDays.length - 1];
+    const cutoffDate = effectiveOpenDays[effectiveOpenDays.length - 1];
     const deleted = this.runInTransaction(() => {
       const barsRes = this.db
         .prepare('DELETE FROM intraday_bars WHERE trade_date < ?')
@@ -1078,7 +1128,7 @@ export class AppDatabase {
     return {
       pruned: true,
       keepDays,
-      openTradingDaysCount: recentOpenDays.length,
+      openTradingDaysCount: effectiveOpenDays.length,
       cutoffDate,
       deleted,
     };

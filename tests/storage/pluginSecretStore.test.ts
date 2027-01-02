@@ -97,4 +97,26 @@ describe('PluginSecretStore', () => {
     expect(store.getSecretCount('plugin.a')).toBe(0);
     expect(store.getPluginSecrets('plugin.b', ['tok'])).toEqual({ tok: 'tok-b-456' });
   });
+
+  it('refuses to overwrite existing plugin-secrets.enc when decryption fails to protect sibling plugin secrets', async () => {
+    const filePath = makeTempFile();
+    fs.writeFileSync(filePath, Buffer.from('CORRUPTED_OR_KEYCHAIN_LOCKED', 'utf8'));
+
+    const brokenSafeStorage: SafeStorageAdapter = {
+      isAsyncEncryptionAvailable: async () => true,
+      encryptStringAsync: async (plain) => Buffer.from(`ENC:${plain}`, 'utf8'),
+      decryptStringAsync: async () => {
+        throw new Error('keychain locked');
+      },
+    };
+    const store = new PluginSecretStore({
+      encryptedFilePath: filePath,
+      safeStorage: brokenSafeStorage,
+    });
+    await store.initialize();
+
+    await expect(store.setSecretAsync('plugin.c', 'tok', 'val')).rejects.toThrow(/解密失败/);
+    // 原始磁盘密文文件完整保留未被空对象覆写
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('CORRUPTED_OR_KEYCHAIN_LOCKED');
+  });
 });

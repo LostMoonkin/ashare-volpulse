@@ -18,6 +18,7 @@ import {
   fetchBufferWithTimeout,
   isIndexThscode,
   normalizeDateStr,
+  parseSplitShanghaiTimestamp,
   parseStrictFiniteNumber,
 } from './http';
 import {
@@ -107,11 +108,20 @@ function parseHithinkTimestampMs(raw: unknown, fallbackMs: number): number {
     return raw < 1e12 ? raw * 1000 : raw;
   }
   if (typeof raw === 'string' && raw.trim()) {
-    const asNum = Number(raw);
+    const trimmed = raw.trim();
+    const asNum = Number(trimmed);
     if (Number.isFinite(asNum) && asNum > 0) {
       return asNum < 1e12 ? asNum * 1000 : asNum;
     }
-    const parsed = Date.parse(raw);
+    // 无显式时区后缀的 "YYYY-MM-DD HH:mm:ss" 统一按北京时间（Asia/Shanghai）解析，避免非 UTC+8 宿主机偏移
+    const naiveMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?$/);
+    if (naiveMatch) {
+      const shParsed = parseSplitShanghaiTimestamp(naiveMatch[1], naiveMatch[2]);
+      if (shParsed) {
+        return shParsed.timestampMs;
+      }
+    }
+    const parsed = Date.parse(trimmed);
     if (Number.isFinite(parsed)) {
       return parsed;
     }
@@ -300,6 +310,7 @@ export class HithinkProvider implements MarketDataProvider {
           headers: { 'X-api-key': apiKey },
           timeoutMs: this.timeoutMs,
           fetchImpl: this.fetchImpl,
+          treat403AsRateLimit: false,
         });
 
         let envelope: HithinkEnvelope<T>;
@@ -423,6 +434,11 @@ export class HithinkProvider implements MarketDataProvider {
           break;
         }
       }
+    }
+
+    // 若 ETF 快照触发 code=4001 / HTTP 429 限流，即使指数/A股已返回也必须上抛限流信号让调度器退避/切源
+    if (lastFundError?.rateLimited) {
+      throw lastFundError;
     }
 
     if (merged.size === 0 && unique.length > 0) {

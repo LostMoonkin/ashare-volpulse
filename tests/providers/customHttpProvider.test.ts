@@ -380,4 +380,69 @@ describe('CustomHttpProvider', () => {
       );
     });
   });
+
+  it('enforces strict search symbol filtering, throws on empty intraday days, slices to requested days, and rejects second-level timestamps', async () => {
+    // 1. /v1/search 即使显式返回 assetType: 'STOCK'，仍拒绝外币 B 股和可转债
+    const searchProvider = new CustomHttpProvider({
+      getConfig: () => makeConfig(),
+      getToken: () => null,
+      fetchImpl: async () =>
+        jsonResponse({
+          items: [
+            { symbol: '900901.SH', name: '仪电B股', assetType: 'STOCK' },
+            { symbol: '113050.SH', name: '南银转债', assetType: 'STOCK' },
+            { symbol: '600519.SH', name: '贵州茅台', assetType: 'STOCK' },
+          ],
+        }),
+    });
+    const found = await searchProvider.searchTickers('测试', 10);
+    expect(found.map((x) => x.symbol)).toEqual(['600519.SH']);
+
+    // 2. /v1/intraday 返回空 days[] 必须抛出可重试错误以触发 60s 冷却
+    const emptyIntradayProvider = new CustomHttpProvider({
+      getConfig: () => makeConfig(),
+      getToken: () => null,
+      fetchImpl: async () => jsonResponse({ symbol: '000001.SH', days: [] }),
+    });
+    await expect(emptyIntradayProvider.fetchIntradayMinutes('000001.SH', 5)).rejects.toMatchObject({
+      retryable: true,
+    });
+
+    // 3. /v1/intraday 返回超出请求 days 数量时必须按 safeDays 截断且以标准 minuteIndexToLabel 生成 minuteStr
+    const multiDayProvider = new CustomHttpProvider({
+      getConfig: () => makeConfig(),
+      getToken: () => null,
+      fetchImpl: async () =>
+        jsonResponse({
+          symbol: '000001.SH',
+          days: ['2026-11-25', '2026-11-24', '2026-11-23', '2026-11-22'].map((tradeDate) => ({
+            tradeDate,
+            bars: [{ minuteIndex: 0, minuteStr: 'EVIL_FMT', price: 3300, cumTurnover: 1e9 }],
+          })),
+        }),
+    });
+    const days = await multiDayProvider.fetchIntradayMinutes('000001.SH', 2);
+    expect(days).toHaveLength(2);
+    expect(days[0].bars[0].minuteStr).toBe('09:30');
+
+    // 4. /v1/snapshots 拒绝秒级 timestampMs（< 1e12）
+    const badTsProvider = new CustomHttpProvider({
+      getConfig: () => makeConfig(),
+      getToken: () => null,
+      fetchImpl: async () =>
+        jsonResponse({
+          items: [
+            {
+              symbol: '000001.SH',
+              price: 3300,
+              prevClose: 3290,
+              turnover: 1e11,
+              tradeDate: '2026-11-25',
+              timestampMs: 1795503600, // 错误的秒级时间戳
+            },
+          ],
+        }),
+    });
+    await expect(badTsProvider.fetchBatchSnapshots(['000001.SH'])).rejects.toThrow();
+  });
 });

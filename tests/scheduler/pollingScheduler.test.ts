@@ -2499,4 +2499,69 @@ describe('PollingScheduler', () => {
       db.close();
     }
   });
+
+  it('persists inferred open trading days for zero-config users, avoids 30s overnight polling before 09:15, and never flushes unclosed bars on stop()', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      // 08:30 工作日无 Key 启动：推断开市日应落库 trading_days，且 09:15 前调度间隔应大于 30s（5 分钟节拍）
+      let nowMs = shanghaiToTimestampMs('2026-11-25', 8, 30, 0);
+      const tencent = createFakeProvider('tencent', {
+        fetchIntradayMinutes: vi.fn(async (symbol) => [
+          makeIntradayDay({ symbol, tradeDate: '2026-11-24', barCount: 240, baseTurnoverPerMin: 1e9 }),
+        ]),
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          const map = new Map<string, QuoteSnapshot>();
+          for (const sym of symbols) {
+            map.set(
+              sym,
+              makeSnapshot({
+                symbol: sym,
+                tradeDate: '2026-11-25',
+                timestampMs: nowMs,
+                turnover: 120e9,
+              })
+            );
+          }
+          return map;
+        }),
+      });
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: tencent,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: tencent,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      await scheduler.tickOnce();
+      expect(db.getTradingDays(true).map((d) => d.date)).toContain('2026-11-24');
+
+      // 08:30 尚未进入 09:15 开盘探活窗，唤醒延迟应按 5 分钟低频节拍（300_000ms），绝非 30s 空转
+      const { computeNextWakeDelayMs } = await import('../../src/main/scheduler/schedulerHelpers');
+      const overnightDelay = computeNextWakeDelayMs({
+        nowMs: shanghaiToTimestampMs('2026-11-25', 8, 30, 0),
+        mode: 'REPLAY',
+        lastPhase: 'CLOSED_DAY',
+        effectiveIntervalSec: 3,
+        displayTradeDate: '2026-11-24',
+        needsCalendarTodayReprobe: true,
+        hasUnreconciledPostClose: false,
+        isSettleSnapshotDoneForToday: false,
+      });
+      expect(overnightDelay).toBe(300_000);
+
+      // 进入盘中 10:15:10（未闭合分钟 minuteIndex=45）调用 stop()：绝不将 10 秒半成品写入 intraday_bars
+      nowMs = shanghaiToTimestampMs('2026-11-25', 10, 15, 10);
+      await scheduler.tickOnce();
+      scheduler.stop();
+      const persisted = db.getIntradayBars('000001.SH', '2026-11-25');
+      expect(persisted.some((b) => b.minuteIndex === 45)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
 });

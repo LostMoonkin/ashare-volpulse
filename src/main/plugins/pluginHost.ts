@@ -1477,6 +1477,16 @@ export class PluginHost {
   ): Promise<PluginManagerSnapshot> {
     const existing = this.database.getInstalledPlugin(pluginId);
     if (!existing) throw new Error(`插件不存在：${pluginId}`);
+    const rt = this.getOrCreateRuntime(pluginId);
+    this.hydrateManifestFromRecord(existing, rt);
+    const isDeclaredSecret = Boolean(
+      rt.manifest?.configSchema?.global?.some(
+        (f) => f.key === fieldKey && f.type === 'secret'
+      )
+    );
+    if (!isDeclaredSecret) {
+      throw new Error(`插件 ${pluginId} 未声明名为 ${fieldKey} 的 secret 配置字段`);
+    }
     await this.secretStore.setSecretAsync(pluginId, fieldKey, plainValue);
     await this.ensureWorkerAndSyncPlugins();
     const snap = this.getSnapshot();

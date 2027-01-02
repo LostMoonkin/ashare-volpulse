@@ -56,6 +56,8 @@ export class PluginSecretStore {
   private encryptionAvailableCache: boolean | null = null;
   private cachedPayload: StoredSecretsPayload | null = null;
   private cachedMtimeMs: number | null = null;
+  private loadFailed = false;
+  private stateGeneration = 0;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: PluginSecretStoreOptions) {
@@ -118,16 +120,19 @@ export class PluginSecretStore {
   }
 
   private async refreshCacheAsync(): Promise<void> {
+    const gen = this.stateGeneration;
     const available = await this.checkAsyncEncryptionAvailable();
+    if (gen !== this.stateGeneration) return;
     if (!available || !fs.existsSync(this.encryptedFilePath)) {
       this.cachedPayload = {};
       this.cachedMtimeMs = null;
+      this.loadFailed = false;
       return;
     }
 
     try {
       const stat = fs.statSync(this.encryptedFilePath);
-      if (this.cachedMtimeMs === stat.mtimeMs && this.cachedPayload !== null) {
+      if (this.cachedMtimeMs === stat.mtimeMs && this.cachedPayload !== null && !this.loadFailed) {
         return;
       }
 
@@ -135,14 +140,17 @@ export class PluginSecretStore {
       if (encrypted.length === 0) {
         this.cachedPayload = {};
         this.cachedMtimeMs = stat.mtimeMs;
+        this.loadFailed = false;
         return;
       }
 
       const decryptedObj = await this.safeStorage?.decryptStringAsync?.(encrypted);
+      if (gen !== this.stateGeneration) return;
       const rawJson = decryptedObj?.result ?? '';
       const parsed = rawJson ? normalizePayload(JSON.parse(rawJson)) : {};
       this.cachedPayload = parsed;
       this.cachedMtimeMs = stat.mtimeMs;
+      this.loadFailed = false;
 
       if (
         decryptedObj?.shouldReEncrypt &&
@@ -151,6 +159,7 @@ export class PluginSecretStore {
       ) {
         try {
           const reEncrypted = await this.safeStorage.encryptStringAsync(JSON.stringify(parsed));
+          if (gen !== this.stateGeneration) return;
           this.writeEncryptedAtomically(reEncrypted);
           this.cachedMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
         } catch {
@@ -158,8 +167,11 @@ export class PluginSecretStore {
         }
       }
     } catch {
+      if (gen !== this.stateGeneration) return;
+      // 保留不可读标记：禁止后续写入拿空对象覆盖磁盘上其他插件的已存密钥
       this.cachedPayload = {};
       this.cachedMtimeMs = null;
+      this.loadFailed = true;
     }
   }
 
@@ -178,19 +190,47 @@ export class PluginSecretStore {
     if (!fs.existsSync(this.encryptedFilePath)) {
       this.cachedPayload = {};
       this.cachedMtimeMs = null;
+      this.loadFailed = false;
       return {};
     }
     if (this.usesAsyncSafeStorage()) {
       return this.cachedPayload ?? {};
     }
     try {
+      const stat = fs.statSync(this.encryptedFilePath);
+      if (this.cachedMtimeMs === stat.mtimeMs && this.cachedPayload !== null && !this.loadFailed) {
+        return this.cachedPayload;
+      }
       const encrypted = fs.readFileSync(this.encryptedFilePath);
-      if (encrypted.length === 0) return {};
+      if (encrypted.length === 0) {
+        this.cachedPayload = {};
+        this.cachedMtimeMs = stat.mtimeMs;
+        this.loadFailed = false;
+        return {};
+      }
       const decrypted = this.safeStorage.decryptString?.(encrypted) ?? '';
-      if (!decrypted) return {};
-      return normalizePayload(JSON.parse(decrypted));
+      if (!decrypted) {
+        this.loadFailed = true;
+        return {};
+      }
+      const parsed = normalizePayload(JSON.parse(decrypted));
+      this.cachedPayload = parsed;
+      this.cachedMtimeMs = stat.mtimeMs;
+      this.loadFailed = false;
+      return parsed;
     } catch {
+      this.cachedPayload = {};
+      this.cachedMtimeMs = null;
+      this.loadFailed = true;
       return {};
+    }
+  }
+
+  private assertPayloadWritable(): void {
+    if (this.loadFailed && fs.existsSync(this.encryptedFilePath)) {
+      throw new Error(
+        '现有插件加密密钥文件解密失败，已中止覆盖写入以防丢失其他插件密钥；请检查系统凭据状态或清除损坏文件后重试。'
+      );
     }
   }
 
@@ -305,6 +345,7 @@ export class PluginSecretStore {
       throw new Error('Use setSecretAsync() when async safeStorage is active.');
     }
     const payload = this.readPayload();
+    this.assertPayloadWritable();
     const prevPluginFields = Object.hasOwn(payload, pluginId) ? payload[pluginId] : {};
     const next: StoredSecretsPayload = {
       ...payload,
@@ -313,6 +354,7 @@ export class PluginSecretStore {
         [fieldKey]: trimmed,
       },
     };
+    this.stateGeneration += 1;
     this.persistPayloadSync(next);
   }
 
@@ -323,11 +365,15 @@ export class PluginSecretStore {
     if (!trimmed) {
       throw new Error('密钥不能为空；如需移除请使用清除操作。');
     }
+    const gen = this.stateGeneration;
     return this.enqueueWrite(async () => {
+      if (gen !== this.stateGeneration) return;
       if (this.usesAsyncSafeStorage()) {
         await this.refreshCacheAsync();
       }
+      if (gen !== this.stateGeneration) return;
       const payload = this.readPayload();
+      this.assertPayloadWritable();
       const prevPluginFields = Object.hasOwn(payload, pluginId) ? payload[pluginId] : {};
       const next: StoredSecretsPayload = {
         ...payload,
@@ -347,6 +393,7 @@ export class PluginSecretStore {
       throw new Error('Use clearSecretAsync() when async safeStorage is active.');
     }
     const payload = this.readPayload();
+    this.assertPayloadWritable();
     const existing = Object.hasOwn(payload, pluginId) ? payload[pluginId] : undefined;
     if (!existing || !Object.hasOwn(existing, fieldKey)) return;
     const nextFields = { ...existing };
@@ -357,17 +404,22 @@ export class PluginSecretStore {
     } else {
       next[pluginId] = nextFields;
     }
+    this.stateGeneration += 1;
     this.persistPayloadSync(next);
   }
 
   async clearSecretAsync(pluginId: string, fieldKey: string): Promise<void> {
     assertValidPluginId(pluginId);
     assertValidFieldKey(fieldKey);
+    const gen = this.stateGeneration;
     return this.enqueueWrite(async () => {
+      if (gen !== this.stateGeneration) return;
       if (this.usesAsyncSafeStorage()) {
         await this.refreshCacheAsync();
       }
+      if (gen !== this.stateGeneration) return;
       const payload = this.readPayload();
+      this.assertPayloadWritable();
       const existing = Object.hasOwn(payload, pluginId) ? payload[pluginId] : undefined;
       if (!existing || !Object.hasOwn(existing, fieldKey)) return;
       const nextFields = { ...existing };
@@ -388,19 +440,25 @@ export class PluginSecretStore {
       throw new Error('Use clearPluginSecretsAsync() when async safeStorage is active.');
     }
     const payload = this.readPayload();
+    this.assertPayloadWritable();
     if (!Object.hasOwn(payload, pluginId)) return;
     const next = { ...payload };
     delete next[pluginId];
+    this.stateGeneration += 1;
     this.persistPayloadSync(next);
   }
 
   async clearPluginSecretsAsync(pluginId: string): Promise<void> {
     assertValidPluginId(pluginId);
+    const gen = this.stateGeneration;
     return this.enqueueWrite(async () => {
+      if (gen !== this.stateGeneration) return;
       if (this.usesAsyncSafeStorage()) {
         await this.refreshCacheAsync();
       }
+      if (gen !== this.stateGeneration) return;
       const payload = this.readPayload();
+      this.assertPayloadWritable();
       if (!Object.hasOwn(payload, pluginId)) return;
       const next = { ...payload };
       delete next[pluginId];
@@ -409,10 +467,12 @@ export class PluginSecretStore {
   }
 
   clearAll(): void {
+    this.stateGeneration += 1;
     if (fs.existsSync(this.encryptedFilePath)) {
       fs.unlinkSync(this.encryptedFilePath);
     }
     this.cachedPayload = {};
     this.cachedMtimeMs = null;
+    this.loadFailed = false;
   }
 }

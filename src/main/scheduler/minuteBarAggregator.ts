@@ -53,6 +53,23 @@ export class MinuteBarAggregator {
     this.pendingBars.clear();
   }
 
+  /** 权威分时补齐写库后清理已被覆盖的旧 pendingBars，防止下一拍快照用残缺旧分钟覆写权威 K 线 */
+  prunePendingBarsUpTo(symbol: string, maxMinuteIndex: number): void {
+    const pending = this.pendingBars.get(symbol);
+    if (pending && pending.minuteIndex <= maxMinuteIndex) {
+      this.pendingBars.delete(symbol);
+    }
+  }
+
+  /** 移除不再监控的标的残留 pendingBars（如盘中删除自选股后重加避免旧分钟串扰） */
+  prunePendingBarsOutside(allowedSymbols: ReadonlySet<string>): void {
+    for (const sym of this.pendingBars.keys()) {
+      if (!allowedSymbols.has(sym)) {
+        this.pendingBars.delete(sym);
+      }
+    }
+  }
+
   getPendingBar(symbol: string): PendingMinuteBar | undefined {
     return this.pendingBars.get(symbol);
   }
@@ -100,14 +117,19 @@ export class MinuteBarAggregator {
         }
       }
 
-      // 399006.SZ 禁止将与昨日基线不同口径的快照写入 intraday_bars（防止污染当日序列）
+      // 399006.SZ 禁止将跨口径快照写入 intraday_bars（同时校验已落盘今日口径与昨日基线口径，防止无昨日数据时盘中混源）
       if (symbol === '399006.SZ') {
+        const snapGroup = getCybScopeGroup(snap.source, this.customCybScopeGroup);
+        const todayGroup = getCybScopeGroup(
+          this.store.todayBars.get(symbol)?.[0]?.source,
+          this.customCybScopeGroup
+        );
         const prevGroup = getCybScopeGroup(
           this.store.prevBars.get(symbol)?.[0]?.source,
           this.customCybScopeGroup
         );
-        const snapGroup = getCybScopeGroup(snap.source, this.customCybScopeGroup);
-        if (prevGroup && snapGroup && prevGroup !== snapGroup) {
+        const anchorGroup = todayGroup ?? prevGroup;
+        if (anchorGroup && snapGroup && anchorGroup !== snapGroup) {
           continue;
         }
       }
@@ -118,6 +140,25 @@ export class MinuteBarAggregator {
 
       const { minuteIndex, elapsedSeconds } = resolvedMinute;
       const prevPending = this.pendingBars.get(symbol);
+
+      // 忽略跨分钟倒退的乱序旧快照（如主备切源或 CDN 节点 1–2 秒时钟抖动）
+      if (prevPending && minuteIndex < prevPending.minuteIndex) {
+        continue;
+      }
+
+      const existingTodayBars = this.store.todayBars.get(symbol) ?? [];
+      const latestPersisted =
+        existingTodayBars.length > 0 ? existingTodayBars[existingTodayBars.length - 1] : null;
+      if (latestPersisted && minuteIndex < latestPersisted.minuteIndex) {
+        continue;
+      }
+      if (latestPersisted && minuteIndex === latestPersisted.minuteIndex) {
+        // 已落盘的闭合分钟仅允许在 11:30/15:00 闭合终态且成交额非降时校准，防止滞后快照覆写权威分时
+        if (elapsedSeconds < 60 || snap.turnover < latestPersisted.cumTurnover) {
+          continue;
+        }
+      }
+
       if (prevPending && prevPending.minuteIndex < minuteIndex) {
         this.persistClosedPendingBar(symbol, prevPending, displayTradeDate);
       }
@@ -128,6 +169,7 @@ export class MinuteBarAggregator {
         cumVolume: snap.volumeShares,
         cumTurnover: snap.turnover,
         source: snap.source,
+        elapsedSeconds,
       };
       this.pendingBars.set(symbol, nextPending);
 
@@ -187,8 +229,15 @@ export class MinuteBarAggregator {
     this.store.todayBars.set(symbol, updated);
   }
 
-  flushAllPendingBars(displayTradeDate: string | null): void {
+  flushAllPendingBars(
+    displayTradeDate: string | null,
+    options?: { onlyClosed?: boolean }
+  ): void {
+    const onlyClosed = options?.onlyClosed === true;
     for (const [symbol, pending] of this.pendingBars) {
+      if (onlyClosed && (pending.elapsedSeconds ?? 0) < 60) {
+        continue;
+      }
       this.persistClosedPendingBar(symbol, pending, displayTradeDate);
     }
     this.pendingBars.clear();

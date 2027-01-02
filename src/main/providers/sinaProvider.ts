@@ -64,11 +64,13 @@ export function parseSinaSnapshotResponse(text: string): Map<string, QuoteSnapsh
     }
 
     const safePrevClose = Number.isFinite(prevClose) ? prevClose : 0;
-    const changeAmt = Math.round((price - safePrevClose) * 10_000) / 10_000;
-    const changePct =
-      safePrevClose > 0
-        ? Math.round(((price - safePrevClose) / safePrevClose) * 10_000) / 100
-        : 0;
+    const hasValidPrice = price > 0 && safePrevClose > 0;
+    const changeAmt = hasValidPrice
+      ? Math.round((price - safePrevClose) * 10_000) / 10_000
+      : 0;
+    const changePct = hasValidPrice
+      ? Math.round(((price - safePrevClose) / safePrevClose) * 10_000) / 100
+      : 0;
 
     const volumeShares =
       Number.isFinite(rawVolume) && rawVolume >= 0
@@ -125,17 +127,18 @@ export class SinaProvider implements MarketDataProvider {
       });
 
       const parsed = parseSinaSnapshotResponse(decodeGb18030(res.buffer));
-      if (parsed.size === 0) {
-        throw new ProviderRequestError({
-          provider: this.id,
-          message: 'Empty snapshot payload returned',
-          httpStatus: res.status,
-          retryable: true,
-        });
-      }
       for (const [sym, snap] of parsed) {
         merged.set(sym, snap);
       }
+    }
+
+    if (merged.size === 0 && chunks.length > 0) {
+      throw new ProviderRequestError({
+        provider: this.id,
+        message: 'Empty snapshot payload returned',
+        httpStatus: 200,
+        retryable: true,
+      });
     }
 
     return merged;

@@ -309,17 +309,18 @@ export class TencentProvider implements MarketDataProvider {
 
       const decoded = decodeGb18030(res.buffer);
       const parsed = parseTencentSnapshotResponse(decoded);
-      if (parsed.size === 0) {
-        throw new ProviderRequestError({
-          provider: this.id,
-          message: 'Empty snapshot payload returned',
-          httpStatus: res.status,
-          retryable: true,
-        });
-      }
       for (const [sym, snap] of parsed) {
         merged.set(sym, snap);
       }
+    }
+
+    if (merged.size === 0 && chunks.length > 0) {
+      throw new ProviderRequestError({
+        provider: this.id,
+        message: 'Empty snapshot payload returned',
+        httpStatus: 200,
+        retryable: true,
+      });
     }
 
     return merged;

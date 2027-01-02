@@ -19,9 +19,11 @@ import type {
 } from '../../shared/types';
 import type { CybScopeGroup } from '../../core/baselineEngine';
 import {
+  MAX_HTTP_RESPONSE_BYTES,
   chunkSymbols,
   normalizeDateStr,
   parseStrictFiniteNumber,
+  readResponseBufferWithLimit,
 } from './http';
 import { ProviderRequestError, type FetchLike, type MarketDataProvider } from './types';
 
@@ -183,10 +185,12 @@ export class CustomHttpProvider implements MarketDataProvider {
     try {
       const response = await this.fetchImpl(url, {
         method: 'GET',
+        redirect: 'error',
         headers,
         signal: controller.signal,
       });
-      const text = await response.text();
+      const buf = await readResponseBufferWithLimit(response, MAX_HTTP_RESPONSE_BYTES, this.id);
+      const text = buf.toString('utf8');
       const latencyMs = Math.round((performance.now() - startedAt) * 10) / 10;
 
       if (!response.ok) {
@@ -419,7 +423,7 @@ export class CustomHttpProvider implements MarketDataProvider {
           !Number.isFinite(turnover) ||
           turnover < 0 ||
           !Number.isInteger(timestampMs) ||
-          timestampMs <= 0 ||
+          timestampMs < 1e12 ||
           !tradeDate
         ) {
           continue;
@@ -599,10 +603,7 @@ export class CustomHttpProvider implements MarketDataProvider {
           }
         }
 
-        const minuteStr =
-          typeof rawBar.minuteStr === 'string' && rawBar.minuteStr.trim()
-            ? rawBar.minuteStr.trim()
-            : minuteIndexToLabel(minuteIndex);
+        const minuteStr = minuteIndexToLabel(minuteIndex);
 
         barsByIndex.set(minuteIndex, {
           minuteIndex,
@@ -657,7 +658,18 @@ export class CustomHttpProvider implements MarketDataProvider {
       });
     }
 
-    return [...byDate.values()].sort((a, b) => b.tradeDate.localeCompare(a.tradeDate));
+    const bounded = [...byDate.values()]
+      .sort((a, b) => b.tradeDate.localeCompare(a.tradeDate))
+      .slice(0, safeDays);
+    if (bounded.length === 0) {
+      throw new ProviderRequestError({
+        provider: this.id,
+        message: `自定义数据源分时响应为空 (${parsedCode.symbol})`,
+        httpStatus: 200,
+        retryable: true,
+      });
+    }
+    return bounded;
   }
 
   async fetchTradingDays(startDate?: string, endDate?: string): Promise<TradingDayRow[]> {
@@ -761,13 +773,10 @@ export class CustomHttpProvider implements MarketDataProvider {
       const name = typeof rawItem.name === 'string' ? rawItem.name.trim() : '';
       if (!name) continue;
 
-      const rawType = typeof rawItem.assetType === 'string' ? rawItem.assetType.trim().toUpperCase() : '';
+      // 强制通过标准沪深支持代码分类，防止自定义源借 assetType 放行 B 股、可转债或逆回购
       const inferredType = classifySupportedSymbol(parsedCode.symbol);
-      const assetType: TickerSearchResult['assetType'] | null =
-        rawType === 'STOCK' || rawType === 'INDEX' || rawType === 'FUND'
-          ? rawType
-          : inferredType;
-      if (!assetType) continue;
+      if (!inferredType) continue;
+      const assetType: TickerSearchResult['assetType'] = inferredType;
 
       if (rawItem.exchange !== undefined && rawItem.exchange !== null) {
         if (rawItem.exchange !== parsedCode.exchange) continue;

@@ -370,4 +370,40 @@ describe('SecretStore', () => {
 
     expect(deprecatedSyncSpy).not.toHaveBeenCalled();
   });
+
+  it('prevents cleared API key from resurrecting when clearStoredApiKey runs mid-encrypt', async () => {
+    const dir = createTempDir();
+    const encPath = path.join(dir, 'hithink-key.enc');
+    let releaseEncrypt!: () => void;
+    const asyncAdapter: SafeStorageAdapter = {
+      isAsyncEncryptionAvailable: async () => true,
+      encryptStringAsync: async (plain) => {
+        await new Promise<void>((r) => {
+          releaseEncrypt = r;
+        });
+        return Buffer.from(`ASYNC:${plain}`, 'utf8');
+      },
+      decryptStringAsync: async (buf) => ({
+        result: buf.toString('utf8').replace(/^ASYNC:/, ''),
+        shouldReEncrypt: false,
+      }),
+    };
+
+    const store = new SecretStore({
+      encryptedFilePath: encPath,
+      safeStorage: asyncAdapter,
+      env: {},
+      credentialsEnvPath: path.join(dir, 'missing.env'),
+    });
+    await store.initialize();
+
+    const savePromise = store.setStoredApiKeyAsync('SHOULD_NOT_RESURRECT');
+    await new Promise((r) => setTimeout(r, 15));
+    store.clearStoredApiKey();
+    releaseEncrypt();
+    await savePromise;
+
+    expect(store.getApiKey()).toBeNull();
+    expect(fs.existsSync(encPath)).toBe(false);
+  });
 });

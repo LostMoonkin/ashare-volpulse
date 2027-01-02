@@ -204,4 +204,92 @@ describe('MinuteBarAggregator (standalone)', () => {
     expect(store.latestSnapshots.get('399006.SZ')?.source).toBe('eastmoney');
     expect(store.todayBars.get('399006.SZ')).toBeUndefined();
   });
+
+  it('prunes overridden pendingBars after backfill, rejects out-of-order snapshots, blocks empty-prevBars 399006.SZ cross-source writes, and skips unclosed bars on onlyClosed flush', () => {
+    const store = createSchedulerMarketStore();
+    const persistedBars: IntradayBarRow[] = [];
+    const aggregator = new MinuteBarAggregator({
+      store,
+      persistence: {
+        upsertIntradayBars: (bars) => persistedBars.push(...bars),
+        upsertAuctionSnapshot: vi.fn(),
+      },
+    });
+    const tradeDate = '2026-11-27';
+
+    // 1. 10:15:10 记录残缺 pendingBars[45]（elapsedSeconds=10），随后补齐权威 0..46 后裁剪 pendingBars
+    aggregator.ingestSnapshots({
+      snapshots: new Map([
+        ['000001.SH', makeQuote({ symbol: '000001.SH', tradeDate, hh: 10, mm: 15, ss: 10, turnover: 100e9 })],
+      ]),
+      displayTradeDate: tradeDate,
+      nowMs: shanghaiToTimestampMs(tradeDate, 10, 15, 10),
+      phase: 'MORNING_SESSION',
+    });
+    expect(aggregator.getPendingBar('000001.SH')?.minuteIndex).toBe(45);
+    store.todayBars.set('000001.SH', [
+      {
+        symbol: '000001.SH',
+        tradeDate,
+        minuteIndex: 45,
+        minuteStr: '10:15',
+        price: 3510,
+        cumVolume: 2_000_000,
+        cumTurnover: 150e9,
+        barTurnover: 5e9,
+        source: 'tencent',
+      },
+    ]);
+    aggregator.prunePendingBarsUpTo('000001.SH', 45);
+    expect(aggregator.getPendingBar('000001.SH')).toBeUndefined();
+
+    // 2. 收到 10:16:10 快照不应把旧残缺 45 覆写回数据库，且随后收到倒退乱序 10:15:55 快照应被忽略
+    aggregator.ingestSnapshots({
+      snapshots: new Map([
+        ['000001.SH', makeQuote({ symbol: '000001.SH', tradeDate, hh: 10, mm: 16, ss: 10, turnover: 155e9 })],
+      ]),
+      displayTradeDate: tradeDate,
+      nowMs: shanghaiToTimestampMs(tradeDate, 10, 16, 10),
+      phase: 'MORNING_SESSION',
+    });
+    aggregator.ingestSnapshots({
+      snapshots: new Map([
+        ['000001.SH', makeQuote({ symbol: '000001.SH', tradeDate, hh: 10, mm: 15, ss: 55, turnover: 149e9 })],
+      ]),
+      displayTradeDate: tradeDate,
+      nowMs: shanghaiToTimestampMs(tradeDate, 10, 16, 12),
+      phase: 'MORNING_SESSION',
+    });
+    expect(persistedBars).toHaveLength(0);
+    expect(aggregator.getPendingBar('000001.SH')?.minuteIndex).toBe(46);
+
+    // 3. stop() 使用 onlyClosed: true 不落盘仅走 10 秒的未闭合分钟
+    aggregator.flushAllPendingBars(tradeDate, { onlyClosed: true });
+    expect(persistedBars).toHaveLength(0);
+    expect(aggregator.getPendingBar('000001.SH')).toBeUndefined();
+
+    // 4. prevBars 为空但 todayBars 已有 tencent 口径时，拦截 399006.SZ 的 eastmoney 跨口径快照落盘
+    store.todayBars.set('399006.SZ', [
+      {
+        symbol: '399006.SZ',
+        tradeDate,
+        minuteIndex: 0,
+        minuteStr: '09:30',
+        price: 2200,
+        cumVolume: 1000,
+        cumTurnover: 10e9,
+        barTurnover: 10e9,
+        source: 'tencent',
+      },
+    ]);
+    aggregator.ingestSnapshots({
+      snapshots: new Map([
+        ['399006.SZ', makeQuote({ symbol: '399006.SZ', tradeDate, hh: 15, mm: 0, ss: 10, turnover: 400e9, source: 'eastmoney' })],
+      ]),
+      displayTradeDate: tradeDate,
+      nowMs: shanghaiToTimestampMs(tradeDate, 15, 0, 10),
+      phase: 'AFTERNOON_SESSION',
+    });
+    expect(persistedBars.some((b) => b.symbol === '399006.SZ')).toBe(false);
+  });
 });

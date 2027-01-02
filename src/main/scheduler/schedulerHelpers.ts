@@ -55,6 +55,8 @@ export interface PendingMinuteBar {
   cumVolume: number;
   cumTurnover: number;
   source: ProviderId;
+  /** 最近一条并入该分钟的快照秒数（用于 stop() 拒绝落盘未闭合半成品分钟） */
+  elapsedSeconds?: number;
 }
 
 /** 调度器各子模块共享的内存行情状态容器 */
@@ -205,9 +207,22 @@ export function computeNextWakeDelayMs(params: NextWakeDelayParams): number {
     return 1_000;
   }
 
-  // 工作日开盘窗内待确认今日是否开市（无 Key 降级场景）：30s 轻量检查
+  // 工作日待确认今日是否开市（无 Key 降级场景）：
+  // - 09:15–15:10 开盘复探窗内保持 30s 轻量检查
+  // - 00:00–09:15 尚未进入复探窗，按 5 分钟低频时钟睡至 09:15:00，避免整夜每 30 秒空转
   if (params.needsCalendarTodayReprobe) {
-    return NON_TRADING_WAKE_INTERVAL_MS;
+    const { secondsOfDay } = getShanghaiParts(nowMs);
+    if (secondsOfDay >= SEC_09_15 && secondsOfDay <= SEC_15_10) {
+      return NON_TRADING_WAKE_INTERVAL_MS;
+    }
+    if (secondsOfDay < SEC_09_15) {
+      const openAuctionMs = shanghaiToTimestampMs(todayStr, 9, 15, 0);
+      const remaining = openAuctionMs - nowMs;
+      if (remaining > 0) {
+        return Math.max(1_000, Math.min(IDLE_RECHECK_INTERVAL_MS, remaining));
+      }
+      return 1_000;
+    }
   }
 
   // 收盘集合竞价结算过渡窗（15:00:01–15:02:00）：

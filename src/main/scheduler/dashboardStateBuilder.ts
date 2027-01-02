@@ -77,7 +77,8 @@ export interface DashboardStateBuilderOptions {
   store: SchedulerMarketStore;
   getPredictionProfile: (
     symbol: string,
-    displayTradeDate: string | null
+    displayTradeDate: string | null,
+    requiredCybScopeGroup?: CybScopeGroup | null
   ) => IntradayPredictionProfile | null;
   getMultiDayBaseline?: (
     symbol: string,
@@ -874,7 +875,11 @@ export class DashboardStateBuilder {
             elapsedSeconds: evalElapsedSec,
             prevFullDayTurnover,
             prevAuctionTurnover: prevAuction,
-            predictionProfile: this.getPredictionProfile(symbol, ctx.displayTradeDate),
+            predictionProfile: this.getPredictionProfile(
+              symbol,
+              ctx.displayTradeDate,
+              activeCybScope.group
+            ),
             config: {
               ...this.energyConfig,
               slopeWindow: alertCfg.slopeWindow,
