@@ -755,4 +755,63 @@ export default {
     expect(uncaught).toHaveLength(0);
     expect(stateChangeCallsAfterDispose).toBe(0);
   });
+
+  it('rejects undeclared fieldKey in savePluginSecret and accepts declared secret fields', async () => {
+    const root = makeTempDir('volpulse-plugin-secret-schema-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+    hostsToDispose.push(host);
+
+    const pluginFile = path.join(root, 'secret-schema-plugin.js');
+    fs.writeFileSync(
+      pluginFile,
+      `
+export default {
+  apiVersion: 1,
+  id: 'test.secret-schema',
+  name: '密钥声明校验插件',
+  version: '1.0.0',
+  description: '验证仅允许写入 manifest 声明的 secret 字段',
+  configSchema: {
+    global: [
+      { key: 'webhookUrl', label: 'Webhook', type: 'secret', default: '' },
+      { key: 'label', label: '标签', type: 'string', default: 'ok' }
+    ]
+  },
+  evaluate() { return {}; }
+};
+`,
+      'utf8'
+    );
+
+    const commit = await host.commitImport(host.previewImportFile(pluginFile).previewToken);
+    expect(commit.ok).toBe(true);
+
+    // 1. 拒绝未声明字段与非 secret 普通字段
+    await expect(host.savePluginSecret('test.secret-schema', 'undeclaredKey', 'val')).rejects.toThrow(
+      /未声明/
+    );
+    await expect(host.savePluginSecret('test.secret-schema', 'label', 'val')).rejects.toThrow(
+      /未声明/
+    );
+    expect(secretStore.getSecretCount('test.secret-schema')).toBe(0);
+
+    // 2. 允许写入已声明的 secret 字段
+    await host.savePluginSecret('test.secret-schema', 'webhookUrl', 'https://hook.example/ok');
+    expect(secretStore.getPluginSecrets('test.secret-schema', ['webhookUrl'])).toEqual({
+      webhookUrl: 'https://hook.example/ok',
+    });
+  });
 });

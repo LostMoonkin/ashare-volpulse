@@ -1005,4 +1005,72 @@ describe('AppDatabase', () => {
     expect(db.getIntradayBars('000001.SH', makeDate(6))).toHaveLength(1);
     db.close();
   });
+
+  it('prunes when 0 < trading_days < keepDays and latestCalendarDay equals asOfDate (upgraded zero-config user)', () => {
+    const db = new AppDatabase(':memory:');
+    // 模拟升级自旧版的零配置老用户：本地已录制 10 天分时，但公开分时仅向 trading_days 写入了最近 5 天（覆盖至 asOfDate）
+    for (let i = 0; i < 10; i++) {
+      db.upsertIntradayBars([
+        {
+          symbol: '000001.SH',
+          tradeDate: makeDate(i),
+          minuteIndex: 0,
+          minuteStr: '09:30',
+          price: 3300,
+          cumVolume: 1000,
+          cumTurnover: 1e9,
+          barTurnover: 1e9,
+          source: 'tencent',
+        },
+      ]);
+    }
+    db.upsertTradingDays([
+      { date: makeDate(5), isOpen: true },
+      { date: makeDate(6), isOpen: true },
+      { date: makeDate(7), isOpen: true },
+      { date: makeDate(8), isOpen: true },
+      { date: makeDate(9), isOpen: true },
+    ]);
+
+    // keepDays = 7 > trading_days(5)，但已录制 10 天 >= 7，必须正确清理最早 3 天（0..2），保留 3..9
+    const res = db.pruneOlderThanTradingDays(7, makeDate(9));
+    expect(res.pruned).toBe(true);
+    expect(res.cutoffDate).toBe(makeDate(3));
+    expect(res.deleted.intradayBars).toBe(3);
+    expect(db.getIntradayBars('000001.SH', makeDate(2))).toHaveLength(0);
+    expect(db.getIntradayBars('000001.SH', makeDate(3))).toHaveLength(1);
+    expect(db.getRetentionStats().distinctBarDatesCount).toBe(7);
+
+    // 另一种部分重叠场景：trading_days 仅含 3 个较旧日（D5..D7），录制含 D3..D8（6 天），keepDays=5 应清理 D3
+    const db2 = new AppDatabase(':memory:');
+    for (let i = 3; i <= 8; i++) {
+      db2.upsertIntradayBars([
+        {
+          symbol: '000001.SH',
+          tradeDate: makeDate(i),
+          minuteIndex: 0,
+          minuteStr: '09:30',
+          price: 3300,
+          cumVolume: 1000,
+          cumTurnover: 1e9,
+          barTurnover: 1e9,
+          source: 'tencent',
+        },
+      ]);
+    }
+    db2.upsertTradingDays([
+      { date: makeDate(5), isOpen: true },
+      { date: makeDate(6), isOpen: true },
+      { date: makeDate(7), isOpen: true },
+    ]);
+    const res2 = db2.pruneOlderThanTradingDays(5, makeDate(8));
+    expect(res2.pruned).toBe(true);
+    expect(res2.cutoffDate).toBe(makeDate(4));
+    expect(res2.deleted.intradayBars).toBe(1);
+    expect(db2.getIntradayBars('000001.SH', makeDate(3))).toHaveLength(0);
+    expect(db2.getIntradayBars('000001.SH', makeDate(4))).toHaveLength(1);
+
+    db.close();
+    db2.close();
+  });
 });

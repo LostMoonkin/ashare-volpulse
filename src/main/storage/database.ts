@@ -1089,6 +1089,19 @@ export class AppDatabase {
       } else {
         effectiveOpenDays = recentCalendarDays;
       }
+
+      // 升级零配置老用户或日历行数不足（0 < trading_days < keepDays）时：
+      // 仅当本地 intraday_bars 实际已录制满 keepDays 个交易日，才合并计算 cutoffDate，
+      // 既修复留存清理停摆，又严格保护历史不足 keepDays 时的零误删语义
+      if (effectiveOpenDays.length < keepDays) {
+        const recordedDates = this.getRecordedBarDatesUpTo(asOfDate);
+        if (recordedDates.length >= keepDays) {
+          const merged = [...new Set([...recentCalendarDays, ...recordedDates])].sort((a, b) =>
+            b.localeCompare(a)
+          );
+          effectiveOpenDays = merged.slice(0, keepDays);
+        }
+      }
     }
 
     if (effectiveOpenDays.length < keepDays) {

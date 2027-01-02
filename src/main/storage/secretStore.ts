@@ -122,6 +122,7 @@ export class SecretStore {
   private cachedEncryptedFileMtimeMs: number | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
   private stateGeneration = 0;
+  private commitGeneration = 0;
 
   constructor(options: SecretStoreOptions) {
     this.encryptedFilePath = options.encryptedFilePath;
@@ -188,9 +189,10 @@ export class SecretStore {
   }
 
   private async refreshSafeStorageCacheAsync(): Promise<void> {
-    const gen = this.stateGeneration;
+    const stateGen = this.stateGeneration;
+    const commitGen = this.commitGeneration;
     const available = await this.checkAsyncEncryptionAvailable();
-    if (gen !== this.stateGeneration) return;
+    if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
     if (!available || !fs.existsSync(this.encryptedFilePath)) {
       this.cachedSafeStorageKey = null;
       this.cachedEncryptedFileMtimeMs = null;
@@ -211,7 +213,7 @@ export class SecretStore {
       }
 
       const decryptedObj = await this.safeStorage?.decryptStringAsync?.(encrypted);
-      if (gen !== this.stateGeneration) return;
+      if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
       const decrypted = decryptedObj?.result.trim() ?? '';
       this.cachedSafeStorageKey = decrypted || null;
       this.cachedEncryptedFileMtimeMs = stat.mtimeMs;
@@ -223,7 +225,7 @@ export class SecretStore {
       ) {
         try {
           const reEncrypted = await this.safeStorage.encryptStringAsync(decrypted);
-          if (gen !== this.stateGeneration) return;
+          if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
           this.writeEncryptedAtomically(reEncrypted);
           this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
         } catch {
@@ -231,7 +233,7 @@ export class SecretStore {
         }
       }
     } catch {
-      if (gen !== this.stateGeneration) return;
+      if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
       // 解密失败时静默降级至后续来源，且绝不泄露原始凭据内容
       this.cachedSafeStorageKey = null;
       this.cachedEncryptedFileMtimeMs = null;
@@ -354,6 +356,7 @@ export class SecretStore {
     }
     const encrypted = this.safeStorage.encryptString(trimmed);
     this.stateGeneration += 1;
+    this.commitGeneration += 1;
     this.writeEncryptedAtomically(encrypted);
   }
 
@@ -383,6 +386,7 @@ export class SecretStore {
       if (writeGen !== this.stateGeneration) return;
       this.writeEncryptedAtomically(encrypted);
       this.cachedSafeStorageKey = trimmed;
+      this.commitGeneration += 1;
       try {
         this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
       } catch {
@@ -396,6 +400,7 @@ export class SecretStore {
    */
   clearStoredApiKey(): void {
     this.stateGeneration += 1;
+    this.commitGeneration += 1;
     if (fs.existsSync(this.encryptedFilePath)) {
       fs.unlinkSync(this.encryptedFilePath);
     }

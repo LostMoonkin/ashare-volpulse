@@ -229,4 +229,102 @@ describe('SnapshotFailoverManager (standalone)', () => {
     expect(manager.getActiveProviderId()).toBe('tencent');
     expect(manager.getEffectiveIntervalSec()).toBe(5);
   });
+
+  it('drops stale in-flight failures from superseded providers via providerGeneration (updateProviders & recoverFromClearedHithinkKey)', async () => {
+    let customStartedResolve!: () => void;
+    const customStarted = new Promise<void>((r) => {
+      customStartedResolve = r;
+    });
+    let rejectCustom!: (err: Error) => void;
+    const custom = createStubProvider('custom', {
+      fetchBatchSnapshots: vi.fn(
+        () =>
+          new Promise<Map<string, QuoteSnapshot>>((_, reject) => {
+            rejectCustom = reject;
+            customStartedResolve();
+          })
+      ),
+    });
+    const tencent = createStubProvider('tencent');
+    const sina = createStubProvider('sina');
+
+    let hithinkConfigured = true;
+    let hithinkStartedResolve!: () => void;
+    const hithinkStarted = new Promise<void>((r) => {
+      hithinkStartedResolve = r;
+    });
+    let rejectHithink!: (err: Error) => void;
+    const hithink = {
+      id: 'hithink' as const,
+      isConfigured: () => hithinkConfigured,
+      fetchBatchSnapshots: vi.fn(
+        () =>
+          new Promise<Map<string, QuoteSnapshot>>((_, reject) => {
+            rejectHithink = reject;
+            hithinkStartedResolve();
+          })
+      ),
+      healthCheck: vi.fn(async () => ({ provider: 'hithink' as const, ok: true, latencyMs: 10, error: null })),
+    };
+
+    const manager = new SnapshotFailoverManager({
+      primarySnapshotProvider: custom,
+      secondarySnapshotProvider: tencent,
+      hithinkProvider: hithink,
+      configuredIntervalSec: 3,
+    });
+
+    const names = new Map([['000001.SH', '上证指数']]);
+    // 1. custom 发起快照请求并挂起；期间 updateProviders 切回 tencent 为主源
+    const inFlightCustom = manager.pollSnapshots({
+      symbols: ['000001.SH'],
+      nameLookup: names,
+      nowMs: 10_000,
+    });
+    await customStarted;
+    manager.updateProviders(
+      { primarySnapshotProvider: tencent, secondarySnapshotProvider: sina },
+      10_500
+    );
+
+    // 旧 custom 401 晚到失败：因 providerGeneration 已递增，绝不得记到新主源 tencent 身上
+    rejectCustom(
+      new ProviderRequestError({
+        provider: 'custom',
+        message: '401 Unauthorized',
+        httpStatus: 401,
+        retryable: false,
+      })
+    );
+    expect(await inFlightCustom).toBeNull();
+    expect(manager.getActiveProviderId()).toBe('tencent');
+    expect(manager.getStatus().consecutiveFailures).toBe(0);
+
+    // 2. 切入 hithink 兜底并发起挂起请求；期间清空 Key 触发 recoverFromClearedHithinkKey
+    manager.recordFailure(
+      new ProviderRequestError({ provider: 'tencent', message: '429', rateLimited: true }),
+      11_000
+    );
+    manager.recordFailure(
+      new ProviderRequestError({ provider: 'sina', message: '429', rateLimited: true }),
+      12_000
+    );
+    expect(manager.getActiveProviderId()).toBe('hithink');
+
+    const inFlightHithink = manager.pollSnapshots({
+      symbols: ['000001.SH'],
+      nameLookup: names,
+      nowMs: 13_000,
+    });
+    await hithinkStarted;
+    hithinkConfigured = false;
+    expect(manager.recoverFromClearedHithinkKey(13_500)).toBe(true);
+
+    rejectHithink(
+      new ProviderRequestError({ provider: 'hithink', message: '401', httpStatus: 401, retryable: false })
+    );
+    expect(await inFlightHithink).toBeNull();
+    expect(manager.getActiveProviderId()).toBe('tencent');
+    expect(manager.getStatus().consecutiveFailures).toBe(0);
+  });
 });

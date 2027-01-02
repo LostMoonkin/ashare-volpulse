@@ -28,6 +28,7 @@ export class CustomProviderTokenStore {
   private cachedEncryptedFileMtimeMs: number | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
   private stateGeneration = 0;
+  private commitGeneration = 0;
 
   constructor(options: CustomProviderTokenStoreOptions) {
     this.encryptedFilePath = options.encryptedFilePath;
@@ -89,9 +90,10 @@ export class CustomProviderTokenStore {
   }
 
   private async refreshCacheAsync(): Promise<void> {
-    const gen = this.stateGeneration;
+    const stateGen = this.stateGeneration;
+    const commitGen = this.commitGeneration;
     const available = await this.checkAsyncEncryptionAvailable();
-    if (gen !== this.stateGeneration) return;
+    if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
     if (!available || !fs.existsSync(this.encryptedFilePath)) {
       this.cachedToken = null;
       this.cachedEncryptedFileMtimeMs = null;
@@ -112,7 +114,7 @@ export class CustomProviderTokenStore {
       }
 
       const decryptedObj = await this.safeStorage?.decryptStringAsync?.(encrypted);
-      if (gen !== this.stateGeneration) return;
+      if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
       const decrypted = decryptedObj?.result.trim() ?? '';
       this.cachedToken = decrypted || null;
       this.cachedEncryptedFileMtimeMs = stat.mtimeMs;
@@ -124,7 +126,7 @@ export class CustomProviderTokenStore {
       ) {
         try {
           const reEncrypted = await this.safeStorage.encryptStringAsync(decrypted);
-          if (gen !== this.stateGeneration) return;
+          if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
           this.writeEncryptedAtomically(reEncrypted);
           this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
         } catch {
@@ -132,7 +134,7 @@ export class CustomProviderTokenStore {
         }
       }
     } catch {
-      if (gen !== this.stateGeneration) return;
+      if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
       this.cachedToken = null;
       this.cachedEncryptedFileMtimeMs = null;
     }
@@ -200,6 +202,7 @@ export class CustomProviderTokenStore {
     }
     const encrypted = this.safeStorage.encryptString(trimmed);
     this.stateGeneration += 1;
+    this.commitGeneration += 1;
     this.writeEncryptedAtomically(encrypted);
   }
 
@@ -225,6 +228,7 @@ export class CustomProviderTokenStore {
       if (writeGen !== this.stateGeneration) return;
       this.writeEncryptedAtomically(encrypted);
       this.cachedToken = trimmed;
+      this.commitGeneration += 1;
       try {
         this.cachedEncryptedFileMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
       } catch {
@@ -235,6 +239,7 @@ export class CustomProviderTokenStore {
 
   clearToken(): void {
     this.stateGeneration += 1;
+    this.commitGeneration += 1;
     if (fs.existsSync(this.encryptedFilePath)) {
       fs.unlinkSync(this.encryptedFilePath);
     }

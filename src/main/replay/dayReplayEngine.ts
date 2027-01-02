@@ -487,7 +487,24 @@ export class DayReplayEngine {
       this.prevSeriesIncompleteBySymbol.set(sym, false);
     }
 
-    this.predictionProfiles.set(sym, loadSymbolPredictionProfile(this.db, sym, this.tradeDate));
+    const cybScope =
+      sym === '399006.SZ'
+        ? resolveActiveCybScopeGroup({
+            symbol: sym,
+            todayBars,
+            liveSnap: null,
+            customCybScopeGroup: this.customCybScopeGroup,
+          })
+        : { group: null, conflict: false };
+    this.predictionProfiles.set(
+      sym,
+      cybScope.conflict
+        ? null
+        : loadSymbolPredictionProfile(this.db, sym, this.tradeDate, {
+            requiredCybScopeGroup: cybScope.group,
+            customCybScopeGroup: this.customCybScopeGroup,
+          })
+    );
   }
 
   stop(): void {

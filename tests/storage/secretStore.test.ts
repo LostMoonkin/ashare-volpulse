@@ -406,4 +406,58 @@ describe('SecretStore', () => {
     expect(store.getApiKey()).toBeNull();
     expect(fs.existsSync(encPath)).toBe(false);
   });
+
+  it('prevents stale getStatusAsync decrypt/re-encrypt from overwriting concurrent setStoredApiKeyAsync', async () => {
+    const dir = createTempDir();
+    const encPath = path.join(dir, 'hithink-key.enc');
+    fs.writeFileSync(encPath, Buffer.from('ASYNC:OLD_KEY', 'utf8'));
+
+    let releaseEncryptNew!: () => void;
+    let releaseSlowDecryptOld!: () => void;
+    const asyncAdapter: SafeStorageAdapter = {
+      isAsyncEncryptionAvailable: async () => true,
+      encryptStringAsync: async (plain) => {
+        if (plain === 'NEW_KEY') {
+          await new Promise<void>((r) => {
+            releaseEncryptNew = r;
+          });
+        }
+        return Buffer.from(`ASYNC:${plain}`, 'utf8');
+      },
+      decryptStringAsync: async (buf) => {
+        const text = buf.toString('utf8').replace(/^ASYNC:/, '');
+        if (text === 'OLD_KEY') {
+          await new Promise<void>((r) => {
+            releaseSlowDecryptOld = r;
+          });
+          return { result: text, shouldReEncrypt: true };
+        }
+        return { result: text, shouldReEncrypt: false };
+      },
+    };
+
+    const store = new SecretStore({
+      encryptedFilePath: encPath,
+      safeStorage: asyncAdapter,
+      env: {},
+      credentialsEnvPath: path.join(dir, 'missing.env'),
+    });
+
+    // setStoredApiKeyAsync('NEW_KEY') 先提升 stateGeneration 并挂起在 encryptStringAsync
+    const savePromise = store.setStoredApiKeyAsync('NEW_KEY');
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 并发调用 getStatusAsync()：读取磁盘上的 OLD_KEY 并挂起在 decryptStringAsync
+    const statusPromise = store.getStatusAsync();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // NEW_KEY 先落盘完成，随后滞后的 OLD_KEY 解密返回（且带 shouldReEncrypt: true）
+    releaseEncryptNew();
+    await savePromise;
+    releaseSlowDecryptOld();
+    await statusPromise;
+
+    expect(store.getApiKey()).toBe('NEW_KEY');
+    expect(fs.readFileSync(encPath, 'utf8')).toBe('ASYNC:NEW_KEY');
+  });
 });

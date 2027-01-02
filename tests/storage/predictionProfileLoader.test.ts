@@ -26,7 +26,8 @@ function seedSymbolDay(
   symbol: string,
   tradeDate: string,
   m0Share: number,
-  fullDay: number
+  fullDay: number,
+  source = 'tencent'
 ): void {
   const m0 = fullDay * m0Share;
   const step = (fullDay - m0) / 239;
@@ -42,7 +43,7 @@ function seedSymbolDay(
       cumVolume: 1_000_000,
       cumTurnover: cum,
       barTurnover: m === 0 ? m0 : step,
-      source: 'tencent',
+      source,
     });
   }
   db.upsertIntradayBars(bars);
@@ -133,5 +134,41 @@ describe('predictionProfileLoader', () => {
     expect(totalProfile).not.toBeNull();
     expect(totalProfile!.sampleDays).toBe(2);
     expect(totalProfile!.avgFullDayTurnover).toBeCloseTo(15_000, 6);
+  });
+
+  it('filters 399006.SZ prediction profile history by requiredCybScopeGroup and customCybScopeGroup', () => {
+    const db = createMemoryDb();
+    // 腾讯（tx_sina）2 天、东财（em_hithink）1 天、自定义（custom）1 天
+    seedSymbolDay(db, '399006.SZ', '2026-11-18', 0.05, 1000, 'tencent');
+    seedSymbolDay(db, '399006.SZ', '2026-11-19', 0.05, 1200, 'sina');
+    seedSymbolDay(db, '399006.SZ', '2026-11-20', 0.05, 9000, 'eastmoney');
+    seedSymbolDay(db, '399006.SZ', '2026-11-23', 0.05, 3000, 'custom');
+
+    // 1. 要求 tx_sina 口径（custom 默认独立口径组）：仅采信 11-18 与 11-19，剔除 eastmoney(9000) 与 custom(3000)
+    const txProfile = loadSymbolPredictionProfile(db, '399006.SZ', '2026-11-25', {
+      requiredCybScopeGroup: 'tx_sina',
+      customCybScopeGroup: 'custom',
+    });
+    expect(txProfile).not.toBeNull();
+    expect(txProfile!.sampleDays).toBe(2);
+    expect(txProfile!.avgFullDayTurnover).toBeCloseTo(1100, 6);
+
+    // 2. 将 custom 显式映射至 tx_sina：此时 11-18、11-19、11-23 三天全部纳入，仍剔除 eastmoney(9000)
+    const mappedProfile = loadSymbolPredictionProfile(db, '399006.SZ', '2026-11-25', {
+      requiredCybScopeGroup: 'tx_sina',
+      customCybScopeGroup: 'tx_sina',
+    });
+    expect(mappedProfile).not.toBeNull();
+    expect(mappedProfile!.sampleDays).toBe(3);
+    expect(mappedProfile!.avgFullDayTurnover).toBeCloseTo((1000 + 1200 + 3000) / 3, 6);
+
+    // 3. 要求 em_hithink 口径：仅采信 eastmoney(9000)
+    const emProfile = loadSymbolPredictionProfile(db, '399006.SZ', '2026-11-25', {
+      requiredCybScopeGroup: 'em_hithink',
+      customCybScopeGroup: 'custom',
+    });
+    expect(emProfile).not.toBeNull();
+    expect(emProfile!.sampleDays).toBe(1);
+    expect(emProfile!.avgFullDayTurnover).toBeCloseTo(9000, 6);
   });
 });

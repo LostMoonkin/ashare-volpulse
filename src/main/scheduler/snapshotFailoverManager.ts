@@ -118,6 +118,7 @@ export class SnapshotFailoverManager {
     if (this.activeSnapshotProvider !== 'hithink' || this.hithink.isConfigured()) {
       return false;
     }
+    this.providerGeneration += 1;
     this.activeSnapshotProvider = this.primarySnapshot.id;
     this.consecutiveFailures = 0;
     this.effectiveIntervalSec = this.configuredIntervalSec;

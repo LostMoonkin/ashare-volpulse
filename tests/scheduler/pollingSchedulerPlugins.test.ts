@@ -259,6 +259,86 @@ export default {
       host.getLogs('test.live-sched').some((l) => l.message.includes('触发 60 秒窗口限流上限'))
     ).toBe(true);
 
+    // P2-8 回归：在途插件评估尚未返回时若全部插件被停用（或发生跨日重置），晚到结果必须被 pluginContextGeneration 丢弃，绝不覆写清空后的叠加层/胶囊
+    let releaseStaleEval!: () => void;
+    let staleEvalStartedResolve!: () => void;
+    const staleEvalStarted = new Promise<void>((r) => {
+      staleEvalStartedResolve = r;
+    });
+    vi.spyOn(host, 'evaluateLiveFrame').mockImplementationOnce(async () => {
+      staleEvalStartedResolve();
+      await new Promise<void>((r) => {
+        releaseStaleEval = r;
+      });
+      return {
+        timedOut: false,
+        stale: false,
+        warnings: [],
+        signals: [
+          {
+            pluginId: 'test.live-sched',
+            pluginName: '实盘调度测试插件',
+            symbol: '600519.SH',
+            signalKey: 'STALE_GHOST_SIGNAL',
+            tone: 'up',
+            tag: '幽灵信号',
+            message: '停用后晚到的信号不得触发',
+            cooldownMinutes: 0,
+            oncePerDay: false,
+            chartMarker: null,
+          },
+        ],
+        overlaysBySymbol: {
+          '600519.SH': {
+            lines: [
+              {
+                pluginId: 'test.live-sched',
+                pluginName: '实盘调度测试插件',
+                id: 'stale-line',
+                seriesKey: 'plugin:test.live-sched:stale-line',
+                name: '过期线',
+                axis: 'price',
+                color: '#ff0000',
+                width: 1.5,
+                style: 'solid',
+                data: new Array(241).fill(null),
+                repaintable: false,
+              },
+            ],
+            priceLines: [],
+            markers: [],
+          },
+        },
+        badgesBySymbol: {
+          '600519.SH': [
+            {
+              pluginId: 'test.live-sched',
+              pluginName: '实盘调度测试插件',
+              text: '幽灵徽章',
+              tone: 'up',
+              tooltip: null,
+            },
+          ],
+        },
+      };
+    });
+
+    await scheduler.tickOnce();
+    await staleEvalStarted;
+
+    // 停用全部插件并同步触发新一轮 tick（清空叠加层/胶囊并递增 pluginContextGeneration）
+    await host.setPluginEnabled('test.live-sched', false);
+    await scheduler.tickOnce();
+    const alertsCountBeforeRelease = alerts.length;
+
+    releaseStaleEval();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 最新一次推送必须仍为空叠加层与空胶囊，且未触发过期信号
+    expect(overlaysReceived[overlaysReceived.length - 1]?.bySymbol).toEqual({});
+    expect(badgesReceived[badgesReceived.length - 1]?.bySymbol).toEqual({});
+    expect(alerts.length).toBe(alertsCountBeforeRelease);
+
     scheduler.stop();
   });
 });

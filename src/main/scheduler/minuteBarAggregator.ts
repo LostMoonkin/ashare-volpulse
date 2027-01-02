@@ -117,7 +117,7 @@ export class MinuteBarAggregator {
         }
       }
 
-      // 399006.SZ 禁止将跨口径快照写入 intraday_bars（同时校验已落盘今日口径与昨日基线口径，防止无昨日数据时盘中混源）
+      // 399006.SZ 禁止将跨口径快照写入 intraday_bars（同时校验已落盘今日口径、昨日基线口径与待闭合分钟口径，防止无昨日数据时盘中混源）
       if (symbol === '399006.SZ') {
         const snapGroup = getCybScopeGroup(snap.source, this.customCybScopeGroup);
         const todayGroup = getCybScopeGroup(
@@ -128,7 +128,11 @@ export class MinuteBarAggregator {
           this.store.prevBars.get(symbol)?.[0]?.source,
           this.customCybScopeGroup
         );
-        const anchorGroup = todayGroup ?? prevGroup;
+        const pendingGroup = getCybScopeGroup(
+          this.pendingBars.get(symbol)?.source,
+          this.customCybScopeGroup
+        );
+        const anchorGroup = todayGroup ?? prevGroup ?? pendingGroup;
         if (anchorGroup && snapGroup && anchorGroup !== snapGroup) {
           continue;
         }

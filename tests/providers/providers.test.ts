@@ -16,6 +16,10 @@ import {
   parseTencentSnapshotResponse,
   type FetchLike,
 } from '../../src/main/providers';
+import {
+  MAX_HTTP_RESPONSE_BYTES,
+  fetchBufferWithTimeout,
+} from '../../src/main/providers/http';
 
 // "上证指数" 的真实 GB18030 字节编码
 const GB18030_SH_INDEX_NAME = Buffer.from([0xc9, 0xcf, 0xd6, 0xa4, 0xd6, 0xb8, 0xca, 0xfd]);
@@ -1020,7 +1024,7 @@ describe('HithinkProvider security, parsing & code=4001 backoff', () => {
     expect(sinaSnaps.get('600519.SH')?.changePct).toBe(0);
     expect(sinaSnaps.get('600519.SH')?.changeAmt).toBe(0);
 
-    // 3. 同花顺批量快照：指数成功但 ETF 遇到 code=4001 限流时，必须上抛限流异常而非吞错；无时区时间戳按北京时间解析
+    // 3. 同花顺批量快照：指数成功但 ETF 遇到 code=4001 限流时，必须上抛限流异常而非吞错；无时区时间戳按北京时间（UTC+8）独立于宿主机时区解析
     const naiveSnaps = parseHithinkSnapshotData(
       {
         timestamp: '2026-11-24 10:00:00',
@@ -1028,7 +1032,7 @@ describe('HithinkProvider security, parsing & code=4001 backoff', () => {
       },
       0
     );
-    expect(naiveSnaps.get('000001.SH')?.timestampMs).toBe(Date.parse('2026-11-24T10:00:00+08:00'));
+    expect(naiveSnaps.get('000001.SH')?.timestampMs).toBe(Date.UTC(2026, 10, 24, 2, 0, 0));
 
     const rateLimitedHithink = new HithinkProvider({
       secretStore: { getApiKey: () => 'test-key' },
@@ -1053,5 +1057,133 @@ describe('HithinkProvider security, parsing & code=4001 backoff', () => {
     await expect(
       rateLimitedHithink.fetchBatchSnapshots(['000001.SH', '510300.SH'])
     ).rejects.toMatchObject({ rateLimited: true });
+  });
+
+  it('enforces redirect=error and 16MB response cap in http.ts, disables 403 retry on Hithink, and handles Sina/Eastmoney >50 empty tail chunks', async () => {
+    // 1. http.ts: 必须携带 redirect: 'error'，并分别按 Content-Length 与流式读取拦截 >16MB 响应
+    let capturedRedirect: string | undefined;
+    const okRes = await fetchBufferWithTimeout({
+      provider: 'tencent',
+      url: 'https://example.test/ok',
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
+        capturedRedirect = init?.redirect;
+        return new Response('hello', { status: 200 });
+      },
+    });
+    expect(okRes.buffer.toString('utf8')).toBe('hello');
+    expect(capturedRedirect).toBe('error');
+
+    await expect(
+      fetchBufferWithTimeout({
+        provider: 'tencent',
+        url: 'https://example.test/oversize-header',
+        fetchImpl: async () =>
+          new Response('tiny', {
+            status: 200,
+            headers: { 'content-length': String(MAX_HTTP_RESPONSE_BYTES + 1) },
+          }),
+      })
+    ).rejects.toThrow(/exceeds max limit/i);
+
+    await expect(
+      fetchBufferWithTimeout({
+        provider: 'tencent',
+        url: 'https://example.test/oversize-stream',
+        fetchImpl: async () => {
+          const chunk = new Uint8Array(1024 * 1024); // 1 MB
+          let emitted = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (emitted < 17) {
+                emitted += 1;
+                controller.enqueue(chunk);
+              } else {
+                controller.close();
+              }
+            },
+          });
+          return new Response(stream, { status: 200 });
+        },
+      })
+    ).rejects.toThrow(/exceeds max limit/i);
+
+    // 2. HithinkProvider HTTP 403 不应被视为限流也不得无意义重试
+    const hithink403Fetch = vi.fn(async () => new Response('Forbidden', { status: 403 }));
+    const hithink403 = new HithinkProvider({
+      secretStore: { getApiKey: () => 'bad-key' },
+      fetchImpl: hithink403Fetch,
+      maxRetries: 2,
+      sleepImpl: async () => {},
+    });
+    await expect(hithink403.fetchTradingDays()).rejects.toMatchObject({
+      httpStatus: 403,
+      rateLimited: false,
+      retryable: false,
+    });
+    expect(hithink403Fetch).toHaveBeenCalledTimes(1);
+
+    // 3. SinaProvider & EastmoneyProvider: >50 标的尾部空分片容错，且全部分片均空时仍抛可重试错误
+    const syms51 = ['000001.SH', ...Array.from({ length: 50 }, (_, i) => `${String(600000 + i)}.SH`)];
+    const sinaProvider = new SinaProvider({
+      fetchImpl: async (url) => {
+        if (String(url).includes('sh000001')) {
+          return new Response(
+            'var hq_str_sh000001="上证指数,3495.00,3490.00,3500.00,3510.00,3490.00,0,0,100000,500000000000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-11-24,10:00:00,00,";',
+            { status: 200 }
+          );
+        }
+        return new Response('var hq_str_sh600049="";', { status: 200 });
+      },
+    });
+    const sinaPartial = await sinaProvider.fetchBatchSnapshots(syms51);
+    expect(sinaPartial.has('000001.SH')).toBe(true);
+
+    const sinaAllEmpty = new SinaProvider({
+      fetchImpl: async () => new Response('var hq_str_sh000001="";', { status: 200 }),
+    });
+    await expect(sinaAllEmpty.fetchBatchSnapshots(['000001.SH'])).rejects.toMatchObject({
+      provider: 'sina',
+      retryable: true,
+    });
+
+    const emProvider = new EastmoneyProvider({
+      fetchImpl: async (url) => {
+        if (String(url).includes('1.000001')) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                diff: [
+                  {
+                    f12: '000001',
+                    f13: 1,
+                    f14: '上证指数',
+                    f2: 350000,
+                    f18: 349000,
+                    f17: 349500,
+                    f15: 351000,
+                    f16: 349000,
+                    f5: 100000,
+                    f6: 500000000000,
+                    f124: 1795485600,
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ data: { diff: [] } }), { status: 200 });
+      },
+    });
+    const emPartial = await emProvider.fetchBatchSnapshots(syms51);
+    expect(emPartial.has('000001.SH')).toBe(true);
+
+    const emAllEmpty = new EastmoneyProvider({
+      fetchImpl: async () => new Response(JSON.stringify({ data: { diff: [] } }), { status: 200 }),
+    });
+    await expect(emAllEmpty.fetchBatchSnapshots(['000001.SH'])).rejects.toMatchObject({
+      provider: 'eastmoney',
+      retryable: true,
+    });
   });
 });

@@ -58,6 +58,7 @@ export class PluginSecretStore {
   private cachedMtimeMs: number | null = null;
   private loadFailed = false;
   private stateGeneration = 0;
+  private commitGeneration = 0;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: PluginSecretStoreOptions) {
@@ -120,13 +121,21 @@ export class PluginSecretStore {
   }
 
   private async refreshCacheAsync(): Promise<void> {
-    const gen = this.stateGeneration;
+    const stateGen = this.stateGeneration;
+    const commitGen = this.commitGeneration;
     const available = await this.checkAsyncEncryptionAvailable();
-    if (gen !== this.stateGeneration) return;
-    if (!available || !fs.existsSync(this.encryptedFilePath)) {
+    if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
+    if (!fs.existsSync(this.encryptedFilePath)) {
       this.cachedPayload = {};
       this.cachedMtimeMs = null;
       this.loadFailed = false;
+      return;
+    }
+    if (!available) {
+      // 磁盘已存在密文文件但加密服务暂不可用：必须标记 loadFailed=true，严禁后续按空库覆写清空其他插件密钥
+      this.cachedPayload = {};
+      this.cachedMtimeMs = null;
+      this.loadFailed = true;
       return;
     }
 
@@ -144,10 +153,23 @@ export class PluginSecretStore {
         return;
       }
 
-      const decryptedObj = await this.safeStorage?.decryptStringAsync?.(encrypted);
-      if (gen !== this.stateGeneration) return;
+      if (typeof this.safeStorage?.decryptStringAsync !== 'function') {
+        this.cachedPayload = {};
+        this.cachedMtimeMs = null;
+        this.loadFailed = true;
+        return;
+      }
+
+      const decryptedObj = await this.safeStorage.decryptStringAsync(encrypted);
+      if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
       const rawJson = decryptedObj?.result ?? '';
-      const parsed = rawJson ? normalizePayload(JSON.parse(rawJson)) : {};
+      if (!rawJson.trim()) {
+        this.cachedPayload = {};
+        this.cachedMtimeMs = null;
+        this.loadFailed = true;
+        return;
+      }
+      const parsed = normalizePayload(JSON.parse(rawJson));
       this.cachedPayload = parsed;
       this.cachedMtimeMs = stat.mtimeMs;
       this.loadFailed = false;
@@ -159,7 +181,7 @@ export class PluginSecretStore {
       ) {
         try {
           const reEncrypted = await this.safeStorage.encryptStringAsync(JSON.stringify(parsed));
-          if (gen !== this.stateGeneration) return;
+          if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
           this.writeEncryptedAtomically(reEncrypted);
           this.cachedMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
         } catch {
@@ -167,7 +189,7 @@ export class PluginSecretStore {
         }
       }
     } catch {
-      if (gen !== this.stateGeneration) return;
+      if (stateGen !== this.stateGeneration || commitGen !== this.commitGeneration) return;
       // 保留不可读标记：禁止后续写入拿空对象覆盖磁盘上其他插件的已存密钥
       this.cachedPayload = {};
       this.cachedMtimeMs = null;
@@ -241,6 +263,7 @@ export class PluginSecretStore {
       }
       this.cachedPayload = {};
       this.cachedMtimeMs = null;
+      this.commitGeneration += 1;
       return;
     }
     if (!this.safeStorage || !this.isSyncEncryptionAvailable() || !this.safeStorage.encryptString) {
@@ -249,6 +272,7 @@ export class PluginSecretStore {
     const encrypted = this.safeStorage.encryptString(JSON.stringify(payload));
     this.writeEncryptedAtomically(encrypted);
     this.cachedPayload = payload;
+    this.commitGeneration += 1;
     try {
       this.cachedMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
     } catch {
@@ -256,26 +280,35 @@ export class PluginSecretStore {
     }
   }
 
-  private async persistPayloadAsync(payload: StoredSecretsPayload): Promise<void> {
+  private async persistPayloadAsync(
+    payload: StoredSecretsPayload,
+    expectedStateGen: number
+  ): Promise<void> {
+    if (expectedStateGen !== this.stateGeneration) return;
     if (!this.usesAsyncSafeStorage()) {
       this.persistPayloadSync(payload);
       return;
     }
     if (Object.keys(payload).length === 0) {
+      if (expectedStateGen !== this.stateGeneration) return;
       if (fs.existsSync(this.encryptedFilePath)) {
         fs.unlinkSync(this.encryptedFilePath);
       }
       this.cachedPayload = {};
       this.cachedMtimeMs = null;
+      this.commitGeneration += 1;
       return;
     }
     const available = await this.checkAsyncEncryptionAvailable();
+    if (expectedStateGen !== this.stateGeneration) return;
     if (!available || typeof this.safeStorage?.encryptStringAsync !== 'function') {
       throw new Error('OS safeStorage encryption is not available.');
     }
     const encrypted = await this.safeStorage.encryptStringAsync(JSON.stringify(payload));
+    if (expectedStateGen !== this.stateGeneration) return;
     this.writeEncryptedAtomically(encrypted);
     this.cachedPayload = payload;
+    this.commitGeneration += 1;
     try {
       this.cachedMtimeMs = fs.statSync(this.encryptedFilePath).mtimeMs;
     } catch {
@@ -382,7 +415,7 @@ export class PluginSecretStore {
           [fieldKey]: trimmed,
         },
       };
-      await this.persistPayloadAsync(next);
+      await this.persistPayloadAsync(next, gen);
     });
   }
 
@@ -430,7 +463,7 @@ export class PluginSecretStore {
       } else {
         next[pluginId] = nextFields;
       }
-      await this.persistPayloadAsync(next);
+      await this.persistPayloadAsync(next, gen);
     });
   }
 
@@ -462,17 +495,49 @@ export class PluginSecretStore {
       if (!Object.hasOwn(payload, pluginId)) return;
       const next = { ...payload };
       delete next[pluginId];
-      await this.persistPayloadAsync(next);
+      await this.persistPayloadAsync(next, gen);
     });
   }
 
   clearAll(): void {
-    this.stateGeneration += 1;
+    const clearGen = ++this.stateGeneration;
+    this.commitGeneration += 1;
     if (fs.existsSync(this.encryptedFilePath)) {
       fs.unlinkSync(this.encryptedFilePath);
     }
     this.cachedPayload = {};
     this.cachedMtimeMs = null;
     this.loadFailed = false;
+    void this.enqueueWrite(async () => {
+      if (clearGen !== this.stateGeneration) return;
+      if (fs.existsSync(this.encryptedFilePath)) {
+        fs.unlinkSync(this.encryptedFilePath);
+      }
+      this.cachedPayload = {};
+      this.cachedMtimeMs = null;
+      this.loadFailed = false;
+      this.commitGeneration += 1;
+    });
+  }
+
+  async clearAllAsync(): Promise<void> {
+    const clearGen = ++this.stateGeneration;
+    this.commitGeneration += 1;
+    if (fs.existsSync(this.encryptedFilePath)) {
+      fs.unlinkSync(this.encryptedFilePath);
+    }
+    this.cachedPayload = {};
+    this.cachedMtimeMs = null;
+    this.loadFailed = false;
+    await this.enqueueWrite(async () => {
+      if (clearGen !== this.stateGeneration) return;
+      if (fs.existsSync(this.encryptedFilePath)) {
+        fs.unlinkSync(this.encryptedFilePath);
+      }
+      this.cachedPayload = {};
+      this.cachedMtimeMs = null;
+      this.loadFailed = false;
+      this.commitGeneration += 1;
+    });
   }
 }

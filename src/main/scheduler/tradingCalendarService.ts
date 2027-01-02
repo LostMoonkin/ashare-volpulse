@@ -234,7 +234,7 @@ export class TradingCalendarService {
         }
       } else if (secondsOfDay < SEC_09_15) {
         this.calendarNeedsTodayReprobe = true;
-        this.lastCalendarReprobeAt = nowMs;
+        this.lastCalendarReprobeAt = 0;
       }
     }
 

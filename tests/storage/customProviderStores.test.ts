@@ -182,4 +182,63 @@ describe('CustomProviderTokenStore & sanitizeErrorText', () => {
     });
     expect(() => unavailable.setTokenSync('tok-fail')).toThrow(/not available/);
   });
+
+  it('prevents clearToken resurrection mid-encrypt and blocks stale getStatusAsync from overwriting newer token', async () => {
+    const dir = makeTempDir();
+    const tokenPath = path.join(dir, 'custom-provider-token.enc');
+    fs.writeFileSync(tokenPath, Buffer.from('enc:OLD_TOK', 'utf8'));
+
+    let releaseEncryptNew!: () => void;
+    let releaseDecryptOld!: () => void;
+    let releaseEncryptResurrect!: () => void;
+    const safeStorage: SafeStorageAdapter = {
+      isAsyncEncryptionAvailable: async () => true,
+      encryptStringAsync: async (plain) => {
+        if (plain === 'NEW_TOK') {
+          await new Promise<void>((r) => {
+            releaseEncryptNew = r;
+          });
+        } else if (plain === 'GHOST_TOK') {
+          await new Promise<void>((r) => {
+            releaseEncryptResurrect = r;
+          });
+        }
+        return Buffer.from(`enc:${plain}`, 'utf8');
+      },
+      decryptStringAsync: async (buf) => {
+        const text = buf.toString('utf8').replace(/^enc:/, '');
+        if (text === 'OLD_TOK') {
+          await new Promise<void>((r) => {
+            releaseDecryptOld = r;
+          });
+          return { result: text, shouldReEncrypt: true };
+        }
+        return { result: text, shouldReEncrypt: false };
+      },
+    };
+
+    const store = new CustomProviderTokenStore({ encryptedFilePath: tokenPath, safeStorage });
+    const saveNew = store.setTokenAsync('NEW_TOK');
+    await new Promise((r) => setTimeout(r, 15));
+    const staleStatus = store.getStatusAsync();
+    await new Promise((r) => setTimeout(r, 15));
+
+    releaseEncryptNew();
+    await saveNew;
+    releaseDecryptOld();
+    await staleStatus;
+
+    expect(store.getToken()).toBe('NEW_TOK');
+    expect(fs.readFileSync(tokenPath, 'utf8')).toBe('enc:NEW_TOK');
+
+    // clearToken 在途拦截复活
+    const saveGhost = store.setTokenAsync('GHOST_TOK');
+    await new Promise((r) => setTimeout(r, 15));
+    store.clearToken();
+    releaseEncryptResurrect();
+    await saveGhost;
+
+    expect(store.getToken()).toBeNull();
+    expect(fs.existsSync(tokenPath)).toBe(false);
+  });
 });

@@ -2564,4 +2564,100 @@ describe('PollingScheduler', () => {
       db.close();
     }
   });
+
+  it('prunes stale pendingBars when IntradayBackfillService persists authoritative bars and when a watchlist symbol is removed', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      db.upsertTradingDays([
+        { date: '2026-11-24', isOpen: true },
+        { date: '2026-11-25', isOpen: true },
+      ]);
+      db.setSetting('calendar.lastSyncedDate', '2026-11-25');
+      db.upsertWatchlistItem({
+        symbol: '600519.SH',
+        name: '贵州茅台',
+        sortOrder: 0,
+        alertEnabled: true,
+        customThresholdsJson: null,
+      });
+
+      let nowMs = shanghaiToTimestampMs('2026-11-25', 10, 10, 30); // minuteIndex=40 (未闭合)
+      let intradayCallCount = 0;
+      const primary = createFakeProvider('tencent', {
+        fetchIntradayMinutes: vi.fn(async (symbol) => {
+          intradayCallCount += 1;
+          // 首拍故意返回失败以让 minuteIndex=40 停留在 pendingBars；次拍强制补齐返回权威分时（含 minuteIndex=40, cumTurnover=999e8）
+          if (intradayCallCount <= 6) {
+            return [];
+          }
+          const day = makeIntradayDay({
+            symbol,
+            tradeDate: '2026-11-25',
+            barCount: 41,
+            baseTurnoverPerMin: 2e9,
+          });
+          day.bars[40] = {
+            ...day.bars[40],
+            price: 3555,
+            cumTurnover: 999e8,
+            barTurnover: 50e8,
+          };
+          return [
+            day,
+            makeIntradayDay({ symbol, tradeDate: '2026-11-24', barCount: 240, baseTurnoverPerMin: 2e9 }),
+          ];
+        }),
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          const map = new Map<string, QuoteSnapshot>();
+          for (const sym of symbols) {
+            map.set(
+              sym,
+              makeSnapshot({
+                symbol: sym,
+                tradeDate: '2026-11-25',
+                timestampMs: nowMs,
+                turnover: 123e8, // 远小于权威回补值 999e8
+              })
+            );
+          }
+          return map;
+        }),
+      });
+
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      // 1. 首拍在 10:10:30 为 000001.SH 与 600519.SH 建立 pendingBars (minuteIndex=40, turnover=123e8)
+      await scheduler.tickOnce();
+
+      // 2. 移除自选股 600519.SH，并在 10:10:59 触发回补（权威线写入 000001.SH minuteIndex=40 cumTurnover=999e8）
+      db.removeWatchlistItem('600519.SH');
+      nowMs = shanghaiToTimestampMs('2026-11-25', 10, 10, 59);
+      await scheduler.refreshNow({ forceReconcile: true });
+
+      // 3. 进入午休 11:31 触发 flushAllPendingBars：
+      //    - 000001.SH 的旧 pendingBar 已被 onBarsPersisted -> prunePendingBarsUpTo 清除，不得覆写权威 999e8
+      //    - 600519.SH 的旧 pendingBar 已被 prunePendingBarsOutside 清除，不得在移除后仍刷盘落库
+      nowMs = shanghaiToTimestampMs('2026-11-25', 11, 31, 0);
+      await scheduler.tickOnce();
+
+      const shBar40 = db.getIntradayBars('000001.SH', '2026-11-25').find((b) => b.minuteIndex === 40);
+      expect(shBar40?.cumTurnover).toBe(999e8);
+      const removedStockBars = db.getIntradayBars('600519.SH', '2026-11-25');
+      expect(removedStockBars.some((b) => b.minuteIndex === 40)).toBe(false);
+
+      scheduler.stop();
+    } finally {
+      db.close();
+    }
+  });
 });

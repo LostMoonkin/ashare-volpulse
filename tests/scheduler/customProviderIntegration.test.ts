@@ -307,4 +307,82 @@ describe('PollingScheduler custom HTTP provider integration', () => {
       db.close();
     }
   });
+
+  it('serializes applyCustomProviderConfig after in-flight tickOnce and drops stale providerGeneration intraday status', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const configRef = {
+        current: {
+          ...DEFAULT_CUSTOM_HTTP_PROVIDER_CONFIG,
+          enabled: false,
+          baseUrl: 'http://127.0.0.1:18080',
+          capabilities: { snapshots: true, intraday: true, calendar: false, search: false },
+          cybScopeGroup: 'custom' as const,
+        },
+      };
+
+      let releaseInFlightIntraday!: () => void;
+      let intradayStartedResolve!: () => void;
+      const intradayStarted = new Promise<void>((r) => {
+        intradayStartedResolve = r;
+      });
+      let firstIntraday = true;
+
+      const tx = makeBuiltinProvider('tencent', tradeDate, prevDate, nowMs);
+      const origTxIntraday = tx.fetchIntradayMinutes;
+      tx.fetchIntradayMinutes = vi.fn(async (symbol: string, days?: number) => {
+        if (firstIntraday) {
+          firstIntraday = false;
+          intradayStartedResolve();
+          await new Promise<void>((r) => {
+            releaseInFlightIntraday = r;
+          });
+        }
+        return origTxIntraday(symbol, days ?? 2);
+      });
+      const sina = makeBuiltinProvider('sina', tradeDate, prevDate, nowMs);
+      const em = makeBuiltinProvider('eastmoney', tradeDate, prevDate, nowMs);
+      const hithink = new HithinkProvider({ secretStore: { getApiKey: () => 'hk-test' } });
+      vi.spyOn(hithink, 'fetchTradingDays').mockResolvedValue([
+        { date: prevDate, isOpen: true },
+        { date: tradeDate, isOpen: true },
+      ]);
+      const custom = makeCustomMock(tradeDate, prevDate, nowMs, configRef);
+
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: tx,
+        secondarySnapshotProvider: sina,
+        primaryIntradayProvider: tx,
+        secondaryIntradayProvider: em,
+        hithinkProvider: hithink,
+        customHttpProvider: custom,
+        initialCustomProviderConfig: configRef.current,
+        nowFn: () => nowMs,
+        backfillDelayMs: 0,
+      });
+
+      // 启动首拍（使用 tencent 补齐分时并挂起在途）
+      const firstTickPromise = scheduler.tickOnce();
+      await intradayStarted;
+
+      // 在途期间热切换启用 custom 数据源：必须串行等待在途 tick 结束再切换并触发一次使用 custom 的刷新
+      configRef.current = { ...configRef.current, enabled: true };
+      const applyPromise = scheduler.applyCustomProviderConfig(configRef.current);
+
+      // 切源尚未在旧 tick 结束前破坏 custom 调用次数
+      expect(custom.fetchBatchSnapshots).not.toHaveBeenCalled();
+
+      releaseInFlightIntraday();
+      await firstTickPromise;
+      const afterSwitch = await applyPromise;
+
+      expect(afterSwitch).not.toBeNull();
+      expect(afterSwitch?.status.activeSnapshotProvider).toBe('custom');
+      expect(custom.fetchBatchSnapshots).toHaveBeenCalled();
+      scheduler.stop();
+    } finally {
+      db.close();
+    }
+  });
 });
