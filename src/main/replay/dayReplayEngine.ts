@@ -12,6 +12,7 @@ import {
   minuteIndexToLabel,
   resolveAlertConfig,
   resolvePrevClose,
+  resolvePrevFullDayTurnover,
   shanghaiToTimestampMs,
   type AlertRuleConfig,
   type BaselineMode,
@@ -88,6 +89,7 @@ export interface DayReplayEngineOptions {
   alertConfig?: Partial<AlertRuleConfig>;
   enabledCoreIndices?: readonly CoreIndexSymbol[];
   enabledOptionalIndices?: readonly OptionalIndexSymbol[];
+  customCybScopeGroup?: CybScopeGroup;
   onStateUpdate?: (state: MarketDashboardState) => void;
   /** 回放产生的告警（严格内存态，不写实盘 alert_events，不弹系统通知） */
   onReplayAlert?: (payload: AlertDispatchPayload) => void;
@@ -116,7 +118,13 @@ export interface ReplayFullRunSummary {
 }
 
 function toProviderId(raw: string | undefined): ProviderId | null {
-  if (raw === 'tencent' || raw === 'sina' || raw === 'eastmoney' || raw === 'hithink') {
+  if (
+    raw === 'tencent' ||
+    raw === 'sina' ||
+    raw === 'eastmoney' ||
+    raw === 'hithink' ||
+    raw === 'custom'
+  ) {
     return raw;
   }
   return null;
@@ -198,6 +206,8 @@ export class DayReplayEngine {
   private readonly alertEngine: AlertEngine;
   private enabledCoreIndices: CoreIndexSymbol[] = [...CORE_INDEX_SYMBOLS];
   private enabledOptionalIndices: OptionalIndexSymbol[] = [];
+  private customCybScopeGroup: CybScopeGroup = 'custom';
+  private cachedHasOpenTradingDays = false;
 
   private watchlistItems: WatchlistItemRow[] = [];
   private readonly todayBarsBySymbol = new Map<string, IntradayBarRow[]>();
@@ -254,6 +264,8 @@ export class DayReplayEngine {
         ? [...CORE_INDEX_SYMBOLS]
         : normalizeEnabledCoreIndices(options.enabledCoreIndices);
     this.enabledOptionalIndices = normalizeEnabledOptionalIndices(options.enabledOptionalIndices);
+    this.customCybScopeGroup = options.customCybScopeGroup ?? 'custom';
+    this.cachedHasOpenTradingDays = this.db.getTradingDays(true).length > 0;
 
     this.watchlistItems = this.db.getWatchlist();
     this.preloadRecordedData();
@@ -377,10 +389,7 @@ export class DayReplayEngine {
       cumTurnover: b.cumTurnover,
       barTurnover: b.barTurnover,
     }));
-    this.cachedPrevFullDayTurnover =
-      prevAggSeries.bars.length > 0
-        ? prevAggSeries.bars[prevAggSeries.bars.length - 1].cumTurnover
-        : null;
+    this.cachedPrevFullDayTurnover = resolvePrevFullDayTurnover(prevAggSeries.bars);
 
     const shTodayAuc = this.todayAuctionBySymbol.get(shSym)?.auctionTurnover ?? null;
     const szTodayAuc = this.todayAuctionBySymbol.get(szSym)?.auctionTurnover ?? null;
@@ -511,9 +520,7 @@ export class DayReplayEngine {
       ? 'OPEN_AUCTION'
       : minuteIndex! < 120
         ? 'MORNING_SESSION'
-        : minuteIndex === TOTAL_MINUTE_BARS - 1
-          ? 'POST_MARKET'
-          : 'AFTERNOON_SESSION';
+        : 'AFTERNOON_SESSION';
 
     const triggeredThisStep: AlertDispatchPayload[] = [];
     const emitReplayAlert = (ev: AlertEventInput) => {
@@ -558,7 +565,7 @@ export class DayReplayEngine {
       .filter((item) => !displayedIndexSet.has(item.symbol.trim().toUpperCase()))
       .map((item) =>
         this.buildSymbolStep({
-          symbol: item.symbol,
+          symbol: item.symbol.trim().toUpperCase(),
           name: item.name,
           isIndex: false,
           minuteIndex,
@@ -599,7 +606,7 @@ export class DayReplayEngine {
         prevTradeDate: this.prevTradeDate,
         activeSnapshotProvider: null,
         activeIntradayProvider: sourceProvider,
-        calendarSource: this.db.getTradingDays(true).length > 0 ? 'sqlite_cache' : 'inferred_degraded',
+        calendarSource: this.cachedHasOpenTradingDays ? 'sqlite_cache' : 'inferred_degraded',
         calendarDegraded: !this.prevTradeDate,
         pollingIntervalSec: DEFAULT_POLLING_INTERVAL_SEC,
         configuredIntervalSec: DEFAULT_POLLING_INTERVAL_SEC,
@@ -723,7 +730,7 @@ export class DayReplayEngine {
     symbol: string,
     requiredCybScopeGroup?: CybScopeGroup | null
   ): MultiDayBaselineResult | null {
-    const cacheKey = `${symbol}|${requiredCybScopeGroup ?? ''}`;
+    const cacheKey = `${symbol}|${requiredCybScopeGroup ?? ''}|${this.customCybScopeGroup}`;
     if (this.multiDayBaselines.has(cacheKey)) {
       return this.multiDayBaselines.get(cacheKey) ?? null;
     }
@@ -732,6 +739,7 @@ export class DayReplayEngine {
         ? loadMarketTotalMultiDayBaseline(this.db, this.tradeDate)
         : loadSymbolMultiDayBaseline(this.db, symbol, this.tradeDate, {
             requiredCybScopeGroup,
+            customCybScopeGroup: this.customCybScopeGroup,
           });
     this.multiDayBaselines.set(cacheKey, baseline);
     return baseline;
@@ -961,16 +969,17 @@ export class DayReplayEngine {
     const todayVisible =
       minuteIndex === null ? [] : todayAll.filter((b) => b.minuteIndex <= minuteIndex);
 
-    const todayAuc = this.todayAuctionBySymbol.get(symbol)?.auctionTurnover ?? null;
+    const todayAucRow = this.todayAuctionBySymbol.get(symbol) ?? null;
+    const todayAuc = todayAucRow?.auctionTurnover ?? null;
     const prevAuc = this.prevAuctionBySymbol.get(symbol)?.auctionTurnover ?? null;
-    const prevFullDayTurnover =
-      prevAll.length > 0 ? prevAll[prevAll.length - 1].cumTurnover : null;
+    const prevFullDayTurnover = resolvePrevFullDayTurnover(prevAll);
     const prevClose = resolvePrevClose({ prevSeries: prevAll }) ?? 0;
 
     const activeCybScope = resolveActiveCybScopeGroup({
       symbol,
       todayBars: todayVisible.length > 0 ? todayVisible : todayAll,
       liveSnap: null,
+      customCybScopeGroup: this.customCybScopeGroup,
     });
     const multiDayBaseline =
       this.baselineMode === 'avg_5d' && !activeCybScope.conflict
@@ -1031,6 +1040,7 @@ export class DayReplayEngine {
           todayBars: todayVisible,
           prevBars: prevAll,
           liveSnap: null,
+          customCybScopeGroup: this.customCybScopeGroup,
         });
 
     let degraded = false;
@@ -1057,15 +1067,25 @@ export class DayReplayEngine {
       degradedReason = degradedReason ?? 'PREV_SERIES_INCOMPLETE';
     }
 
+    const auctionOpenPrice =
+      todayAucRow && Number.isFinite(todayAucRow.openPrice) && todayAucRow.openPrice > 0
+        ? todayAucRow.openPrice
+        : null;
     const quote: QuoteSnapshot | null = curBar
       ? {
           symbol,
           name: MONITORED_INDEX_NAMES[symbol] ?? name,
           price: curBar.price,
           prevClose,
-          open: todayVisible[0]?.price ?? curBar.price,
-          high: todayVisible.reduce((mx, b) => Math.max(mx, b.price), curBar.price),
-          low: todayVisible.reduce((mn, b) => Math.min(mn, b.price), curBar.price),
+          open: auctionOpenPrice ?? todayVisible[0]?.price ?? curBar.price,
+          high: todayVisible.reduce(
+            (mx, b) => Math.max(mx, b.price),
+            auctionOpenPrice !== null ? Math.max(auctionOpenPrice, curBar.price) : curBar.price
+          ),
+          low: todayVisible.reduce(
+            (mn, b) => Math.min(mn, b.price),
+            auctionOpenPrice !== null ? Math.min(auctionOpenPrice, curBar.price) : curBar.price
+          ),
           changeAmt: prevClose > 0 ? curBar.price - prevClose : 0,
           changePct: prevClose > 0 ? ((curBar.price - prevClose) / prevClose) * 100 : 0,
           volumeShares: curBar.cumVolume,

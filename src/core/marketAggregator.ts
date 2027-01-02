@@ -285,9 +285,13 @@ export function aggregateMarketTotalSeries(
 
     const prevAgg = bars.length > 0 ? bars[bars.length - 1] : null;
     const cumTurnover = sh.cumTurnover + sz.cumTurnover;
+    const explicitNull = sh.barTurnover === null || sz.barTurnover === null;
     let barTurnover: number | null;
     if (isValidTurnover(sh.barTurnover) && isValidTurnover(sz.barTurnover)) {
       barTurnover = sh.barTurnover + sz.barTurnover;
+    } else if (explicitNull) {
+      // 上游已显式标明该分钟单分钟增量未知（如首分钟缺 09:25 竞价锚点或跨缺口），严禁以累计额伪造
+      barTurnover = null;
     } else if (prevAgg && prevAgg.minuteIndex === idx - 1) {
       barTurnover = Math.max(0, cumTurnover - prevAgg.cumTurnover);
     } else if (idx === 0) {

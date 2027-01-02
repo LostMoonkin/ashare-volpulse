@@ -13,6 +13,8 @@
  * - 边际量比趋势斜率 S_W(t)：对窗口 [t-W+1, t]（t >= W，全程不含 09:25 集合竞价）的 {(k, D_W(k))} 做 OLS 回归
  */
 
+import { LAST_MINUTE_INDEX } from './tradingClock';
+
 export type VolumeState = 'EXPANDING' | 'FLAT' | 'SHRINKING' | 'UNAVAILABLE';
 
 export interface MinuteTurnoverPoint {
@@ -286,8 +288,29 @@ export function computeBayesianFullDayPrediction(params: {
 }
 
 /**
+ * 从昨日分钟序列中解析收盘全天累计成交额（仅当存在 minuteIndex === 239 收盘分钟且累计额 > 0 时返回）。
+ * 昨日缺失下午收盘段时返回 null，避免单日占比预测将半天成交额误判为全天预测并误触下限告警。
+ */
+export function resolvePrevFullDayTurnover(
+  bars: ReadonlyArray<{ readonly minuteIndex: number; readonly cumTurnover: number }>
+): number | null {
+  for (let i = bars.length - 1; i >= 0; i--) {
+    const bar = bars[i];
+    if (
+      bar &&
+      bar.minuteIndex === LAST_MINUTE_INDEX &&
+      isValidNumber(bar.cumTurnover) &&
+      bar.cumTurnover > 0
+    ) {
+      return bar.cumTurnover;
+    }
+  }
+  return null;
+}
+
+/**
  * 普通最小二乘（OLS）线性回归斜率。
- * 点集不足 2 个或 x 方差为 0 时返回 null。
+ * 点集不足 2 个、存在非有限坐标或 x 方差为 0 时返回 null。
  */
 export function computeOlsSlope(points: ReadonlyArray<readonly [number, number]>): number | null {
   const n = points.length;
@@ -296,6 +319,7 @@ export function computeOlsSlope(points: ReadonlyArray<readonly [number, number]>
   let sumX = 0;
   let sumY = 0;
   for (const [x, y] of points) {
+    if (!isValidNumber(x) || !isValidNumber(y)) return null;
     sumX += x;
     sumY += y;
   }
@@ -310,8 +334,9 @@ export function computeOlsSlope(points: ReadonlyArray<readonly [number, number]>
     denominator += dx * dx;
   }
 
-  if (denominator <= 0) return null;
-  return numerator / denominator;
+  if (denominator <= 0 || !isValidNumber(numerator) || !isValidNumber(denominator)) return null;
+  const slope = numerator / denominator;
+  return isValidNumber(slope) ? slope : null;
 }
 
 /**

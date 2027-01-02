@@ -37,6 +37,9 @@ export function registerCustomProviderIpcHandlers(ctx: MainIpcContext): void {
           .applyCustomProviderConfig(next, { reloadCalendar })
           .catch(() => {});
       }
+      if (prev.cybScopeGroup !== next.cybScopeGroup || prev.enabled !== next.enabled) {
+        runtime.interactiveReplayController?.syncCustomProviderChanged();
+      }
       return next;
     }
   );

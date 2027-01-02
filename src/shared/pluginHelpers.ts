@@ -120,7 +120,8 @@ export function pluginFormatTurnover(cny: number | null | undefined): string {
 }
 
 /**
- * 计算单标的当前量价四象限（复用 src/core/volumePriceQuadrant.ts，大盘/降级/平量/平盘返回 null）
+ * 计算单标的当前量价四象限（复用 src/core/volumePriceQuadrant.ts，大盘/降级/平量/平盘返回 null）。
+ * 当静态复盘无实时快照（quote === null）时，与 UI 展示层一致回退至今日序列末根有效价。
  */
 export function calcPluginVolumePriceQuadrant(
   symbolView: PluginSymbolView | null | undefined
@@ -128,10 +129,20 @@ export function calcPluginVolumePriceQuadrant(
   if (!symbolView || symbolView.degraded || !symbolView.metrics) {
     return null;
   }
+  let price: number | null = symbolView.quote?.price ?? null;
+  if (symbolView.quote === null && Array.isArray(symbolView.todaySeries)) {
+    for (let i = symbolView.todaySeries.length - 1; i >= 0; i--) {
+      const p = symbolView.todaySeries[i]?.price;
+      if (typeof p === 'number' && Number.isFinite(p) && p > 0) {
+        price = p;
+        break;
+      }
+    }
+  }
   return evaluateVolumePriceQuadrant({
     volumeState: symbolView.metrics.volumeState,
     changePct: symbolView.quote?.changePct ?? null,
-    price: symbolView.quote?.price ?? null,
+    price,
     prevClose: symbolView.quote?.prevClose ?? null,
     prevSeries: symbolView.prevSeries,
     degraded: symbolView.degraded,

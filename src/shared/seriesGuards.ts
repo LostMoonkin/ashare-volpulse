@@ -89,8 +89,8 @@ export function hasCybCrossSourceMismatch(params: {
 }
 
 /**
- * 构造传给 aggregateMarketTotalSeries 的分钟点，对跨缺口首分钟省略 barTurnover，
- * 让核心聚合引擎将其标为 null，避免将多分钟累计差值虚增到单分钟柱状图。
+ * 构造传给 aggregateMarketTotalSeries 的分钟点，对跨缺口首分钟或上游已标记 barTurnover=null
+ * （如首分钟缺 09:25 竞价锚点）显式传递 barTurnover: null，避免核心聚合引擎误以累计额伪造单分钟增量。
  */
 export function toAggregatorBars(
   bars: readonly Pick<IntradayBarRow, 'minuteIndex' | 'cumTurnover' | 'barTurnover'>[]
@@ -108,6 +108,7 @@ export function toAggregatorBars(
       : {
           minuteIndex: bar.minuteIndex,
           cumTurnover: bar.cumTurnover,
+          barTurnover: null,
         };
   });
 }

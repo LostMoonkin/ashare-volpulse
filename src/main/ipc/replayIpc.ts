@@ -106,16 +106,32 @@ export function registerReplayIpcHandlers(ctx: MainIpcContext): void {
       ctx.applyMonitorConfigToScheduler(next);
       runtime.windowManager?.broadcast(IPC_CHANNELS.MONITOR_CONFIG_UPDATED, next);
 
-      // 若回放中试调过插件非敏感参数，一并写回实盘并热通知实盘插件
+      // 若回放中试调过插件非敏感参数，一并写回实盘并热通知实盘插件（保留失败插件草稿并显式回报）
       const pluginOverrides = runtime.interactiveReplayController.getReplayPluginConfigOverrides();
+      const appliedPluginIds: string[] = [];
+      const failedPluginErrors: string[] = [];
       if (runtime.pluginHost) {
         for (const [pluginId, cfg] of Object.entries(pluginOverrides)) {
-          await runtime.pluginHost.savePluginConfig(pluginId, cfg).catch(() => {});
+          try {
+            await runtime.pluginHost.savePluginConfig(pluginId, cfg);
+            appliedPluginIds.push(pluginId);
+          } catch (err: unknown) {
+            failedPluginErrors.push(
+              `${pluginId}: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
         }
       }
 
       void runtime.scheduler?.refreshNow().catch(() => {});
-      const replayState = await runtime.interactiveReplayController.markAppliedToLive(next);
+      const replayState = await runtime.interactiveReplayController.markAppliedToLive(next, {
+        clearedPluginOverrideIds: failedPluginErrors.length > 0 ? appliedPluginIds : undefined,
+      });
+      if (failedPluginErrors.length > 0) {
+        throw new Error(
+          `部分插件参数应用至实盘失败（已保留未保存草稿）：${failedPluginErrors.join('；')}`
+        );
+      }
       return { replayState, monitorConfig: next };
     }
   );

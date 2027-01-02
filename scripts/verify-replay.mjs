@@ -165,6 +165,7 @@ async function main() {
       evaluateEnergy,
       formatBaselineCopy,
       minuteIndexToLabel,
+      resolvePrevFullDayTurnover,
       shanghaiToTimestampMs,
     } = await viteServer.ssrLoadModule('/src/core/index.ts');
     const { MARKET_TOTAL_COMPONENTS, MARKET_TOTAL_SYMBOL, REPLAY_ALERT_PREFIX } =
@@ -223,8 +224,7 @@ async function main() {
     const szPrev = summary.prevTradeDate ? memDb.getIntradayBars(szSym, summary.prevTradeDate) : [];
 
     const prevAgg = aggregateMarketTotalSeries(toAggregatorBars(shPrev), toAggregatorBars(szPrev));
-    const prevFullDayTurnover =
-      prevAgg.bars.length > 0 ? prevAgg.bars[prevAgg.bars.length - 1].cumTurnover : null;
+    const prevFullDayTurnover = resolvePrevFullDayTurnover(prevAgg.bars);
     const shPrevAuc = summary.prevTradeDate
       ? memDb.getAuctionSnapshot(shSym, summary.prevTradeDate)
       : null;

@@ -1,3 +1,4 @@
+import { resolvePrevFullDayTurnover, type CybScopeGroup } from '../../core';
 import {
   DEFAULT_REPLAY_SPEED,
   MARKET_TOTAL_SYMBOL,
@@ -57,6 +58,7 @@ export interface ReplayTimerApi {
 export interface InteractiveReplayControllerOptions {
   database: AppDatabase;
   getLiveMonitorConfig: () => MonitorConfig;
+  getCustomCybScopeGroup?: () => CybScopeGroup;
   pluginHost?: PluginHost;
   onStateUpdate?: (state: ReplaySessionState) => void;
   timerApi?: ReplayTimerApi;
@@ -217,6 +219,7 @@ export function sliceSparseReplayPluginOutput(
 export class InteractiveReplayController {
   private readonly db: AppDatabase;
   private readonly getLiveMonitorConfig: () => MonitorConfig;
+  private readonly getCustomCybScopeGroup?: () => CybScopeGroup;
   private readonly pluginHost?: PluginHost;
   private readonly onStateUpdate?: (state: ReplaySessionState) => void;
   private readonly timerApi: ReplayTimerApi;
@@ -238,8 +241,13 @@ export class InteractiveReplayController {
   private lastError: string | null = null;
   private pendingRefresh = false;
   private backgroundRefreshInFlight = false;
+  private recomputeInFlight = false;
+  private replayViewActive = true;
+  private cachedAvailableDates: ReplayAvailableDateInfo[] | null = null;
 
-  // 复盘插件会话状态
+  // 复盘插件会话状态（缓存可用插件元数据，避免 8x 播放热路径高频触发同步读盘与 SHA-256）
+  private cachedAvailablePlugins: ReplayAvailablePluginMeta[] | null = null;
+  private cachedDefaultReplayPluginIds: string[] = [];
   private customEnabledPluginIds: string[] | null = null;
   private pluginConfigOverrides: Record<string, PluginConfigValues> = {};
   private sparsePluginResult: SparseReplayPluginResult | null = null;
@@ -248,9 +256,15 @@ export class InteractiveReplayController {
   constructor(options: InteractiveReplayControllerOptions) {
     this.db = options.database;
     this.getLiveMonitorConfig = options.getLiveMonitorConfig;
+    this.getCustomCybScopeGroup = options.getCustomCybScopeGroup;
     this.pluginHost = options.pluginHost;
     this.onStateUpdate = options.onStateUpdate;
     this.timerApi = options.timerApi ?? DEFAULT_TIMER_API;
+  }
+
+  /** 控制复盘页签是否可见活跃：不可见时新录制的分钟线仅置 pendingRefresh 延迟重算，避免后台每分钟全量重算 241 帧 */
+  setViewActive(active: boolean): void {
+    this.replayViewActive = active;
   }
 
   getAvailableDates(): ReplayAvailableDateInfo[] {
@@ -280,15 +294,25 @@ export class InteractiveReplayController {
     return this.customParams ? { ...this.customParams } : liveParams;
   }
 
-  /** 返回当前回放中用户试调过的非敏感插件参数覆写（供「应用到实盘」写回） */
+  /** 返回当前复盘中用户试调过的非敏感插件参数覆写（仅含当前参与复盘且仍可用的插件，供「应用到实盘」写回） */
   getReplayPluginConfigOverrides(): Record<string, PluginConfigValues> {
-    return structuredClone(this.pluginConfigOverrides);
+    const selectedSet = new Set(this.resolveSelectedReplayPluginIds());
+    const result: Record<string, PluginConfigValues> = {};
+    for (const [pluginId, cfg] of Object.entries(this.pluginConfigOverrides)) {
+      if (selectedSet.has(pluginId)) {
+        result[pluginId] = structuredClone(cfg);
+      }
+    }
+    return result;
   }
 
   /**
    * 同步返回当前快照；若存在 pendingRefresh 且未在播放中，异步触发后台重算并在完成后推送 onStateUpdate。
    */
   getState(): ReplaySessionState {
+    this.replayViewActive = true;
+    const dates = this.refreshAvailableDatesCache();
+    this.refreshAvailablePluginsCache();
     if (!this.playing && this.pendingRefresh && !this.backgroundRefreshInFlight) {
       this.backgroundRefreshInFlight = true;
       void this.flushPendingRefreshAsync()
@@ -302,16 +326,18 @@ export class InteractiveReplayController {
           this.backgroundRefreshInFlight = false;
         });
     }
-    return this.buildSessionState('init', []);
+    return this.buildSessionState('init', [], dates);
   }
 
   async loadDate(requestedDate?: string | null): Promise<ReplaySessionState> {
+    this.replayViewActive = true;
     this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
     this.pendingRefresh = false;
 
-    const availableDates = this.getAvailableDates();
+    const availableDates = this.refreshAvailableDatesCache();
+    this.refreshAvailablePluginsCache();
     if (availableDates.length === 0) {
       this.computeGeneration += 1;
       this.clearLoadedSession(
@@ -350,6 +376,7 @@ export class InteractiveReplayController {
   }
 
   async play(): Promise<ReplaySessionState> {
+    this.replayViewActive = true;
     const actionSeq = ++this.controlActionSeq;
     if (this.cachedFrames.length === 0) {
       const loaded = await this.loadDate();
@@ -360,18 +387,34 @@ export class InteractiveReplayController {
       if (this.cachedFrames.length === 0) {
         return loaded;
       }
-    } else if (this.controlActionSeq !== actionSeq) {
-      return this.buildSessionState('play', []);
+    } else {
+      const expectedAfterLoad = this.controlActionSeq;
+      if (this.pendingRefresh) {
+        await this.flushPendingRefreshAsync();
+      }
+      if (this.controlActionSeq !== expectedAfterLoad) {
+        return this.buildSessionState('play', []);
+      }
+      // 若此时仍有后台重算在途（如 notifyRecordedDataUpdated / sync*），作废旧世代并推迟至停播后再刷，防播放中途覆写帧缓存
+      if (this.recomputeInFlight) {
+        this.computeGeneration += 1;
+        this.pendingRefresh = true;
+      }
     }
 
+    let startingAtStepZero = this.currentStepIndex === 0;
     if (this.currentStepIndex >= this.cachedFrames.length - 1) {
       this.currentStepIndex = 0;
+      startingAtStepZero = true;
     }
 
     this.stopTimer();
     this.playing = true;
     this.startTimer();
-    return this.emitState('play', []);
+    const initialAlerts = startingAtStepZero
+      ? (this.stepAlertsByStep[0] ?? this.cachedFrames[0]?.triggeredAlerts ?? [])
+      : [];
+    return this.emitState('play', initialAlerts, this.cachedAvailableDates ?? undefined);
   }
 
   async pause(): Promise<ReplaySessionState> {
@@ -379,17 +422,22 @@ export class InteractiveReplayController {
     const wasPlaying = this.playing;
     this.stopTimer();
     this.playing = false;
-    const flushed = await this.flushPendingRefreshAsync();
+    const flushed = this.replayViewActive ? await this.flushPendingRefreshAsync() : false;
     if (this.controlActionSeq !== actionSeq) {
       return this.buildSessionState('seek', []);
     }
     if (!wasPlaying && !flushed) {
       return this.buildSessionState('seek', []);
     }
-    return this.emitState(flushed && !wasPlaying ? 'recompute' : 'seek', []);
+    return this.emitState(
+      flushed && !wasPlaying ? 'recompute' : 'seek',
+      [],
+      this.cachedAvailableDates ?? undefined
+    );
   }
 
   async restart(): Promise<ReplaySessionState> {
+    this.replayViewActive = true;
     const actionSeq = ++this.controlActionSeq;
     if (this.cachedFrames.length === 0) {
       const loaded = await this.loadDate();
@@ -407,14 +455,20 @@ export class InteractiveReplayController {
     if (this.controlActionSeq !== expectedAfterLoad) {
       return this.buildSessionState('play', []);
     }
+    if (this.recomputeInFlight) {
+      this.computeGeneration += 1;
+      this.pendingRefresh = true;
+    }
 
     this.currentStepIndex = 0;
     this.playing = true;
     this.startTimer();
-    return this.emitState('play', []);
+    const step0Alerts = this.stepAlertsByStep[0] ?? this.cachedFrames[0]?.triggeredAlerts ?? [];
+    return this.emitState('play', step0Alerts, this.cachedAvailableDates ?? undefined);
   }
 
   async seek(targetStepIndex: number): Promise<ReplaySessionState> {
+    this.replayViewActive = true;
     const actionSeq = ++this.controlActionSeq;
     this.stopTimer();
     this.playing = false;
@@ -434,10 +488,11 @@ export class InteractiveReplayController {
       );
     }
 
-    return this.emitState('seek', []);
+    return this.emitState('seek', [], this.cachedAvailableDates ?? undefined);
   }
 
   async step(delta: number): Promise<ReplaySessionState> {
+    this.replayViewActive = true;
     const actionSeq = ++this.controlActionSeq;
     this.stopTimer();
     this.playing = false;
@@ -456,7 +511,7 @@ export class InteractiveReplayController {
       Math.min(this.cachedFrames.length - 1, this.currentStepIndex + offset)
     );
 
-    return this.emitState('step', []);
+    return this.emitState('step', [], this.cachedAvailableDates ?? undefined);
   }
 
   setSpeed(speed: ReplaySpeedMultiplier): ReplaySessionState {
@@ -523,12 +578,13 @@ export class InteractiveReplayController {
 
   /** 更新参与独立复盘回放的插件列表及临时非敏感参数覆写并立即重算 */
   async updateReplayPlugins(patch: ReplayPluginUpdatePatch): Promise<ReplaySessionState> {
+    this.replayViewActive = true;
     this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
 
+    const available = this.refreshAvailablePluginsCache();
     if (patch.enabledPluginIds !== undefined) {
-      const available = this.listReplayAvailablePlugins();
       const allowedSet = new Set(available.map((p) => p.id));
       this.customEnabledPluginIds = Array.from(
         new Set(patch.enabledPluginIds.filter((id) => allowedSet.has(id)))
@@ -538,12 +594,17 @@ export class InteractiveReplayController {
     if (patch.resetConfigOverrides) {
       this.pluginConfigOverrides = {};
     } else if (patch.configOverrides) {
-      const availableMap = new Map(this.listReplayAvailablePlugins().map((p) => [p.id, p]));
+      const availableMap = new Map(available.map((p) => [p.id, p]));
       const nextOverrides: Record<string, PluginConfigValues> = { ...this.pluginConfigOverrides };
       for (const [pluginId, rawCfg] of Object.entries(patch.configOverrides)) {
         const meta = availableMap.get(pluginId);
         if (!meta) continue;
-        nextOverrides[pluginId] = sanitizeConfigValues(meta.configSchema, rawCfg);
+        const sanitized = sanitizeConfigValues(meta.configSchema, rawCfg);
+        if (JSON.stringify(sanitized) === JSON.stringify(meta.defaultConfig)) {
+          delete nextOverrides[pluginId];
+        } else {
+          nextOverrides[pluginId] = sanitized;
+        }
       }
       this.pluginConfigOverrides = nextOverrides;
     }
@@ -566,12 +627,22 @@ export class InteractiveReplayController {
     return this.emitState('recompute', []);
   }
 
-  async markAppliedToLive(nextLiveConfig: MonitorConfig): Promise<ReplaySessionState> {
+  async markAppliedToLive(
+    nextLiveConfig: MonitorConfig,
+    options?: { clearedPluginOverrideIds?: readonly string[] }
+  ): Promise<ReplaySessionState> {
     this.controlActionSeq += 1;
     this.stopTimer();
     this.playing = false;
     this.customParams = null;
-    this.pluginConfigOverrides = {};
+    if (options?.clearedPluginOverrideIds !== undefined) {
+      for (const pluginId of options.clearedPluginOverrideIds) {
+        delete this.pluginConfigOverrides[pluginId];
+      }
+    } else {
+      this.pluginConfigOverrides = {};
+    }
+    this.refreshAvailablePluginsCache();
 
     const liveParams = extractReplayParams(nextLiveConfig);
     if (this.loadedTradeDate) {
@@ -599,7 +670,7 @@ export class InteractiveReplayController {
     ) {
       this.customParams = null;
     }
-    if (this.playing) {
+    if (this.playing || !this.replayViewActive) {
       this.pendingRefresh = true;
       return;
     }
@@ -615,10 +686,32 @@ export class InteractiveReplayController {
       .catch(() => {});
   }
 
-  /** 插件安装、启停、配置或重载变更后通知复盘会话刷新（播放中延后至暂停时生效） */
-  syncPluginsChanged(): void {
+  /** 自定义 HTTP 数据源（尤其是 399006.SZ 口径组）变更后通知复盘会话刷新 */
+  syncCustomProviderChanged(): void {
     if (!this.loadedTradeDate) return;
-    if (this.playing) {
+    if (this.playing || !this.replayViewActive) {
+      this.pendingRefresh = true;
+      return;
+    }
+    this.pendingRefresh = false;
+    const tradeDate = this.loadedTradeDate;
+    const liveConfig = this.getLiveMonitorConfig();
+    const effectiveParams = this.getEffectiveParams();
+    const gen = ++this.computeGeneration;
+    void this.safeRecomputeCurrentDateAsync(tradeDate, effectiveParams, liveConfig, gen, false)
+      .then((applied) => {
+        if (applied) {
+          this.emitState('recompute', []);
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** 插件安装、启停、配置或重载变更后通知复盘会话刷新（播放中或隐藏时延后至恢复活跃时生效） */
+  syncPluginsChanged(): void {
+    this.refreshAvailablePluginsCache();
+    if (!this.loadedTradeDate) return;
+    if (this.playing || !this.replayViewActive) {
       this.pendingRefresh = true;
       return;
     }
@@ -638,7 +731,7 @@ export class InteractiveReplayController {
 
   syncWatchlistChanged(): void {
     if (!this.loadedTradeDate) return;
-    if (this.playing) {
+    if (this.playing || !this.replayViewActive) {
       this.pendingRefresh = true;
       return;
     }
@@ -656,8 +749,9 @@ export class InteractiveReplayController {
       .catch(() => {});
   }
 
-  /** 当调度器在后台新落盘分钟线或竞价快照时按需重算回放缓存（播放中延后至停播时生效，不打断播放） */
+  /** 当调度器在后台新落盘分钟线或竞价快照时按需重算回放缓存（播放中或隐藏时仅标脏，不打断播放也不在后台空耗资源） */
   notifyRecordedDataUpdated(updatedDates?: readonly string[]): void {
+    this.cachedAvailableDates = null;
     if (!this.loadedTradeDate) return;
     const loadedDate = this.loadedTradeDate;
     const relevant =
@@ -669,7 +763,7 @@ export class InteractiveReplayController {
     if (!relevant) return;
 
     this.pendingRefresh = true;
-    if (this.playing) return;
+    if (this.playing || !this.replayViewActive) return;
 
     void this.flushPendingRefreshAsync()
       .then((flushed) => {
@@ -701,24 +795,73 @@ export class InteractiveReplayController {
     this.lastError = error;
   }
 
-  private listReplayAvailablePlugins(): ReplayAvailablePluginMeta[] {
-    if (!this.pluginHost) return [];
+  private refreshAvailableDatesCache(): ReplayAvailableDateInfo[] {
+    const dates = this.getAvailableDates();
+    this.cachedAvailableDates = dates;
+    return dates;
+  }
+
+  private refreshAvailablePluginsCache(): ReplayAvailablePluginMeta[] {
+    if (!this.pluginHost) {
+      this.cachedAvailablePlugins = [];
+      this.cachedDefaultReplayPluginIds = [];
+      this.pluginConfigOverrides = {};
+      return [];
+    }
     const snapshot = this.pluginHost.getSnapshot();
     const list: ReplayAvailablePluginMeta[] = [];
+    const defaultEnabledIds: string[] = [];
+    const availableMap = new Map<string, ReplayAvailablePluginMeta>();
     for (const item of snapshot.plugins) {
       if (item.status === 'MODIFIED_PENDING_CONFIRM') continue;
       if (item.manifest && item.manifest.supportsReplay === false) continue;
       if (!item.manifest) continue;
-      list.push({
+      const meta: ReplayAvailablePluginMeta = {
         id: item.id,
         name: item.manifest.name,
         version: item.manifest.version,
         description: item.manifest.description,
         configSchema: item.manifest.configSchema,
         defaultConfig: item.configValues,
-      });
+      };
+      list.push(meta);
+      availableMap.set(item.id, meta);
+      if (item.replayEnabled) {
+        defaultEnabledIds.push(item.id);
+      }
     }
+    this.cachedAvailablePlugins = list;
+    this.cachedDefaultReplayPluginIds = defaultEnabledIds;
+
+    // 同步清理已卸载/不再可用的插件覆写及与实盘默认一致的覆写，防止 isCustomConfig 永久卡死
+    if (this.customEnabledPluginIds !== null) {
+      this.customEnabledPluginIds = this.customEnabledPluginIds.filter((id) =>
+        availableMap.has(id)
+      );
+    }
+    for (const pluginId of Object.keys(this.pluginConfigOverrides)) {
+      const meta = availableMap.get(pluginId);
+      if (!meta) {
+        delete this.pluginConfigOverrides[pluginId];
+        continue;
+      }
+      const sanitized = sanitizeConfigValues(meta.configSchema, this.pluginConfigOverrides[pluginId]);
+      if (JSON.stringify(sanitized) === JSON.stringify(meta.defaultConfig)) {
+        delete this.pluginConfigOverrides[pluginId];
+      } else {
+        this.pluginConfigOverrides[pluginId] = sanitized;
+      }
+    }
+
     return list;
+  }
+
+  private listReplayAvailablePlugins(): ReplayAvailablePluginMeta[] {
+    if (!this.pluginHost) return [];
+    if (this.cachedAvailablePlugins === null) {
+      return this.refreshAvailablePluginsCache();
+    }
+    return this.cachedAvailablePlugins;
   }
 
   private resolveSelectedReplayPluginIds(): string[] {
@@ -730,10 +873,7 @@ export class InteractiveReplayController {
       return this.customEnabledPluginIds.filter((id) => availableSet.has(id));
     }
 
-    const snap = this.pluginHost.getSnapshot();
-    return snap.plugins
-      .filter((p) => availableSet.has(p.id) && p.replayEnabled)
-      .map((p) => p.id);
+    return this.cachedDefaultReplayPluginIds.filter((id) => availableSet.has(id));
   }
 
   private async flushPendingRefreshAsync(): Promise<boolean> {
@@ -786,29 +926,33 @@ export class InteractiveReplayController {
     liveConfig: MonitorConfig,
     generation: number
   ): Promise<boolean> {
-    const engine = new DayReplayEngine({
-      database: this.db,
-      tradeDate,
-      stepIntervalMs: computeReplayStepIntervalMs(this.speed),
-      baselineMode: params.baselineMode,
-      enabledCoreIndices: liveConfig.enabledCoreIndices,
-      enabledOptionalIndices: liveConfig.enabledOptionalIndices,
-      energyConfig: {
-        expandThresholdPct: params.expandThresholdPct,
-        shrinkThresholdPct: params.shrinkThresholdPct,
-        slopeWindow: params.slopeWindow,
-      },
-      alertConfig: {
-        enabled: params.alertsEnabled,
-        surgeSlopeThreshold: params.surgeSlopeThreshold,
-        surgeMultipleThreshold: params.surgeMultipleThreshold,
-        shrinkSlopeThreshold: params.shrinkSlopeThreshold,
-        shrinkMultipleThreshold: params.shrinkMultipleThreshold,
-        matchMode: params.matchMode,
-        cooldownMinutes: params.cooldownMinutes,
-        slopeWindow: params.slopeWindow,
-      },
-    });
+    this.recomputeInFlight = true;
+    try {
+      this.refreshAvailablePluginsCache();
+      const engine = new DayReplayEngine({
+        database: this.db,
+        tradeDate,
+        stepIntervalMs: computeReplayStepIntervalMs(this.speed),
+        baselineMode: params.baselineMode,
+        enabledCoreIndices: liveConfig.enabledCoreIndices,
+        enabledOptionalIndices: liveConfig.enabledOptionalIndices,
+        customCybScopeGroup: this.getCustomCybScopeGroup?.() ?? 'custom',
+        energyConfig: {
+          expandThresholdPct: params.expandThresholdPct,
+          shrinkThresholdPct: params.shrinkThresholdPct,
+          slopeWindow: params.slopeWindow,
+        },
+        alertConfig: {
+          enabled: params.alertsEnabled,
+          surgeSlopeThreshold: params.surgeSlopeThreshold,
+          surgeMultipleThreshold: params.surgeMultipleThreshold,
+          shrinkSlopeThreshold: params.shrinkSlopeThreshold,
+          shrinkMultipleThreshold: params.shrinkMultipleThreshold,
+          matchMode: params.matchMode,
+          cooldownMinutes: params.cooldownMinutes,
+          slopeWindow: params.slopeWindow,
+        },
+      });
 
     const frames = engine.computeAllFrames();
     const resolvedTradeDate = engine.getTradeDate();
@@ -930,8 +1074,12 @@ export class InteractiveReplayController {
     this.totalDayAlertCount = totalCount;
     this.sparsePluginResult = sparsePluginRes;
     this.replayPluginError = pluginErr;
-    this.pendingRefresh = false;
     return true;
+    } finally {
+      if (generation === this.computeGeneration) {
+        this.recomputeInFlight = false;
+      }
+    }
   }
 
   private buildReplayPluginRequest(
@@ -978,8 +1126,7 @@ export class InteractiveReplayController {
       const todayAuctionRow = this.db.getAuctionSnapshot(symbol, tradeDate);
       const prevBars = prevTradeDate ? this.db.getIntradayBars(symbol, prevTradeDate) : [];
       const prevAuctionRow = prevTradeDate ? this.db.getAuctionSnapshot(symbol, prevTradeDate) : null;
-      const prevFullDayTurnover =
-        prevBars.length > 0 ? prevBars[prevBars.length - 1].cumTurnover : null;
+      const prevFullDayTurnover = resolvePrevFullDayTurnover(prevBars);
       const prevClose =
         prevBars.find((b) => b.minuteIndex === 239)?.price ?? null;
 
@@ -1087,7 +1234,7 @@ export class InteractiveReplayController {
         this.playing = false;
       }
       const stepAlerts = this.stepAlertsByStep[nextIndex] ?? this.cachedFrames[nextIndex].triggeredAlerts;
-      this.emitState('play', stepAlerts);
+      this.emitState('play', stepAlerts, this.cachedAvailableDates ?? undefined);
       if (reachedEnd && this.pendingRefresh) {
         void this.flushPendingRefreshAsync()
           .then((flushed) => {
@@ -1114,11 +1261,16 @@ export class InteractiveReplayController {
       stepIndex
     );
 
+    const selectedSet = new Set(enabledPluginIds);
+    const activeCustomOverrideCount = Object.keys(this.pluginConfigOverrides).filter((id) =>
+      selectedSet.has(id)
+    ).length;
+
     return {
       availablePlugins,
       enabledPluginIds,
       configOverrides: structuredClone(this.pluginConfigOverrides),
-      isCustomConfig: Object.keys(this.pluginConfigOverrides).length > 0,
+      isCustomConfig: activeCustomOverrideCount > 0,
       stats: this.sparsePluginResult?.stats ?? [],
       error: this.replayPluginError,
       overlaysBySymbol,

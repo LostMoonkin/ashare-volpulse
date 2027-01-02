@@ -5,6 +5,7 @@ import {
   computeBayesianFullDayPrediction,
   computeOlsSlope,
   evaluateEnergy,
+  resolvePrevFullDayTurnover,
   type MinuteTurnoverPoint,
 } from '../../src/core/energyEngine';
 
@@ -477,5 +478,40 @@ describe('energyEngine', () => {
     });
     expect(m0At10s.predictedFullDayTurnover).not.toBeNull();
     expect(m0At10s.predictedFullDayTurnover!).toBeGreaterThan(0);
+  });
+
+  it('resolvePrevFullDayTurnover requires minuteIndex=239 and computeOlsSlope rejects non-finite inputs', () => {
+    const partialMorning = Array.from({ length: 120 }, (_, m) => ({
+      minuteIndex: m,
+      cumTurnover: (m + 1) * 5e9,
+    }));
+    expect(resolvePrevFullDayTurnover(partialMorning)).toBeNull();
+    expect(
+      resolvePrevFullDayTurnover([
+        ...partialMorning,
+        { minuteIndex: 239, cumTurnover: 1.5e12 },
+      ])
+    ).toBe(1.5e12);
+    expect(resolvePrevFullDayTurnover([{ minuteIndex: 239, cumTurnover: 0 }])).toBeNull();
+
+    expect(
+      computeOlsSlope([
+        [0, 1],
+        [1, Number.NaN],
+      ])
+    ).toBeNull();
+    expect(
+      computeOlsSlope([
+        [0, 1],
+        [Number.POSITIVE_INFINITY, 2],
+      ])
+    ).toBeNull();
+    expect(
+      computeOlsSlope([
+        [1, 10],
+        [2, 12],
+        [3, 14],
+      ])
+    ).toBeCloseTo(2, 6);
   });
 });

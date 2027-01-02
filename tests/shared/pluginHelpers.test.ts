@@ -128,5 +128,21 @@ describe('pluginHelpers', () => {
 
     expect(helpers.calcVolumePriceQuadrant(makeSymbolView())).toBe('EXPANDING_UP');
     expect(helpers.calcVolumePriceQuadrant(makeSymbolView({ degraded: true }))).toBeNull();
+
+    // 静态复盘无实时快照（quote === null）时，与 UI 一致回退至 todaySeries 收盘价推导量价四象限
+    const staticPostClose = makeSymbolView({
+      quote: null,
+      prevSeries: [
+        {
+          minuteIndex: 239,
+          minuteLabel: '14:59',
+          price: 1500,
+          cumVolumeShares: 20_000,
+          cumTurnoverCny: 30_000_000,
+          barTurnoverCny: 100_000,
+        },
+      ],
+    });
+    expect(helpers.calcVolumePriceQuadrant(staticPostClose)).toBe('EXPANDING_UP');
   });
 });

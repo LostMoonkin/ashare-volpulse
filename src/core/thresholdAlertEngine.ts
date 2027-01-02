@@ -34,7 +34,21 @@ import type { MarketPhase } from './tradingClock';
 
 export type ThresholdRuleState = 'UNSEEN' | 'ARMED' | 'SATISFIED' | 'TRIGGERED';
 
-export type ThresholdAlertCategory = 'VOLUME_SLOPE' | 'MILESTONE' | 'PREDICT' | 'PRICE' | 'CHANGE_PCT';
+export type ThresholdAlertCategory =
+  | 'VOLUME_SLOPE'
+  | 'MILESTONE'
+  | 'PREDICT'
+  | 'PRICE'
+  | 'CHANGE_PCT'
+  | 'PLUGIN';
+
+/** IEEE 754 浮点边界容差，避免精确整点涨跌幅（如 10.70/10.00 = 6.999999999999992）漏触发 */
+const THRESHOLD_BOUNDARY_EPSILON = 1e-9;
+
+/** 将亿元阈值精确换算为人民币元（保留最多 4 位小数整数缩放，避免 thresholdYi * 1e8 浮点上偏） */
+function yiToCny(thresholdYi: number): number {
+  return Math.round(thresholdYi * 10_000) * (YI_IN_CNY / 10_000);
+}
 
 export interface ThresholdMarketObservation {
   /** 两市双边实时快照是否对齐有效（不依赖昨日基线、不受 calendarDegraded 阻断） */
@@ -147,6 +161,8 @@ export function getAlertEventCategory(
     case 'CHANGE_PCT_ABOVE':
     case 'CHANGE_PCT_BELOW':
       return 'CHANGE_PCT';
+    case 'PLUGIN_SIGNAL':
+      return 'PLUGIN';
     case 'VOLUME_SLOPE':
     default:
       return 'VOLUME_SLOPE';
@@ -446,9 +462,9 @@ export class ThresholdAlertEngine {
     if (isFiniteNumber(obs.cumTurnover) && obs.cumTurnover > 0) {
       for (const thresholdYi of rules.turnoverMilestonesYi) {
         if (!isFiniteNumber(thresholdYi) || thresholdYi <= 0) continue;
-        const thresholdCny = thresholdYi * YI_IN_CNY;
+        const thresholdCny = yiToCny(thresholdYi);
         const ruleKey = buildThresholdRuleKey(MARKET_TOTAL_SYMBOL, 'MARKET_MILESTONE', thresholdYi);
-        const conditionMet = obs.cumTurnover >= thresholdCny;
+        const conditionMet = obs.cumTurnover + THRESHOLD_BOUNDARY_EPSILON >= thresholdCny;
         const shouldTrigger = this.stepRegularRule(ruleKey, conditionMet);
         if (shouldTrigger) {
           out.push(
@@ -497,11 +513,11 @@ export class ThresholdAlertEngine {
       if (minuteIndex === null || !Number.isFinite(minuteIndex)) return;
       if (!isFiniteNumber(obs.predictedFullDayTurnover) || obs.predictedFullDayTurnover <= 0) return;
 
-      const thresholdCny = thresholdYi * YI_IN_CNY;
+      const thresholdCny = yiToCny(thresholdYi);
       const conditionMet =
         ruleType === 'MARKET_PREDICT_ABOVE'
-          ? obs.predictedFullDayTurnover >= thresholdCny
-          : obs.predictedFullDayTurnover <= thresholdCny;
+          ? obs.predictedFullDayTurnover + THRESHOLD_BOUNDARY_EPSILON >= thresholdCny
+          : obs.predictedFullDayTurnover - THRESHOLD_BOUNDARY_EPSILON <= thresholdCny;
       const shouldTrigger = this.stepRegularRule(ruleKey, conditionMet);
       if (shouldTrigger) {
         out.push(
@@ -543,7 +559,7 @@ export class ThresholdAlertEngine {
     // 价格上破
     if (isFiniteNumber(rules.priceAbove) && rules.priceAbove > 0) {
       const ruleKey = buildThresholdRuleKey(obs.symbol, 'PRICE_ABOVE', rules.priceAbove);
-      if (this.stepRegularRule(ruleKey, obs.price >= rules.priceAbove)) {
+      if (this.stepRegularRule(ruleKey, obs.price + THRESHOLD_BOUNDARY_EPSILON >= rules.priceAbove)) {
         out.push(
           this.buildEvent({
             symbol: obs.symbol,
@@ -565,7 +581,7 @@ export class ThresholdAlertEngine {
     // 价格下破
     if (isFiniteNumber(rules.priceBelow) && rules.priceBelow > 0) {
       const ruleKey = buildThresholdRuleKey(obs.symbol, 'PRICE_BELOW', rules.priceBelow);
-      if (this.stepRegularRule(ruleKey, obs.price <= rules.priceBelow)) {
+      if (this.stepRegularRule(ruleKey, obs.price - THRESHOLD_BOUNDARY_EPSILON <= rules.priceBelow)) {
         out.push(
           this.buildEvent({
             symbol: obs.symbol,
@@ -597,7 +613,12 @@ export class ThresholdAlertEngine {
             'CHANGE_PCT_ABOVE',
             rules.changePctAbove
           );
-          if (this.stepRegularRule(ruleKey, effectiveChangePct >= rules.changePctAbove)) {
+          if (
+            this.stepRegularRule(
+              ruleKey,
+              effectiveChangePct + THRESHOLD_BOUNDARY_EPSILON >= rules.changePctAbove
+            )
+          ) {
             out.push(
               this.buildEvent({
                 symbol: obs.symbol,
@@ -622,7 +643,12 @@ export class ThresholdAlertEngine {
             'CHANGE_PCT_BELOW',
             rules.changePctBelow
           );
-          if (this.stepRegularRule(ruleKey, effectiveChangePct <= rules.changePctBelow)) {
+          if (
+            this.stepRegularRule(
+              ruleKey,
+              effectiveChangePct - THRESHOLD_BOUNDARY_EPSILON <= rules.changePctBelow
+            )
+          ) {
             out.push(
               this.buildEvent({
                 symbol: obs.symbol,

@@ -37,6 +37,7 @@ function seedFullTradingDay(
     surgeMinuteRange?: [number, number];
     omitSymbol?: string;
     omitMinutesForSymbol?: { symbol: string; minutes: number[] };
+    source?: string;
   }
 ): void {
   const allSymbols = [...MONITORED_INDEX_SYMBOLS, '300750.SZ'];
@@ -83,7 +84,7 @@ function seedFullTradingDay(
         cumVolume: 1_000_000 * (m + 1),
         cumTurnover: cum,
         barTurnover,
-        source: 'tencent',
+        source: opts?.source ?? 'tencent',
       });
     }
   }
@@ -590,5 +591,84 @@ describe('DayReplayEngine', () => {
     expect(fbSummary.finalState.marketTotal.baselineMeta?.effectiveMode).toBe('prev_day');
     expect(fbSummary.finalState.marketTotal.baselineMeta?.fallbackToPrevDay).toBe(true);
     expect(fbSummary.finalState.marketTotal.baselineSeries).toBeUndefined();
+  });
+
+  it('keeps closing step 240 in AFTERNOON_SESSION, honors customCybScopeGroup, uses 09:25 openPrice, normalizes watchlist case, and guards partial prevFullDayTurnover', () => {
+    const db = new AppDatabase(':memory:');
+    db.upsertTradingDays([
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    db.upsertWatchlistItem({
+      symbol: '600519.sh',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: null,
+    });
+
+    // 昨日 2026-11-24：399006.SZ 使用 tencent 源；600519.SH 仅录到上午 119 缺收盘段
+    seedFullTradingDay(db, '2026-11-24', { source: 'tencent' });
+    db.upsertIntradayBars(
+      Array.from({ length: 120 }, (_, m) => ({
+        symbol: '600519.SH',
+        tradeDate: '2026-11-24',
+        minuteIndex: m,
+        minuteStr: minuteIndexToLabel(m),
+        price: 1400,
+        cumVolume: (m + 1) * 1000,
+        cumTurnover: (m + 1) * 1_400_000,
+        barTurnover: 1_400_000,
+        source: 'tencent',
+      }))
+    );
+
+    // 今日 2026-11-25：使用 custom 源，并为 600519.SH 写入显式高开 09:25 竞价价 1450（首分钟收 1420）
+    seedFullTradingDay(db, '2026-11-25', { source: 'custom' });
+    db.upsertAuctionSnapshot({
+      symbol: '600519.SH',
+      tradeDate: '2026-11-25',
+      openPrice: 1450,
+      auctionTurnover: 2_000_000,
+      capturedAt: shanghaiToTimestampMs('2026-11-25', 9, 25, 0),
+    });
+    db.upsertIntradayBars(
+      Array.from({ length: 240 }, (_, m) => ({
+        symbol: '600519.SH',
+        tradeDate: '2026-11-25',
+        minuteIndex: m,
+        minuteStr: minuteIndexToLabel(m),
+        price: 1420 - m * 0.05,
+        cumVolume: (m + 1) * 1000,
+        cumTurnover: 2_000_000 + (m + 1) * 1_400_000,
+        barTurnover: 1_400_000,
+        source: 'custom',
+      }))
+    );
+
+    const engine = new DayReplayEngine({
+      database: db,
+      tradeDate: '2026-11-25',
+      stepIntervalMs: 0,
+      customCybScopeGroup: 'tx_sina',
+    });
+    const summary = engine.runAllSteps();
+
+    // 1. 末帧（15:00 / minuteIndex=239）相位保持 AFTERNOON_SESSION，对齐 tradingClock 与插件信号放行
+    expect(summary.finalState.status.phase).toBe('AFTERNOON_SESSION');
+    expect(summary.finalState.status.activeIntradayProvider).toBe('custom');
+
+    // 2. custom + customCybScopeGroup='tx_sina' 与昨日 tencent 属同口径组，不误报 CROSS_SOURCE_SCOPE_MISMATCH
+    const cyb = summary.finalState.indices.find((i) => i.symbol === '399006.SZ');
+    expect(cyb?.degraded).toBe(false);
+    expect(cyb?.metrics).not.toBeNull();
+    expect(cyb?.quote?.source).toBe('custom');
+
+    // 3. 小写自选股被归一化且 quote.open/high 纳入 09:25 竞价价 1450；昨日缺收盘 239 时 prevFullDayTurnover 为 null
+    const stock = summary.finalState.watchlist.find((w) => w.symbol === '600519.SH');
+    expect(stock).toBeDefined();
+    expect(stock?.quote?.open).toBe(1450);
+    expect(stock?.quote?.high).toBe(1450);
+    expect(stock?.prevFullDayTurnover).toBeNull();
   });
 });

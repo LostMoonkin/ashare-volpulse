@@ -11,6 +11,7 @@ import {
   formatBaselineCopy,
   getElapsedSecondsInMinute,
   resolveAlertConfig,
+  resolvePrevFullDayTurnover,
   timestampToMinuteIndex,
   type AlertRuleConfig,
   type BaselineMode,
@@ -553,10 +554,7 @@ export class DashboardStateBuilder {
       .filter((x): x is NonNullable<typeof x> => x !== null);
     const prevAggAuction = aggregateMarketTotalAuction(prevAuctionInputs);
 
-    const prevFullDayTurnover =
-      prevAggSeries.bars.length > 0
-        ? prevAggSeries.bars[prevAggSeries.bars.length - 1].cumTurnover
-        : null;
+    const prevFullDayTurnover = resolvePrevFullDayTurnover(prevAggSeries.bars);
 
     let cumTurnover: number | null = null;
     let shTurnover: number | null = null;
@@ -773,8 +771,7 @@ export class DashboardStateBuilder {
     const prevSeries = this.store.prevBars.get(symbol) ?? [];
     const todayAuction = this.store.todayAuctions.get(symbol)?.auctionTurnover ?? null;
     const prevAuction = this.store.prevAuctions.get(symbol)?.auctionTurnover ?? null;
-    const prevFullDayTurnover =
-      prevSeries.length > 0 ? prevSeries[prevSeries.length - 1].cumTurnover : null;
+    const prevFullDayTurnover = resolvePrevFullDayTurnover(prevSeries);
 
     const snap = this.store.latestSnapshots.get(symbol) ?? null;
 

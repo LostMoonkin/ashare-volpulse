@@ -622,4 +622,147 @@ export default {
 
     controller.dispose();
   });
+
+  it('delivers closing-minute (slot 240) and step-0 auction plugin signals, avoids getSnapshot() during playback, defers updates when hidden, and prunes uninstalled plugin overrides', async () => {
+    const root = makeTempDir('volpulse-replay-close-perf-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+
+    db.upsertTradingDays([
+      { date: '2026-11-24', isOpen: true },
+      { date: '2026-11-25', isOpen: true },
+    ]);
+    db.upsertWatchlistItem({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: null,
+    });
+    seedReplayDay(db, '2026-11-24', false);
+    seedReplayDay(db, '2026-11-25', false);
+
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: createNodeChildProcessTransportFactory(),
+    });
+    hostsToDispose.push(host);
+
+    const pluginPath = path.join(root, 'close-and-auction-sig.js');
+    fs.writeFileSync(
+      pluginPath,
+      `
+export default {
+  apiVersion: 1,
+  id: 'test.close-auction-sig',
+  name: '竞价与收盘信号插件',
+  version: '1.0.0',
+  description: '验证 step 0 竞价信号与 step 240 收盘信号在回放中完整送达',
+  supportsReplay: true,
+  allowAuctionSignals: true,
+  configSchema: {
+    global: [{ key: 'tag', label: '标签', type: 'string', default: 'A' }]
+  },
+  evaluate(ctx) {
+    if (!ctx.isReplay) return {};
+    const signals = [];
+    if (ctx.slotIndex === 0) {
+      signals.push({
+        symbol: 'MARKET_TOTAL',
+        signalKey: 'AUC_SIG',
+        tone: 'up',
+        tag: '竞价信号',
+        message: '09:25 竞价触发 ' + ctx.config.global.tag,
+      });
+    }
+    if (ctx.slotIndex === 240) {
+      signals.push({
+        symbol: '600519.SH',
+        signalKey: 'CLOSE_SIG',
+        tone: 'down',
+        tag: '收盘平仓',
+        message: '15:00 收盘触发 ' + ctx.config.global.tag,
+      });
+    }
+    return { signals };
+  }
+};
+`,
+      'utf8'
+    );
+
+    const committed = await host.commitImport(host.previewImportFile(pluginPath).previewToken, {
+      enabled: false,
+      replayEnabled: true,
+    });
+    expect(committed.ok).toBe(true);
+
+    const timerHolder: { tick: (() => void) | null } = { tick: null };
+    const controller = new InteractiveReplayController({
+      database: db,
+      getLiveMonitorConfig: () => ({ ...DEFAULT_MONITOR_CONFIG }),
+      pluginHost: host,
+      timerApi: {
+        setInterval: (cb) => {
+          timerHolder.tick = cb;
+          return 1 as unknown as ReturnType<typeof setInterval>;
+        },
+        clearInterval: () => {
+          timerHolder.tick = null;
+        },
+      },
+    });
+
+    const loaded = await controller.loadDate('2026-11-25');
+    // 1. 09:25 竞价信号与 15:00 收盘帧（slotIndex=240）信号均必须送达且计入 triggerCount
+    expect(loaded.replayPlugins?.stats[0]?.triggerCount).toBe(2);
+    expect(loaded.alerts.some((a) => a.message.includes('15:00 收盘触发'))).toBe(true);
+    expect(loaded.alerts.some((a) => a.message.includes('09:25 竞价触发'))).toBe(true);
+
+    // 2. restart() 必须抛出 step 0 竞价信号，且播放步进热路径 0 次调用 pluginHost.getSnapshot()
+    const snapSpy = vi.spyOn(host, 'getSnapshot');
+    const restarted = await controller.restart();
+    expect(restarted.newlyTriggeredAlerts.some((a) => a.message.includes('09:25 竞价触发'))).toBe(
+      true
+    );
+    snapSpy.mockClear();
+    for (let i = 0; i < 10; i++) {
+      timerHolder.tick?.();
+    }
+    expect(snapSpy).toHaveBeenCalledTimes(0);
+    snapSpy.mockRestore();
+
+    await controller.pause();
+
+    // 3. 视图隐藏后 notifyRecordedDataUpdated 不立即后台重算
+    const runSpy = vi.spyOn(host, 'runReplayDay');
+    controller.setViewActive(false);
+    controller.notifyRecordedDataUpdated(['2026-11-25']);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(runSpy).toHaveBeenCalledTimes(0);
+    runSpy.mockRestore();
+
+    // 4. 临时修改参数后再卸载插件，syncPluginsChanged 必须清理残留覆写，防止 isCustomConfig 卡死为 true
+    const tuned = await controller.updateReplayPlugins({
+      configOverrides: {
+        'test.close-auction-sig': { global: { tag: 'B' }, perSymbol: {} },
+      },
+    });
+    expect(tuned.replayPlugins?.isCustomConfig).toBe(true);
+    await host.uninstallPlugin('test.close-auction-sig');
+    controller.syncPluginsChanged();
+    const afterUninstall = controller.getState();
+    expect(afterUninstall.replayPlugins?.isCustomConfig).toBe(false);
+    expect(Object.keys(controller.getReplayPluginConfigOverrides())).toHaveLength(0);
+
+    controller.dispose();
+  });
 });

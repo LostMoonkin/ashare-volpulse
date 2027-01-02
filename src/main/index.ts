@@ -182,6 +182,7 @@ async function initServices(): Promise<void> {
       }
     },
     onDetailHidden: () => {
+      runtime.interactiveReplayController?.setViewActive(false);
       void runtime.interactiveReplayController?.pause().catch(() => {});
     },
     onWindowReady: (win) => {
@@ -325,6 +326,7 @@ async function initServices(): Promise<void> {
       baselineMode: initialMonitorConfig.baselineMode,
       enabledCoreIndices: initialMonitorConfig.enabledCoreIndices,
       enabledOptionalIndices: initialMonitorConfig.enabledOptionalIndices,
+      customCybScopeGroup: initialCustomProviderConfig.cybScopeGroup,
       energyConfig,
       alertConfig,
       onStateUpdate: (state) => broadcastMarketState(runtime, state),
@@ -382,6 +384,7 @@ async function initServices(): Promise<void> {
   runtime.interactiveReplayController = new InteractiveReplayController({
     database,
     getLiveMonitorConfig: () => runtime.monitorSettingsStore!.load(),
+    getCustomCybScopeGroup: () => runtime.customProviderSettingsStore?.load().cybScopeGroup ?? 'custom',
     pluginHost,
     onStateUpdate: (state) => {
       runtime.windowManager?.sendToDetail(IPC_CHANNELS.REPLAY_STATE_UPDATED, state);

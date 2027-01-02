@@ -837,4 +837,133 @@ describe('thresholdRules validation and sanitization', () => {
       '000001.SH': { enabled: true, priceAbove: 3500.1234 },
     });
   });
+
+  it('handles IEEE 754 floating-point exact changePct and Yi-to-CNY boundaries and classifies PLUGIN_SIGNAL', () => {
+    expect(getAlertEventCategory('PLUGIN_SIGNAL')).toBe('PLUGIN');
+
+    const engine = new ThresholdAlertEngine();
+    // 首帧 ARMED（全部未达阈值）
+    engine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 35,
+      marketRules: { turnoverMilestonesYi: [0.07], predictedAboveYi: null, predictedBelowYi: null },
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 6_500_000,
+        predictedFullDayTurnover: null,
+        minuteIndex: 35,
+      },
+      symbols: [
+        {
+          symbol: '600519.SH',
+          name: '测试股A',
+          alertEnabled: true,
+          snapshotValid: true,
+          price: 10.0,
+          prevClose: 10.0,
+          minuteIndex: 35,
+          rules: { changePctAbove: 7, changePctBelow: -7 },
+        },
+        {
+          symbol: '300750.SZ',
+          name: '测试股B',
+          alertEnabled: true,
+          snapshotValid: true,
+          price: 30.0,
+          prevClose: 30.0,
+          minuteIndex: 35,
+          rules: { changePctAbove: 3, changePctBelow: -3 },
+        },
+      ],
+    });
+
+    // 第 2 帧精确到达 +7.00%（10.70/10.00）、+3.00%（30.90/30.00）及 0.07 亿元（7_000_000 元）
+    const resUp = engine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS + 3_000,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 36,
+      marketRules: { turnoverMilestonesYi: [0.07], predictedAboveYi: null, predictedBelowYi: null },
+      marketObservation: {
+        snapshotValid: true,
+        cumTurnover: 7_000_000,
+        predictedFullDayTurnover: null,
+        minuteIndex: 36,
+      },
+      symbols: [
+        {
+          symbol: '600519.SH',
+          name: '测试股A',
+          alertEnabled: true,
+          snapshotValid: true,
+          price: 10.7,
+          prevClose: 10.0,
+          minuteIndex: 36,
+          rules: { changePctAbove: 7, changePctBelow: -7 },
+        },
+        {
+          symbol: '300750.SZ',
+          name: '测试股B',
+          alertEnabled: true,
+          snapshotValid: true,
+          price: 30.9,
+          prevClose: 30.0,
+          minuteIndex: 36,
+          rules: { changePctAbove: 3, changePctBelow: -3 },
+        },
+      ],
+    });
+
+    expect(resUp.triggeredEvents.map((e) => e.ruleKey)).toEqual([
+      'MARKET_TOTAL:MARKET_MILESTONE:0.07',
+      '600519.SH:CHANGE_PCT_ABOVE:7',
+      '300750.SZ:CHANGE_PCT_ABOVE:3',
+    ]);
+
+    // 第 3 帧精确到达 -7.00%（9.30/10.00）及 -3.00%（29.10/30.00）
+    const resDown = engine.evaluate({
+      mode: 'LIVE',
+      phase: 'MORNING_SESSION',
+      tradeDate: '2026-12-25',
+      timestampMs: BASE_TS + 6_000,
+      globalAlertsEnabled: true,
+      globalStale: false,
+      currentMinuteIndex: 37,
+      symbols: [
+        {
+          symbol: '600519.SH',
+          name: '测试股A',
+          alertEnabled: true,
+          snapshotValid: true,
+          price: 9.3,
+          prevClose: 10.0,
+          minuteIndex: 37,
+          rules: { changePctAbove: 7, changePctBelow: -7 },
+        },
+        {
+          symbol: '300750.SZ',
+          name: '测试股B',
+          alertEnabled: true,
+          snapshotValid: true,
+          price: 29.1,
+          prevClose: 30.0,
+          minuteIndex: 37,
+          rules: { changePctAbove: 3, changePctBelow: -3 },
+        },
+      ],
+    });
+
+    expect(resDown.triggeredEvents.map((e) => e.ruleKey)).toEqual([
+      '600519.SH:CHANGE_PCT_BELOW:-7',
+      '300750.SZ:CHANGE_PCT_BELOW:-3',
+    ]);
+  });
 });

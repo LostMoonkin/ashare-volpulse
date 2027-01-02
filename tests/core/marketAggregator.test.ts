@@ -5,6 +5,7 @@ import {
   aggregateMarketTotalSnapshot,
   type SymbolTurnoverSnapshot,
 } from '../../src/core/marketAggregator';
+import { toAggregatorBars } from '../../src/shared/seriesGuards';
 
 describe('marketAggregator', () => {
   it('sums only 000001.SH and 399106.SZ and never double-counts 399001/399006/000688', () => {
@@ -146,5 +147,21 @@ describe('marketAggregator', () => {
     expect(drifted.degraded).toBe(true);
     expect(drifted.reason).toBe('TIMESTAMP_MISALIGNED');
     expect(drifted.cumTurnover).toBeNull();
+  });
+
+  it('preserves explicit barTurnover=null at minuteIndex=0 when 09:25 auction anchor is absent', () => {
+    const shBars = toAggregatorBars([
+      { minuteIndex: 0, cumTurnover: 15e9, barTurnover: null },
+      { minuteIndex: 1, cumTurnover: 18e9, barTurnover: 3e9 },
+    ]);
+    const szBars = toAggregatorBars([
+      { minuteIndex: 0, cumTurnover: 18e9, barTurnover: 5e9 },
+      { minuteIndex: 1, cumTurnover: 22e9, barTurnover: 4e9 },
+    ]);
+    const agg = aggregateMarketTotalSeries(shBars, szBars);
+    expect(agg.bars[0].cumTurnover).toBe(33e9);
+    // 沪市首分钟显式 barTurnover=null（缺竞价锚点），不得回退将 330 亿累计额伪造成首分钟净增量
+    expect(agg.bars[0].barTurnover).toBeNull();
+    expect(agg.bars[1].barTurnover).toBe(7e9);
   });
 });
