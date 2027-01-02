@@ -1151,6 +1151,114 @@ describe('etf-fusion-t-trade.js exact strategy alignment & plugin host integrati
     );
     expect(nextDayRes?.badges?.['588000.SH']?.[0]?.text).not.toContain('正T中');
 
+    // 1b) 用户将 manualAction 改回 auto -> 持久化 -> 重启后再选 override_fwd 必须可再次生效；同时验证 asset.degraded=true 拦截新开仓
+    const autoCfg = makeDefaultConfig({
+      perSymbol: { '588000.SH': { enabled: true, manualAction: 'auto', manualEntryPrice: null, manualIsOvernight: false } },
+    });
+    etfFusionPlugin.evaluate!(
+      makeEvalCtx({
+        mode: 'LIVE',
+        tradeDate: '2026-12-30',
+        prevTradeDate: '2026-12-29',
+        minuteIndex: 6,
+        elapsedSeconds: 60,
+        config: autoCfg,
+        state: {},
+        store: store2,
+        dataDir: degradedDir,
+        watchlist: [
+          makeWatchlistSymbol({
+            symbol: '588000.SH',
+            name: '科创50ETF',
+            open: 1.0,
+            prevClose: 1.0,
+            bars: buildBarsFromPrices([1, 1, 1, 1, 1, 1, 1], [100_000, 100_000, 100_000, 100_000, 100_000, 100_000, 100_000]),
+            tradeDate: '2026-12-30',
+          }),
+        ],
+      })
+    );
+    await etfFusionPlugin.onDispose!({
+      pluginId: etfFusionPlugin.id,
+      mode: 'LIVE',
+      isReplay: false,
+      config: autoCfg,
+      secrets: {},
+      tradeDate: '2026-12-30',
+      state: {},
+      store: store2,
+      dataDir: degradedDir,
+      helpers,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    const store3: Record<string, unknown> = {};
+    await etfFusionPlugin.onInit!({
+      pluginId: etfFusionPlugin.id,
+      mode: 'LIVE',
+      isReplay: false,
+      config: cfg1,
+      secrets: {},
+      tradeDate: '2026-12-30',
+      state: {},
+      store: store3,
+      dataDir: degradedDir,
+      helpers,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    const reappliedRes = etfFusionPlugin.evaluate!(
+      makeEvalCtx({
+        mode: 'LIVE',
+        tradeDate: '2026-12-30',
+        prevTradeDate: '2026-12-29',
+        minuteIndex: 7,
+        elapsedSeconds: 60,
+        config: cfg1,
+        state: {},
+        store: store3,
+        dataDir: degradedDir,
+        watchlist: [
+          makeWatchlistSymbol({
+            symbol: '588000.SH',
+            name: '科创50ETF',
+            open: 1.0,
+            prevClose: 1.0,
+            bars: buildBarsFromPrices([1, 1, 1, 1, 1, 1, 1, 1], [100_000, 100_000, 100_000, 100_000, 100_000, 100_000, 100_000, 100_000]),
+            tradeDate: '2026-12-30',
+          }),
+        ],
+      })
+    );
+    expect(reappliedRes?.badges?.['588000.SH']?.[0]?.text).toContain('正T中');
+
+    // asset.degraded=true 期间绝不触发低开修复新开仓
+    const degradedGapBars = buildBarsFromPrices([1.181, 1.184, 1.181, 1.18], [100_000, 100_000, 100_000, 100_000]);
+    const degradedEntryState: Record<string, unknown> = {};
+    const degradedEntrySignals: unknown[] = [];
+    for (let m = 0; m <= 3; m++) {
+      const sym = {
+        ...makeWatchlistSymbol({
+          symbol: '588000.SH',
+          name: '科创50ETF',
+          open: 1.185,
+          prevClose: 1.201,
+          bars: degradedGapBars.slice(0, m + 1),
+          tradeDate: '2026-12-31',
+        }),
+        degraded: true,
+      };
+      const r = etfFusionPlugin.evaluate!(
+        makeEvalCtx({
+          tradeDate: '2026-12-31',
+          minuteIndex: m,
+          state: degradedEntryState,
+          store: {},
+          watchlist: [sym],
+        })
+      );
+      degradedEntrySignals.push(...(r?.signals ?? []));
+    }
+    expect(degradedEntrySignals).toHaveLength(0);
+
     // 2) 损坏的 positions.json 条目（OPEN 但 entryPrice <= 0 或缺 entryDate）应被安全过滤而不崩溃
     const corruptDir = makeTempDir('volpulse-fusion-corrupt-');
     fs.writeFileSync(

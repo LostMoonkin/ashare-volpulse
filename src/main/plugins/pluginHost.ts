@@ -135,6 +135,7 @@ export class PluginHost {
   private worker: PluginWorkerTransport | null = null;
   private workerReady = false;
   private workerReadyPromise: Promise<void> | null = null;
+  private cancelWorkerReady: (() => void) | null = null;
   private syncInFlight: Promise<void> | null = null;
   private syncPending = false;
   private unsubWorkerMsg: (() => void) | null = null;
@@ -150,7 +151,6 @@ export class PluginHost {
   private readonly pendingRpcs = new Map<number, PendingRpc>();
   private lastEntered: EnteredPluginTrace | null = null;
   private activeBackgroundPluginId: string | null = null;
-  private killingForWatchdog = false;
   private disposing = false;
   private intentionalRestart = false;
 
@@ -444,12 +444,26 @@ export class PluginHost {
 
     this.workerReadyPromise = new Promise<void>((resolve, reject) => {
       let readySettled = false;
+      const cancelReady = () => {
+        if (!readySettled) {
+          readySettled = true;
+          clearTimeout(readyTimer);
+          reject(new Error('插件子进程已关闭'));
+        }
+      };
+      this.cancelWorkerReady = cancelReady;
+
       const readyTimer = setTimeout(() => {
         if (!readySettled) {
           readySettled = true;
-          this.intentionalRestart = true;
+          if (this.cancelWorkerReady === cancelReady) {
+            this.cancelWorkerReady = null;
+          }
+          if (this.worker === transport) {
+            this.intentionalRestart = true;
+            this.cleanupWorkerRefs(transport);
+          }
           transport.kill();
-          this.cleanupWorkerRefs(transport);
           reject(new Error('插件子进程启动超时'));
         }
       }, 5000);
@@ -479,6 +493,9 @@ export class PluginHost {
             readySettled = true;
             this.workerReady = true;
             clearTimeout(readyTimer);
+            if (this.cancelWorkerReady === cancelReady) {
+              this.cancelWorkerReady = null;
+            }
             resolve();
           }
           return;
@@ -547,6 +564,9 @@ export class PluginHost {
         if (!readySettled) {
           readySettled = true;
           clearTimeout(readyTimer);
+          if (this.cancelWorkerReady === cancelReady) {
+            this.cancelWorkerReady = null;
+          }
           const stderrDetail =
             this.recentWorkerStderr.length > 0
               ? ` | stderr: ${this.recentWorkerStderr.slice(-3).join(' ; ')}`
@@ -572,6 +592,7 @@ export class PluginHost {
     this.worker = null;
     this.workerReady = false;
     this.workerReadyPromise = null;
+    this.cancelWorkerReady = null;
     this.lastEntered = null;
     this.activeBackgroundPluginId = null;
     this.resetLiveDayStartMarkers();
@@ -583,9 +604,7 @@ export class PluginHost {
       pending.reject(new Error(`插件子进程已退出（code=${String(code)}）`));
     }
 
-    const wasWatchdog = this.killingForWatchdog;
     const wasIntentional = this.intentionalRestart || this.disposing;
-    this.killingForWatchdog = false;
     this.intentionalRestart = false;
 
     // 宿主销毁或数据库已关闭时静默退出，绝不访问已关闭的 SQLite（防止退出时抛出 database is not open）
@@ -594,17 +613,6 @@ export class PluginHost {
     }
 
     if (wasIntentional) {
-      this.emitStateChanged();
-      return;
-    }
-
-    if (wasWatchdog) {
-      // 看门狗重启不计入异常崩溃配额，立即自动重启并跳过已标记 FAULTED 的插件
-      if (this.getActiveLivePluginIds().length > 0 && !this.disposing) {
-        void this.ensureWorkerAndSyncPlugins().catch(() => {
-          // 启动失败会在下一次同步/评估中继续体现
-        });
-      }
       this.emitStateChanged();
       return;
     }
@@ -1647,6 +1655,7 @@ export class PluginHost {
             resolve();
           };
           const timer = setTimeout(finish, 1500);
+          void exitPromise.then(finish);
           const unsubMsg = transport.onMessage((raw) => {
             if (!raw || typeof raw !== 'object') return;
             const msg = raw as WorkerToHostMessage;
@@ -1758,11 +1767,13 @@ export class PluginHost {
     this.worker = null;
     this.workerReady = false;
     this.workerReadyPromise = null;
+    const cancelReady = this.cancelWorkerReady;
+    this.cancelWorkerReady = null;
     this.lastEntered = null;
     this.activeBackgroundPluginId = null;
     this.intentionalRestart = false;
-    this.killingForWatchdog = false;
     this.resetLiveDayStartMarkers();
+    cancelReady?.();
     for (const [reqId, pending] of this.pendingRpcs.entries()) {
       this.pendingRpcs.delete(reqId);
       pending.cancelTimers();

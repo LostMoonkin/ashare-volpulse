@@ -158,7 +158,8 @@ export default {
         ],
       };
 
-      // 实盘进行中分钟（elapsedSeconds < 60）尚未闭合写入 todaySeries，取最近已闭合槽位避免恒为 null
+      // 实盘进行中分钟（elapsedSeconds < 60）尚未闭合写入 todaySeries，取最近已闭合槽位避免恒为 null；
+      // 触发门槛严格保持 ctx.minuteIndex >= maWindow，确保实盘与复盘统一在 09:35（冷启动窗后）首次放行
       const evalSlot =
         ctx.isReplay || ctx.elapsedSeconds >= 60
           ? ctx.slotIndex
@@ -168,7 +169,7 @@ export default {
         allowIntraday &&
         ctx.isContinuousTrading &&
         ctx.minuteIndex !== null &&
-        evalSlot >= maWindow &&
+        ctx.minuteIndex >= maWindow &&
         curMa !== null &&
         curMa >= 35
       ) {

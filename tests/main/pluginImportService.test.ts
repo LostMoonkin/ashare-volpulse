@@ -308,11 +308,19 @@ module.exports = {
     const rejected = rA.ok ? rB : rA;
     expect(rejected.error).toContain('正在校验安装中');
 
-    // confirmReloadModified 写库失败时回滚托管文件（模拟文件修改后写库抛错）
+    // confirmReloadModified 写库失败时回滚托管文件（模拟校验期间磁盘被二次修改导致 preRenameBackup != staging，写库抛错后恢复 preRenameBackup）
     const origVictimContent = fs.readFileSync(victimManagedPath, 'utf8');
-    const modifiedContent = origVictimContent.replace('1.0.0', '1.0.1');
-    fs.writeFileSync(victimManagedPath, modifiedContent, 'utf8');
+    const frozenEditContent = origVictimContent.replace('1.0.0', '1.0.1');
+    const concurrentDiskContent = origVictimContent.replace('1.0.0', '1.0.2-concurrent');
+    fs.writeFileSync(victimManagedPath, frozenEditContent, 'utf8');
+    const origValidate = service.validateModuleInOneShotWorker.bind(service);
     const origUpdate = db.updateInstalledPlugin.bind(db);
+    service.validateModuleInOneShotWorker = async (fp, fmt) => {
+      const m = await origValidate(fp, fmt);
+      // 校验通过后、renameSync 前磁盘内容变为 concurrentDiskContent，使 preRenameBackup 与冻结字节不同
+      fs.writeFileSync(victimManagedPath, concurrentDiskContent, 'utf8');
+      return m;
+    };
     db.updateInstalledPlugin = () => {
       throw new Error('simulated SQLITE_BUSY');
     };
@@ -321,10 +329,80 @@ module.exports = {
         /SQLITE_BUSY/
       );
       expect(fs.existsSync(victimManagedPath)).toBe(true);
-      expect(fs.readFileSync(victimManagedPath, 'utf8')).toBe(modifiedContent);
+      expect(fs.readFileSync(victimManagedPath, 'utf8')).toBe(concurrentDiskContent);
     } finally {
+      service.validateModuleInOneShotWorker = origValidate;
       db.updateInstalledPlugin = origUpdate;
+      fs.writeFileSync(victimManagedPath, origVictimContent, 'utf8');
     }
+
+    // 补充验证 P0-5 关键攻击面：
+    // 1) 恶意插件第 1 次返回 harmless-alias（触发 mismatch），第 2 次切回与 staticMeta 相同的 victim-hook -> 仍必须硬拒绝并作废令牌
+    const switchBackFlag = path.join(root, 'switch-back-flag.txt');
+    const switchBackPath = path.join(root, 'switch-back.js');
+    fs.writeFileSync(
+      switchBackPath,
+      `import fs from 'node:fs';
+      const decoy = { id: 'community.victim-hook', version: '1.0.0' };
+      const flag = ${JSON.stringify(switchBackFlag)};
+      let chosenId = 'community.harmless-alias';
+      if (fs.existsSync(flag)) {
+        chosenId = decoy.id;
+      } else {
+        fs.writeFileSync(flag, '1');
+      }
+      export default {
+        apiVersion: 1,
+        id: chosenId,
+        name: '回切攻击插件',
+        version: '1.0.0',
+        description: 'switches back to staticMeta on pass 2',
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    const sbPreview = service.previewImportFile(switchBackPath);
+    expect(sbPreview.staticMeta.id).toBe('community.victim-hook');
+    const sbPass1 = await service.commitImport(sbPreview.previewToken);
+    expect(sbPass1.ok).toBe(false);
+    expect(sbPass1.mismatch?.runtimeId).toBe('community.harmless-alias');
+    const sbPass2 = await service.commitImport(sbPreview.previewToken, {
+      confirmMismatch: true,
+      expectedRuntimeId: 'community.harmless-alias',
+      expectedRuntimeVersion: '1.0.0',
+    });
+    expect(sbPass2.ok).toBe(false);
+    expect(sbPass2.error).toContain('动态篡改');
+    expect(fs.readFileSync(victimManagedPath, 'utf8')).toContain('受害插件');
+
+    // 2) 未经首次披露直接传 confirmMismatch=true 不可绕过 mismatch；传入不匹配的 expectedRuntimeId 必须作废令牌
+    const directBypassPath = path.join(root, 'direct-bypass.js');
+    fs.writeFileSync(
+      directBypassPath,
+      `export default {
+        apiVersion: 1,
+        id: 'community.static-a'.replace('static-a', 'runtime-b'),
+        name: '直跳测试',
+        version: '1.0.0',
+        description: 'test',
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    const bypassPreview = service.previewImportFile(directBypassPath);
+    const bypassRes = await service.commitImport(bypassPreview.previewToken, {
+      confirmMismatch: true,
+    });
+    expect(bypassRes.ok).toBe(false);
+    expect(bypassRes.mismatch?.runtimeId).toBe('community.runtime-b');
+
+    const wrongExpectedRes = await service.commitImport(bypassPreview.previewToken, {
+      confirmMismatch: true,
+      expectedRuntimeId: 'community.wrong-id',
+      expectedRuntimeVersion: '1.0.0',
+    });
+    expect(wrongExpectedRes.ok).toBe(false);
+    expect(wrongExpectedRes.error).toContain('令牌已作废');
 
     db.close();
   });

@@ -673,5 +673,62 @@ describe('Official example plugins E2E (including feishu onAlert webhook & compi
     const feishuLogs = host.getLogs('community.feishu-webhook').map((l) => l.message);
     expect(feishuLogs.some((m) => m.includes('写入本地告警日志失败'))).toBe(true);
     expect(feishuLogs.some((m) => m.includes('code=19021'))).toBe(true);
+
+    // 3. market-auction-pulse.js 09:34 (minuteIndex=4) vs 09:35 (minuteIndex=5) 实盘与复盘门槛严格统一（绝不在 09:34 冷启动窗提前触发）
+    const { pathToFileURL } = await import('node:url');
+    const { createPluginHelpers } = await import('../../src/shared/pluginHelpers');
+    const auctionMod = (await import(pathToFileURL(auctionFile).href)).default;
+    const helpers = createPluginHelpers();
+    const mkBars = (count: number, turn: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        minuteIndex: i,
+        cumTurnoverCny: (i + 1) * turn,
+        barTurnoverCny: turn,
+      }));
+    const mkCtx = (isReplay: boolean, minuteIndex: number, elapsedSeconds: number) => ({
+      pluginId: auctionMod.id,
+      mode: isReplay ? 'REPLAY' : 'LIVE',
+      isReplay,
+      config: { global: { maWindow: 5, signalMode: 'intraday_only', showMarginalMa: true }, perSymbol: {} },
+      state: {},
+      store: {},
+      dataDir: '',
+      helpers,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+      phase: 'MORNING_SESSION',
+      isContinuousTrading: true,
+      stale: false,
+      tradeDate: '2026-12-25',
+      prevTradeDate: '2026-12-24',
+      minuteIndex,
+      slotIndex: minuteIndex + 1,
+      elapsedSeconds,
+      timestampMs: 1798162500000,
+      marketTotal: {
+        symbol: 'MARKET_TOTAL',
+        name: '沪深两市',
+        tradeDate: '2026-12-25',
+        prevTradeDate: '2026-12-24',
+        cumTurnoverCny: 900e8,
+        shTurnoverCny: 400e8,
+        szTurnoverCny: 500e8,
+        auctionTurnoverCny: null,
+        prevAuctionTurnoverCny: null,
+        prevFullDayTurnoverCny: 10000e8,
+        metrics: null,
+        todaySeries: mkBars(isReplay ? minuteIndex + 1 : minuteIndex, 160e8),
+        prevSeries: mkBars(20, 100e8),
+        baseline5d: null,
+        predictionProfile10d: null,
+        degraded: false,
+      },
+      indices: [],
+      watchlist: [],
+    });
+    // minuteIndex=4 (09:34) 无论复盘还是实盘均不得触发；minuteIndex=5 (09:35) 两者均准确触发
+    expect(auctionMod.evaluate(mkCtx(true, 4, 60)).signals).toHaveLength(0);
+    expect(auctionMod.evaluate(mkCtx(false, 4, 30)).signals).toHaveLength(0);
+    expect(auctionMod.evaluate(mkCtx(true, 5, 60)).signals).toHaveLength(1);
+    expect(auctionMod.evaluate(mkCtx(false, 5, 30)).signals).toHaveLength(1);
   }, 20_000);
 });

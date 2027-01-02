@@ -75,19 +75,23 @@ export default {
         typeof vwap[ctx.slotIndex] === 'number' && vwap[ctx.slotIndex] > 0
           ? vwap[ctx.slotIndex]
           : null;
+      let liveQuoteVwap = null;
       if (
         curVwap === null &&
+        !ctx.isReplay &&
+        ctx.isContinuousTrading &&
         stock.quote &&
         stock.quote.turnoverCny > 0 &&
         stock.quote.volumeShares > 0
       ) {
-        const liveVwap = stock.quote.turnoverCny / stock.quote.volumeShares;
+        const candidate = stock.quote.turnoverCny / stock.quote.volumeShares;
         if (
-          Number.isFinite(liveVwap) &&
-          liveVwap > 0 &&
-          (price === null || price <= 0 || (liveVwap >= price * 0.7 && liveVwap <= price * 1.3))
+          Number.isFinite(candidate) &&
+          candidate > 0 &&
+          (price === null || price <= 0 || (candidate >= price * 0.7 && candidate <= price * 1.3))
         ) {
-          curVwap = liveVwap;
+          liveQuoteVwap = candidate;
+          curVwap = candidate;
         }
       }
       if (curVwap === null) {
@@ -101,15 +105,17 @@ export default {
         }
       }
 
+      // 仅在实盘连续交易且存在有效实时快照 VWAP 时延伸当前未闭合槽位，绝不向复盘缺失历史槽位补值
       const vwapData = [...vwap];
       if (
+        !ctx.isReplay &&
+        ctx.isContinuousTrading &&
         ctx.slotIndex > 0 &&
         ctx.slotIndex < vwapData.length &&
         vwapData[ctx.slotIndex] === null &&
-        curVwap !== null &&
-        curVwap > 0
+        liveQuoteVwap !== null
       ) {
-        vwapData[ctx.slotIndex] = curVwap;
+        vwapData[ctx.slotIndex] = liveQuoteVwap;
       }
 
       const hasAnyVwapPoint = vwapData.some((v) => v !== null);

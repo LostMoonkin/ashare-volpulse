@@ -1032,7 +1032,7 @@ async function loadPositionsFile(ctx) {
         for (const [k, v] of Object.entries(parsed.positions)) {
           const clean = sanitizeLoadedPositionRow(k, v);
           if (clean) {
-            sanitized[k] = clean;
+            sanitized[positionKey(clean.symbol, clean.side)] = clean;
           } else {
             droppedCount += 1;
           }
@@ -1073,17 +1073,17 @@ function applyManualOverride(
   latestClosedMinute,
   presetParams
 ) {
-  if (!symCfg || !date) return false;
-  const action = typeof symCfg.manualAction === 'string' ? symCfg.manualAction : 'auto';
+  if (!date) return false;
+  const action = typeof symCfg?.manualAction === 'string' ? symCfg.manualAction : 'auto';
   const manualPrice =
-    typeof symCfg.manualEntryPrice === 'number' &&
+    typeof symCfg?.manualEntryPrice === 'number' &&
     Number.isFinite(symCfg.manualEntryPrice) &&
     symCfg.manualEntryPrice > 0
       ? symCfg.manualEntryPrice
       : null;
-  const isOvernight = symCfg.manualIsOvernight === true;
+  const isOvernight = symCfg?.manualIsOvernight === true;
   // 使用不含日期的指纹并持久化至 positions.json：重启或次日开盘绝不重复注入旧手工指令制造幽灵持仓；
-  // 用户修改参数或切回 auto 再重新选择时指纹变化才会再次生效
+  // 用户修改参数、切回 auto 或移除该标的 perSymbol 项时重置持久化指纹
   const sig = `${action}|${manualPrice ?? ''}|${isOvernight}`;
   const prevSig = bucket.fusionManualApplied[symbol];
   if (prevSig === sig) return false;

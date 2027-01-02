@@ -128,9 +128,7 @@ export function PluginsSection({
           : {}),
       });
       if (!res.ok) {
-        if (res.mismatch) {
-          setImportMismatch(res.mismatch);
-        }
+        setImportMismatch(res.mismatch ?? null);
         setImportError(res.error ?? '插件导入失败');
         return;
       }

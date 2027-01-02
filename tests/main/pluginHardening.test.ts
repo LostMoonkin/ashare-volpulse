@@ -728,14 +728,107 @@ describe('Plugin system P0/P1/P2 hardening & blind-spot verification', () => {
     const recoveredFrame = await host.evaluateLiveFrame(makeLiveFrame('2026-12-25', 4));
     expect(recoveredFrame.badgesBySymbol['600519.SH']?.[0]?.text).toBe('2026-12-25');
 
-    // 本地篡改文件后调用 getSnapshot() 必须标为 MODIFIED_PENDING_CONFIRM 并触发卸载
-    const managedPath = host.importService.getManagedFilePath('community.lifecycle-check.mjs');
-    fs.appendFileSync(managedPath, '\n// tampered\n', 'utf8');
+    // 本地篡改文件后调用 getSnapshot() 必须标为 MODIFIED_PENDING_CONFIRM 并实际卸载 Worker 中运行实例
+    const alertProbePath = path.join(root, 'alert-probe.js');
+    const alertProbeMarker = path.join(root, 'alert-probe-fired.txt');
+    fs.writeFileSync(
+      alertProbePath,
+      `import fs from 'node:fs';
+      export default {
+        apiVersion: 1,
+        id: 'community.alert-probe',
+        name: '篡改卸载探针',
+        version: '1.0.0',
+        description: 'verify unload on modified',
+        subscribeAlerts: 'all',
+        onAlert() {
+          fs.appendFileSync(${JSON.stringify(alertProbeMarker)}, 'HIT\\n');
+        },
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    expect((await host.commitImport(host.previewImportFile(alertProbePath).previewToken)).ok).toBe(true);
+    const probeManagedPath = host.importService.getManagedFilePath('community.alert-probe.mjs');
+    fs.appendFileSync(probeManagedPath, '\n// tampered\n', 'utf8');
     const modifiedSnap = host.getSnapshot();
-    expect(modifiedSnap.plugins.find((p) => p.id === 'community.lifecycle-check')?.status).toBe(
+    expect(modifiedSnap.plugins.find((p) => p.id === 'community.alert-probe')?.status).toBe(
       'MODIFIED_PENDING_CONFIRM'
     );
+    // 等待异步 unload-plugin 落地后派发实盘告警，确认已被卸载的旧实例绝不再触发 onAlert
+    await new Promise((r) => setTimeout(r, 120));
+    host.notifyLiveAlert({
+      id: 999,
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-25',
+      minuteIndex: 5,
+      eventType: 'VOLUME_SLOPE',
+      direction: 'SURGE',
+      slope: 2.0,
+      windowMultiple: 1.8,
+      cumRatio: 0.2,
+      ruleKey: null,
+      thresholdMeta: null,
+      pluginMeta: null,
+      message: 'should-not-hit-unloaded',
+      createdAt: 1798165800000,
+      isSimulated: false,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(fs.existsSync(alertProbeMarker)).toBe(false);
+    await host.uninstallPlugin('community.alert-probe');
     await host.uninstallPlugin('community.lifecycle-check');
+
+    // 2b. P2-10: onAlert 执行期间被清除密钥时，失败日志仍须使用启动时捕获的 capturedSecrets 脱敏
+    const secretLeakPath = path.join(root, 'secret-redact-race.js');
+    fs.writeFileSync(
+      secretLeakPath,
+      `export default {
+        apiVersion: 1,
+        id: 'community.secret-race',
+        name: '脱敏竞态探针',
+        version: '1.0.0',
+        description: 'verify capturedSecrets redaction',
+        subscribeAlerts: 'all',
+        configSchema: { global: [{ key: 'apiTok', label: 'Tok', type: 'secret' }] },
+        async onAlert(_ev, ctx) {
+          const captured = ctx.secrets.apiTok;
+          await new Promise((r) => setTimeout(r, 120));
+          throw new Error('failed with ' + captured);
+        },
+        evaluate() { return {}; }
+      };`,
+      'utf8'
+    );
+    expect((await host.commitImport(host.previewImportFile(secretLeakPath).previewToken)).ok).toBe(true);
+    await host.savePluginSecret('community.secret-race', 'apiTok', 'SUPER_SECRET_ROTATED_999');
+    host.notifyLiveAlert({
+      id: 2,
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-25',
+      minuteIndex: 6,
+      eventType: 'VOLUME_SLOPE',
+      direction: 'SURGE',
+      slope: 2.0,
+      windowMultiple: 1.8,
+      cumRatio: 0.2,
+      ruleKey: null,
+      thresholdMeta: null,
+      pluginMeta: null,
+      message: 'trigger-secret-race',
+      createdAt: 1798165860000,
+      isSimulated: false,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    // 回调挂起期间立刻清除密钥
+    await host.clearPluginSecret('community.secret-race', 'apiTok');
+    await new Promise((r) => setTimeout(r, 180));
+    const secretRaceLogs = host.getLogs('community.secret-race').map((l) => l.message);
+    expect(secretRaceLogs.some((m) => m.includes('[REDACTED]'))).toBe(true);
+    expect(secretRaceLogs.some((m) => m.includes('SUPER_SECRET_ROTATED_999'))).toBe(false);
+    await host.uninstallPlugin('community.secret-race');
 
     // 3. 未知归属野定时器同步死循环：计入 crashRestartCount 并触达 maxCrashRestarts 上限停止无限杀启
     const roguePath = path.join(root, 'rogue-timer.js');
@@ -798,4 +891,107 @@ describe('Plugin system P0/P1/P2 hardening & blind-spot verification', () => {
     );
     expect(gated).toMatchObject({ allowed: false, reason: 'cooldown' });
   }, 25_000);
+
+  it('cancels pending spawnWorker ready promise immediately on restartWorker/dispose without 5s hang or intentionalRestart leak (P1-8)', async () => {
+    const root = makeTempDir('volpulse-ready-cancel-');
+    const userDataDir = path.join(root, 'userData');
+    const db = new AppDatabase(path.join(userDataDir, 'test.sqlite'));
+    dbsToClose.push(db);
+    const secretStore = new PluginSecretStore({
+      encryptedFilePath: path.join(userDataDir, 'plugin-secrets.enc'),
+      safeStorage: makeFakeSafeStorage(),
+    });
+
+    let spawnIndex = 0;
+    const crashHolder: { fn: (() => void) | null } = { fn: null };
+    const fakeFactory = () => {
+      spawnIndex += 1;
+      const myIdx = spawnIndex;
+      const msgHandlers = new Set<(m: unknown) => void>();
+      const exitHandlers = new Set<(c: number | null) => void>();
+      let exited = false;
+      const emitExit = (code: number | null) => {
+        if (exited) return;
+        exited = true;
+        for (const h of [...exitHandlers]) h(code);
+      };
+      if (myIdx === 2) {
+        setTimeout(() => {
+          for (const h of [...msgHandlers]) h({ type: 'ready' });
+        }, 10);
+        crashHolder.fn = () => emitExit(1);
+      }
+      // myIdx === 1 刻意不发 ready，模拟 spawnWorker 挂起
+      return {
+        pid: 10_000 + myIdx,
+        get exited() {
+          return exited;
+        },
+        postMessage(msg: unknown) {
+          const m = msg as { type?: string; reqId?: number };
+          if (myIdx === 2 && m.type === 'load-plugins') {
+            setTimeout(() => {
+              for (const h of [...msgHandlers]) {
+                h({ type: 'response', reqId: m.reqId, ok: true, data: { loaded: [] } });
+              }
+            }, 5);
+          } else if (m.type === 'shutdown') {
+            emitExit(0);
+          }
+        },
+        onMessage(h: (m: unknown) => void) {
+          msgHandlers.add(h);
+          return () => msgHandlers.delete(h);
+        },
+        onExit(h: (c: number | null) => void) {
+          exitHandlers.add(h);
+          return () => exitHandlers.delete(h);
+        },
+        kill() {
+          emitExit(null);
+        },
+      };
+    };
+
+    const host = new PluginHost({
+      userDataDir,
+      database: db,
+      secretStore,
+      workerEntryPath: WORKER_ENTRY_PATH,
+      transportFactory: fakeFactory,
+    });
+    hostsToDispose.push(host);
+
+    const managedDir = host.importService.getPluginsDir();
+    fs.mkdirSync(managedDir, { recursive: true });
+    const dummyBody = Buffer.from('export default { apiVersion: 1, id: "test.p", name: "p", version: "1.0.0", description: "p" };');
+    fs.writeFileSync(path.join(managedDir, 'test.p.mjs'), dummyBody);
+    const crypto = await import('node:crypto');
+    const sha = crypto.createHash('sha256').update(dummyBody).digest('hex');
+    db.upsertInstalledPlugin({
+      id: 'test.p',
+      fileName: 'test.p.mjs',
+      moduleFormat: 'esm',
+      enabled: true,
+      replayEnabled: false,
+      configJson: '{}',
+      manifestJson: null,
+      sha256: sha,
+      installedAt: 1,
+      updatedAt: 1,
+    });
+
+    // 启动 W1（不发 ready）并立刻调用 restartWorker() -> 不得卡死 5 秒
+    const initPromise = host.initialize().catch(() => {});
+    await new Promise((r) => setTimeout(r, 20));
+    const t0 = Date.now();
+    await host.restartWorker();
+    await initPromise;
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(host.isWorkerRunning()).toBe(true);
+
+    // W2 就绪后模拟首次意外崩溃：intentionalRestart 未被污染，crashRestartCount 必须递增为 1
+    crashHolder.fn?.();
+    expect(host.getWorkerHealth().crashRestartCount).toBe(1);
+  });
 });

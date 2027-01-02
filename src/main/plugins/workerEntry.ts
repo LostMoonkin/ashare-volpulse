@@ -648,6 +648,7 @@ async function handleEvaluateLiveFrame(
       rt.liveState = {};
       rt.lastLiveTradeDate = frame.tradeDate;
       if (typeof rt.plugin.onDayStart === 'function') {
+        const capturedSecrets: PluginSecretsMap = Object.freeze({ ...rt.spec.secrets });
         const dayStartCtx: PluginDayStartContext = {
           pluginId: rt.manifest.id,
           mode: 'LIVE',
@@ -655,12 +656,12 @@ async function handleEvaluateLiveFrame(
           tradeDate: frame.tradeDate,
           prevTradeDate: frame.prevTradeDate,
           config: deepFreeze(structuredClone(rt.spec.config)),
-          secrets: Object.freeze({ ...rt.spec.secrets }),
+          secrets: capturedSecrets,
           state: rt.liveState,
           store: rt.liveStore,
           dataDir: rt.spec.dataDir,
           helpers,
-          log: createScopedLogger(rt.manifest.id, rt.spec.secrets, 'LIVE', rt.logs),
+          log: createScopedLogger(rt.manifest.id, capturedSecrets, 'LIVE', rt.logs),
         };
         const dayStartFn = rt.plugin.onDayStart;
         void Promise.resolve()
@@ -669,7 +670,7 @@ async function handleEvaluateLiveFrame(
             const msg = err instanceof Error ? err.message : String(err);
             appendAndEmitLog(
               pluginId,
-              rt.spec.secrets,
+              capturedSecrets,
               'error',
               `onDayStart 执行异常: ${msg}`,
               'LIVE',

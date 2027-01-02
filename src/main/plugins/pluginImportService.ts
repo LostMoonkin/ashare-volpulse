@@ -469,19 +469,25 @@ export class PluginImportService {
       const realExistingVersion = existing ? this.resolveExistingVersion(existing) : null;
       const realInheritedSecretCount = existing ? this.secretStore.getSecretCount(manifest.id) : 0;
 
-      // 严格校验静态预览 id / version 与运行时导出一致性：
-      // 动态构造导致 staticMeta.id === null 或 version === null 时绝不放行，必须二次确认并展示真实覆盖/密钥继承信息
-      const idMismatch = cached.staticMeta.id !== manifest.id;
-      const versionMismatch = cached.staticMeta.version !== manifest.version;
-
-      if (idMismatch || versionMismatch) {
-        if (!options?.confirmMismatch || !cached.validatedMismatch) {
-          // 首次出现不符（或未经首次披露直接传 confirmMismatch）：缓存已校验的 (runtimeId, runtimeVersion) 并要求用户核实
-          cached.validatedMismatch = {
-            runtimeId: manifest.id,
-            runtimeVersion: manifest.version,
-            manifest,
+      // 1. 若该令牌此前已发生过 mismatch 并绑定过首次校验结果，二次校验必须与首次完全一致
+      //    （即使插件在第二次执行时切回 staticMeta 亦必须硬拒绝并作废令牌，彻底阻断状态切换攻击）
+      if (cached.validatedMismatch) {
+        if (
+          manifest.id !== cached.validatedMismatch.runtimeId ||
+          manifest.version !== cached.validatedMismatch.runtimeVersion
+        ) {
+          try {
+            if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+          } catch {
+            // 忽略
+          }
+          this.previewCache.delete(previewToken);
+          return {
+            ok: false,
+            error: `检测到插件在二次校验时动态篡改了导出元信息（首次 ${cached.validatedMismatch.runtimeId}@${cached.validatedMismatch.runtimeVersion}，本次 ${manifest.id}@${manifest.version}），已硬拒绝安装并作废预览令牌。`,
           };
+        }
+        if (!options?.confirmMismatch) {
           try {
             if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
           } catch {
@@ -504,23 +510,42 @@ export class PluginImportService {
                 : '插件运行时导出的 id 或 version 与静态源码预览不一致，请二次确认后再安装。',
           };
         }
+      }
 
-        // 防有状态插件在二次校验时切换导出 ID/版本劫持已有插件密钥：必须与首次校验结果完全一致
-        if (
-          manifest.id !== cached.validatedMismatch.runtimeId ||
-          manifest.version !== cached.validatedMismatch.runtimeVersion
-        ) {
-          try {
-            if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
-          } catch {
-            // 忽略
-          }
-          this.previewCache.delete(previewToken);
-          return {
-            ok: false,
-            error: `检测到插件在二次校验时动态篡改了导出元信息（首次 ${cached.validatedMismatch.runtimeId}@${cached.validatedMismatch.runtimeVersion}，本次 ${manifest.id}@${manifest.version}），已硬拒绝安装并作废预览令牌。`,
-          };
+      // 2. 严格校验静态预览 id / version 与运行时导出一致性：
+      //    动态构造导致 staticMeta.id === null 或 version === null 时绝不放行，必须二次确认并展示真实覆盖/密钥继承信息
+      const idMismatch = cached.staticMeta.id !== manifest.id;
+      const versionMismatch = cached.staticMeta.version !== manifest.version;
+
+      if ((idMismatch || versionMismatch) && !cached.validatedMismatch) {
+        // 首次出现不符（即便调用方提前传了 confirmMismatch=true 也不得跳过首次披露）：
+        // 缓存已校验的 (runtimeId, runtimeVersion) 并要求用户核实后再提交
+        cached.validatedMismatch = {
+          runtimeId: manifest.id,
+          runtimeVersion: manifest.version,
+          manifest,
+        };
+        try {
+          if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+        } catch {
+          // 忽略
         }
+        return {
+          ok: false,
+          mismatch: {
+            staticId: cached.staticMeta.id,
+            runtimeId: manifest.id,
+            staticVersion: cached.staticMeta.version,
+            runtimeVersion: manifest.version,
+            isExisting: Boolean(existing),
+            existingVersion: realExistingVersion,
+            inheritedSecretCount: realInheritedSecretCount,
+          },
+          error:
+            cached.staticMeta.id === null || cached.staticMeta.version === null
+              ? '插件 id 或 version 无法在零执行阶段静态识别（疑似动态构造），请核实运行时实际导出并二次确认后再安装。'
+              : '插件运行时导出的 id 或 version 与静态源码预览不一致，请二次确认后再安装。',
+        };
       }
 
       const targetFileName = `${manifest.id}${ext}`;
