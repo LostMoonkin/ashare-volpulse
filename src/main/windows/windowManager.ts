@@ -18,6 +18,7 @@ import type {
   WindowPosition,
   WindowSize,
 } from '../../shared/types';
+import { installWebContentsSecurityGuards } from './navigationGuard';
 import {
   clampHudOpacity,
   clampHudStandardSize,
@@ -164,8 +165,12 @@ export class WindowManager {
   private suppressStateEvents = false;
   private isApplyingModeBounds = false;
   private isQuitting = false;
+  private displayListenersAttached = false;
   private moveSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly onDisplayTopologyChanged = (): void => {
+    this.handleDisplayTopologyChanged();
+  };
 
   constructor(options: WindowManagerOptions) {
     this.options = options;
@@ -201,8 +206,15 @@ export class WindowManager {
 
   isDetailVisible(): boolean {
     return Boolean(
-      this.detailWindow && !this.detailWindow.isDestroyed() && this.detailWindow.isVisible()
+      this.detailWindow &&
+        !this.detailWindow.isDestroyed() &&
+        this.detailWindow.isVisible() &&
+        !(typeof this.detailWindow.isMinimized === 'function' && this.detailWindow.isMinimized())
     );
+  }
+
+  getDetailWindow(): BrowserWindow | null {
+    return this.detailWindow && !this.detailWindow.isDestroyed() ? this.detailWindow : null;
   }
 
   isDetailWindow(win: BrowserWindow): boolean {
@@ -386,6 +398,110 @@ export class WindowManager {
     win.setBounds(nextBounds);
   }
 
+  private ensureDisplayListeners(): void {
+    if (this.displayListenersAttached) return;
+    if (typeof screen?.on === 'function') {
+      screen.on('display-removed', this.onDisplayTopologyChanged);
+      screen.on('display-metrics-changed', this.onDisplayTopologyChanged);
+      this.displayListenersAttached = true;
+    }
+  }
+
+  private detachDisplayListeners(): void {
+    if (!this.displayListenersAttached) return;
+    if (typeof screen?.removeListener === 'function') {
+      screen.removeListener('display-removed', this.onDisplayTopologyChanged);
+      screen.removeListener('display-metrics-changed', this.onDisplayTopologyChanged);
+    }
+    this.displayListenersAttached = false;
+  }
+
+  /**
+   * 响应显示器热插拔、分辨率/DPI 变化或系统休眠唤醒：
+   * - 重新计算并更新 HUD 最大/最小尺寸约束，把离屏或超宽的 HUD 拉回当前可见工作区
+   * - 把可见且未最小化的离屏详情浮层拉回可见工作区
+   */
+  handleDisplayTopologyChanged(): void {
+    const { workAreas, primaryWorkArea } = this.getDisplayMetrics();
+
+    if (this.hudWindow && !this.hudWindow.isDestroyed()) {
+      const win = this.hudWindow;
+      const current = win.getBounds();
+      const zoomFactor = clampUiZoomFactor(this.settings.uiZoomFactor);
+      const minSize = getHudMinSizeForMode(this.settings.hudMode, zoomFactor);
+      const maxSize = getHudMaxSizeForMode(this.settings.hudMode, zoomFactor);
+      const safeBounds = resolveHudBounds(
+        { x: current.x, y: current.y },
+        { width: current.width || minSize.width, height: current.height || minSize.height },
+        workAreas,
+        primaryWorkArea
+      );
+      const targetWa = findTargetWorkArea(safeBounds, workAreas, primaryWorkArea);
+      const finalMinW = Math.min(minSize.width, safeBounds.width);
+      const finalMinH = Math.min(minSize.height, safeBounds.height);
+      const finalMaxW =
+        this.settings.hudMode === 'minimal'
+          ? Math.min(maxSize.width, safeBounds.width)
+          : Math.max(
+              finalMinW,
+              safeBounds.width,
+              Math.min(maxSize.width, Math.max(1, Math.round(targetWa.width)))
+            );
+      const finalMaxH =
+        this.settings.hudMode === 'minimal'
+          ? Math.min(maxSize.height, safeBounds.height)
+          : Math.max(
+              finalMinH,
+              safeBounds.height,
+              Math.min(maxSize.height, Math.max(1, Math.round(targetWa.height)))
+            );
+
+      this.isApplyingModeBounds = true;
+      try {
+        if (this.settings.hudMode === 'minimal') {
+          win.setResizable(true);
+        }
+        if (typeof win.setMaximumSize === 'function') {
+          win.setMaximumSize(
+            Math.max(finalMaxW, current.width),
+            Math.max(finalMaxH, current.height)
+          );
+        }
+        win.setMinimumSize(
+          Math.min(finalMinW, current.width),
+          Math.min(finalMinH, current.height)
+        );
+        if (
+          safeBounds.x !== current.x ||
+          safeBounds.y !== current.y ||
+          safeBounds.width !== current.width ||
+          safeBounds.height !== current.height
+        ) {
+          win.setBounds(safeBounds);
+        }
+        win.setMinimumSize(finalMinW, finalMinH);
+        if (typeof win.setMaximumSize === 'function') {
+          win.setMaximumSize(finalMaxW, finalMaxH);
+        }
+        if (this.settings.hudMode === 'minimal') {
+          win.setResizable(false);
+        }
+      } finally {
+        this.isApplyingModeBounds = false;
+      }
+
+      if (safeBounds.x !== current.x || safeBounds.y !== current.y) {
+        const pos: WindowPosition = { x: safeBounds.x, y: safeBounds.y };
+        this.settings = { ...this.settings, hudPosition: pos };
+        this.options.onHudPositionCommitted(pos);
+      }
+    }
+
+    if (this.detailWindow && !this.detailWindow.isDestroyed() && this.isDetailVisible()) {
+      this.ensureDetailInVisibleWorkArea(this.detailWindow, false);
+    }
+  }
+
   private loadView(win: BrowserWindow, view: 'hud' | 'detail'): void {
     if (this.options.rendererDevUrl) {
       const url = new URL(this.options.rendererDevUrl);
@@ -458,6 +574,12 @@ export class WindowManager {
     win.setOpacity(clampHudOpacity(this.settings.hudOpacity));
     this.applyWindowPinning(win, this.settings.alwaysOnTop);
     this.applyZoomToWebContents(win);
+    this.ensureDisplayListeners();
+    installWebContentsSecurityGuards(win.webContents, {
+      rendererHtmlPath: this.options.rendererHtmlPath,
+      rendererDevUrl: this.options.rendererDevUrl,
+      platform: this.platform,
+    });
 
     win.once('ready-to-show', () => {
       if (win.isDestroyed()) return;
@@ -498,12 +620,12 @@ export class WindowManager {
     });
 
     win.on('moved', () => {
-      if (win.isDestroyed() || this.isApplyingModeBounds) return;
+      if (win.isDestroyed() || this.isApplyingModeBounds || this.isQuitting) return;
       this.scheduleMoveSave();
     });
 
     win.on('resized', () => {
-      if (win.isDestroyed() || this.isApplyingModeBounds) return;
+      if (win.isDestroyed() || this.isApplyingModeBounds || this.isQuitting) return;
       if (this.settings.hudMode !== 'standard') return;
       this.scheduleResizeSave();
     });
@@ -584,6 +706,12 @@ export class WindowManager {
 
     this.applyWindowPinning(win, this.settings.alwaysOnTop);
     this.applyZoomToWebContents(win);
+    this.ensureDisplayListeners();
+    installWebContentsSecurityGuards(win.webContents, {
+      rendererHtmlPath: this.options.rendererHtmlPath,
+      rendererDevUrl: this.options.rendererDevUrl,
+      platform: this.platform,
+    });
 
     win.once('ready-to-show', () => {
       if (win.isDestroyed()) return;
@@ -597,7 +725,7 @@ export class WindowManager {
       }
     });
 
-    // 失焦不销毁、不自动隐藏；拦截缩放热键并支持 Esc（无页内模态框时）隐藏
+    // 失焦不销毁、不自动隐藏；拦截缩放热键并支持 Esc（非中文输入法组合态且无页内模态框时）隐藏
     win.webContents.on('before-input-event', (event, input) => {
       const zoomAction = resolveZoomShortcutAction(input, this.platform);
       if (zoomAction) {
@@ -605,7 +733,12 @@ export class WindowManager {
         this.options.onZoomShortcut?.(zoomAction, 'detail');
         return;
       }
-      if (input.type === 'keyDown' && input.key === 'Escape' && !this.detailEscapeSuppressed) {
+      if (
+        input.type === 'keyDown' &&
+        input.key === 'Escape' &&
+        !input.isComposing &&
+        !this.detailEscapeSuppressed
+      ) {
         event.preventDefault();
         this.hideDetail();
       }
@@ -623,6 +756,10 @@ export class WindowManager {
     win.on('restore', () => {
       this.emitStateChanged();
       this.options.onDetailShown?.();
+    });
+    win.on('minimize', () => {
+      this.emitStateChanged();
+      this.options.onDetailHidden?.();
     });
     win.on('hide', () => {
       this.emitStateChanged();
@@ -1121,7 +1258,8 @@ export class WindowManager {
   }
 
   destroyAll(): void {
-    this.prepareForQuit();
+    this.prepareForQuit({ skipFlush: this.isQuitting });
+    this.detachDisplayListeners();
     if (this.detailWindow && !this.detailWindow.isDestroyed()) {
       this.detailWindow.destroy();
     }

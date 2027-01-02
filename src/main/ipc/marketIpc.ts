@@ -1,10 +1,12 @@
 import { IPC_CHANNELS } from '../../shared/ipc';
 import type { BootstrapState, MonitorConfig } from '../../shared/types';
+import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
 
 /** 注册市场行情、标的检索、监控配置与启动/留存统计 IPC */
 export function registerMarketIpcHandlers(ctx: MainIpcContext): void {
-  const { ipcMain, runtime } = ctx;
+  const { runtime } = ctx;
+  const ipcMain = getGuardedIpcMain(ctx);
 
   ipcMain.handle(IPC_CHANNELS.APP_GET_BOOTSTRAP_STATE, async (): Promise<BootstrapState> => {
     if (!runtime.database || !runtime.secretStore) {
@@ -46,7 +48,14 @@ export function registerMarketIpcHandlers(ctx: MainIpcContext): void {
     IPC_CHANNELS.TICKER_SEARCH,
     async (_event, keyword: string, limit?: number) => {
       if (!runtime.scheduler) return [];
-      return runtime.scheduler.searchTickers(keyword, limit);
+      if (typeof keyword !== 'string') return [];
+      const safeKeyword = keyword.trim().slice(0, 64);
+      if (!safeKeyword) return [];
+      const safeLimit =
+        typeof limit === 'number' && Number.isFinite(limit)
+          ? Math.max(1, Math.min(50, Math.round(limit)))
+          : 20;
+      return runtime.scheduler.searchTickers(safeKeyword, safeLimit);
     }
   );
 
@@ -62,6 +71,9 @@ export function registerMarketIpcHandlers(ctx: MainIpcContext): void {
     async (_event, patch: Partial<MonitorConfig>): Promise<MonitorConfig> => {
       if (!runtime.monitorSettingsStore) {
         throw new Error('MonitorSettingsStore is not initialized.');
+      }
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new Error('监控配置参数无效，必须为对象。');
       }
       const next = runtime.monitorSettingsStore.update(patch);
       ctx.applyMonitorConfigToScheduler(next);

@@ -339,6 +339,17 @@ export function requestQuit(
   app.quit();
 }
 
+function resetDatabaseBackedStores(rt: MainRuntimeContainer): void {
+  rt.watchlistService = null;
+  rt.monitorSettingsStore = null;
+  rt.settingsStore = null;
+  rt.secretStore = null;
+  rt.customProviderSettingsStore = null;
+  rt.customProviderTokenStore = null;
+  rt.customHttpProvider = null;
+  rt.pluginSecretStore = null;
+}
+
 export function disposeRuntimeServices(
   rt: MainRuntimeContainer,
   options?: { destroyWindows?: boolean; disposeUpdater?: boolean }
@@ -370,6 +381,61 @@ export function disposeRuntimeServices(
   }
   rt.database?.close();
   rt.database = null;
+  resetDatabaseBackedStores(rt);
+}
+
+/**
+ * 优雅异步停止运行时服务：
+ * - 先停止轮询、回放、托盘、老板键与告警派发
+ * - 等待 pluginHost.dispose()（含插件异步 onDispose 落盘与 UtilityProcess 退出，释放 app.asar 句柄，带 4s 兜底上限）
+ * - 再按需销毁窗口、关闭 SQLite 连接并置空所有依赖数据库的 Store 引用
+ */
+export async function disposeRuntimeServicesAsync(
+  rt: MainRuntimeContainer,
+  options?: { destroyWindows?: boolean; disposeUpdater?: boolean; pluginDisposeTimeoutMs?: number }
+): Promise<void> {
+  if (options?.disposeUpdater !== false) {
+    rt.updateService?.dispose();
+    rt.updateService = null;
+  }
+  rt.bossKeyManager?.unregister();
+  rt.bossKeyManager = null;
+  rt.trayManager?.destroy();
+  rt.trayManager = null;
+  rt.replayEngine?.stop();
+  rt.replayEngine = null;
+  rt.interactiveReplayController?.dispose();
+  rt.interactiveReplayController = null;
+  rt.scheduler?.stop();
+  rt.scheduler = null;
+  rt.alertDispatcher?.dispose();
+  rt.alertDispatcher = null;
+  rt.hithinkProvider = null;
+
+  const pluginHost = rt.pluginHost;
+  rt.pluginHost = null;
+  if (pluginHost) {
+    const timeoutMs = Math.max(200, options?.pluginDisposeTimeoutMs ?? 4000);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        pluginHost.dispose().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  if (options?.destroyWindows) {
+    rt.windowManager?.destroyAll();
+    rt.windowManager = null;
+  }
+  rt.database?.close();
+  rt.database = null;
+  resetDatabaseBackedStores(rt);
 }
 
 export function resolveDetailWindowIcon(mainDir: string): string | NativeImage | undefined {
@@ -429,19 +495,7 @@ export function createUninstallCleanupContext(rt: MainRuntimeContainer): Uninsta
       rt.isCleanupQuitting = true;
       rt.cleanupSuppressAlerts = true;
       rt.windowManager?.prepareForQuit({ skipFlush: true });
-      if (rt.pluginHost) {
-        await rt.pluginHost.dispose().catch(() => {});
-        rt.pluginHost = null;
-      }
-      disposeRuntimeServices(rt, { destroyWindows: false });
-      rt.watchlistService = null;
-      rt.monitorSettingsStore = null;
-      rt.settingsStore = null;
-      rt.secretStore = null;
-      rt.customProviderSettingsStore = null;
-      rt.customProviderTokenStore = null;
-      rt.customHttpProvider = null;
-      rt.pluginSecretStore = null;
+      await disposeRuntimeServicesAsync(rt, { destroyWindows: false });
     },
   };
 }

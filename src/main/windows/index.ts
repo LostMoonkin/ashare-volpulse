@@ -1,3 +1,8 @@
+export {
+  installWebContentsSecurityGuards,
+  isAllowedRendererUrl,
+  type RendererUrlAllowlistOptions,
+} from './navigationGuard';
 export { ShellSettingsStore } from './shellSettingsStore';
 export {
   clampHudOpacity,

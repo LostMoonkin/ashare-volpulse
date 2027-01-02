@@ -30,16 +30,18 @@ interface MockBrowserWindowInstance {
   focusCalls: number;
   restoreCalls: number;
   sentMessages: Array<{ channel: string; payload: unknown }>;
+  windowOpenHandler: ((details: { url: string }) => { action: string }) | null;
   emitWindowEvent: (event: string, ...args: unknown[]) => void;
   emitWebContentsEvent: (event: string, ...args: unknown[]) => void;
 }
 
-const { mockWindows, mockDisplays } = vi.hoisted(() => ({
+const { mockWindows, mockDisplays, screenListeners } = vi.hoisted(() => ({
   mockWindows: [] as MockBrowserWindowInstance[],
   mockDisplays: [
     { workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
     { workArea: { x: 1920, y: 0, width: 1920, height: 1040 } },
   ],
+  screenListeners: new Map<string, Array<(...args: unknown[]) => void>>(),
 }));
 
 vi.mock('electron', () => ({
@@ -47,6 +49,18 @@ vi.mock('electron', () => ({
   screen: {
     getAllDisplays: vi.fn(() => mockDisplays),
     getPrimaryDisplay: vi.fn(() => mockDisplays[0]),
+    on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
+      const list = screenListeners.get(event) ?? [];
+      list.push(cb);
+      screenListeners.set(event, list);
+    }),
+    removeListener: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
+      const list = screenListeners.get(event) ?? [];
+      screenListeners.set(
+        event,
+        list.filter((fn) => fn !== cb)
+      );
+    }),
   },
   BrowserWindow: vi.fn(function (this: unknown, opts: Record<string, unknown>) {
     const winListeners = new Map<string, Array<(...args: unknown[]) => void>>();
@@ -100,6 +114,7 @@ vi.mock('electron', () => ({
       focusCalls: 0,
       restoreCalls: 0,
       sentMessages: [],
+      windowOpenHandler: null,
       emitWindowEvent: (event, ...args) => emit(winListeners, event, args),
       emitWebContentsEvent: (event, ...args) => emit(wcListeners, event, args),
     };
@@ -107,6 +122,9 @@ vi.mock('electron', () => ({
     const proxy = {
       webContents: {
         on: (event: string, cb: (...args: unknown[]) => void) => addListener(wcListeners, event, cb),
+        setWindowOpenHandler: vi.fn((handler: (details: { url: string }) => { action: string }) => {
+          instance.windowOpenHandler = handler;
+        }),
         send: (channel: string, payload: unknown) => {
           instance.sentMessages.push({ channel, payload });
         },
@@ -232,6 +250,7 @@ function makeSettings(overrides?: Partial<DesktopShellSettings>): DesktopShellSe
 afterEach(() => {
   vi.useRealTimers();
   mockWindows.length = 0;
+  screenListeners.clear();
   mockDisplays.length = 0;
   mockDisplays.push(
     { workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
@@ -852,5 +871,132 @@ describe('WindowManager', () => {
     expect(onPositionCommitted).toHaveBeenCalledWith({ x: 120, y: 140 });
     expect(hud.bounds.x).toBe(120);
     expect(hud.bounds.width).toBe(Math.round(HUD_MIN_WIDTH * 1.25));
+  });
+
+  it('installs navigation, window-open, redirect, and webview security guards on HUD and detail windows (P0-1)', () => {
+    const rendererHtmlPath =
+      process.platform === 'win32'
+        ? 'D:\\Apps\\ashare-volpulse\\resources\\app.asar\\out\\renderer\\index.html'
+        : '/app/out/renderer/index.html';
+    const allowedFileUrl =
+      process.platform === 'win32'
+        ? 'file:///D:/Apps/ashare-volpulse/resources/app.asar/out/renderer/index.html?view=hud'
+        : 'file:///app/out/renderer/index.html?view=hud';
+
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath,
+      initialSettings: makeSettings(),
+      onHudPositionCommitted: vi.fn(),
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    wm.openDetail({ tab: 'chart' });
+    const hud = mockWindows[0];
+    const detail = mockWindows[1];
+
+    // 1) window.open 一律拒绝
+    expect(hud.windowOpenHandler?.({ url: 'https://evil.example' })).toEqual({ action: 'deny' });
+    expect(detail.windowOpenHandler?.({ url: 'https://evil.example' })).toEqual({
+      action: 'deny',
+    });
+
+    // 2) will-navigate / will-redirect 拒绝外部与任意本地文件，放行本应用入口页
+    for (const win of [hud, detail]) {
+      const badNav = { preventDefault: vi.fn() };
+      win.emitWebContentsEvent('will-navigate', badNav, 'https://evil.example/drop');
+      expect(badNav.preventDefault).toHaveBeenCalledTimes(1);
+
+      const badLocalNav = { preventDefault: vi.fn() };
+      win.emitWebContentsEvent('will-navigate', badLocalNav, 'file:///C:/Users/alice/evil.html');
+      expect(badLocalNav.preventDefault).toHaveBeenCalledTimes(1);
+
+      const badRedirect = { preventDefault: vi.fn() };
+      win.emitWebContentsEvent('will-redirect', badRedirect, 'javascript:alert(1)');
+      expect(badRedirect.preventDefault).toHaveBeenCalledTimes(1);
+
+      const okNav = { preventDefault: vi.fn() };
+      win.emitWebContentsEvent('will-navigate', okNav, allowedFileUrl);
+      expect(okNav.preventDefault).not.toHaveBeenCalled();
+
+      // 3) will-attach-webview 一律拒绝
+      const webviewEvt = { preventDefault: vi.fn() };
+      win.emitWebContentsEvent('will-attach-webview', webviewEvt);
+      expect(webviewEvt.preventDefault).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('ignores Escape during IME composition, excludes minimized state from isDetailVisible, and pulls off-screen windows back on display removal (P2-16, P3-2)', () => {
+    const onStateChanged = vi.fn();
+    const onDetailHidden = vi.fn();
+    const onDetailShown = vi.fn();
+    const onPositionCommitted = vi.fn();
+
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings({ hudPosition: { x: 2400, y: 120 } }),
+      platform: 'win32',
+      onHudPositionCommitted: onPositionCommitted,
+      onStateChanged,
+      onDetailHidden,
+      onDetailShown,
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+    hud.emitWindowEvent('ready-to-show');
+
+    wm.openDetail({ tab: 'settings' });
+    const detail = mockWindows[1];
+    detail.emitWindowEvent('ready-to-show');
+    expect(wm.isDetailVisible()).toBe(true);
+    expect(wm.getDetailWindow()).not.toBeNull();
+
+    // 1) 中文输入法组合态（isComposing: true）按 Escape 不得隐藏详情窗
+    const imeEsc = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', imeEsc, {
+      type: 'keyDown',
+      key: 'Escape',
+      isComposing: true,
+    });
+    expect(imeEsc.preventDefault).not.toHaveBeenCalled();
+    expect(wm.isDetailVisible()).toBe(true);
+
+    // 2) 最小化时 isDetailVisible() 返回 false 并触发 onStateChanged + onDetailHidden；还原后恢复 true
+    onStateChanged.mockClear();
+    onDetailHidden.mockClear();
+    onDetailShown.mockClear();
+    detail.minimized = true;
+    detail.emitWindowEvent('minimize');
+    expect(wm.isDetailVisible()).toBe(false);
+    expect(wm.isDetailMinimized()).toBe(true);
+    expect(onStateChanged).toHaveBeenCalledTimes(1);
+    expect(onDetailHidden).toHaveBeenCalledTimes(1);
+
+    detail.minimized = false;
+    detail.emitWindowEvent('restore');
+    expect(wm.isDetailVisible()).toBe(true);
+    expect(onDetailShown).toHaveBeenCalledTimes(1);
+
+    // 3) 拔掉副屏触发 screen display-removed：HUD 与 Detail 自动拉回主屏且更新最大尺寸
+    expect(hud.bounds.x).toBeGreaterThanOrEqual(1920);
+    detail.bounds.x = 2200;
+    mockDisplays.splice(1, 1);
+    mockDisplays[0] = { workArea: { x: 0, y: 0, width: 1280, height: 720 } };
+    for (const cb of screenListeners.get('display-removed') ?? []) {
+      cb();
+    }
+    expect(hud.bounds.x).toBeLessThan(1280);
+    expect(hud.bounds.x).toBeGreaterThanOrEqual(0);
+    expect(detail.bounds.x).toBeLessThan(1280);
+    expect(detail.bounds.x).toBeGreaterThanOrEqual(0);
+    expect(onPositionCommitted).toHaveBeenCalled();
+
+    // 4) destroyAll 清理 screen 监听器
+    wm.destroyAll();
+    expect(screenListeners.get('display-removed') ?? []).toHaveLength(0);
+    expect(screenListeners.get('display-metrics-changed') ?? []).toHaveLength(0);
   });
 });

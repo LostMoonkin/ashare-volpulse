@@ -9,6 +9,7 @@ export interface GlobalShortcutApi {
 
 export interface BossKeyManagerOptions {
   shortcutApi?: GlobalShortcutApi;
+  platform?: NodeJS.Platform;
   onTrigger: () => void;
   onConflict?: (status: BossKeyStatus) => void;
 }
@@ -40,10 +41,14 @@ const FUNCTION_KEY_REGEX = /^F([1-9]|1[0-9]|2[0-4])$/i;
 /**
  * 规范化并校验 Electron globalShortcut 快捷键：
  * - 去除 `+` 两侧多余空白，统一修饰键大小写
- * - 生成大小写与修饰键顺序无关的 canonicalKey，避免 Windows 下同键变体（如 alt+shift+a）自冲突
+ * - 按运行平台将 CmdOrCtrl/CommandOrControl 归并至等价物理修饰键（macOS -> super，Windows/Linux -> ctrl），
+ *   生成大小写、修饰键顺序与跨平台别名无关的 canonicalKey，避免改绑时触发自冲突
  * - 强制包含至少一个修饰键或使用 F1–F24 功能键，防止裸单键（如 A）劫持全系统键盘输入
  */
-export function normalizeAccelerator(raw: string): NormalizedAcceleratorResult {
+export function normalizeAccelerator(
+  raw: string,
+  platform: NodeJS.Platform = process.platform
+): NormalizedAcceleratorResult {
   const trimmed = raw.trim();
   if (!trimmed) {
     return {
@@ -72,9 +77,15 @@ export function normalizeAccelerator(raw: string): NormalizedAcceleratorResult {
     const cleaned = token.trim();
     const mod = MODIFIER_MAP[cleaned.toLowerCase()];
     if (mod) {
-      if (!seenModifierCanonical.has(mod.canonical)) {
-        seenModifierCanonical.add(mod.canonical);
-        modifiers.push(mod);
+      const effectiveCanonical =
+        mod.canonical === 'cmdorctrl'
+          ? platform === 'darwin'
+            ? 'super'
+            : 'ctrl'
+          : mod.canonical;
+      if (!seenModifierCanonical.has(effectiveCanonical)) {
+        seenModifierCanonical.add(effectiveCanonical);
+        modifiers.push({ display: mod.display, canonical: effectiveCanonical });
       }
     } else {
       mainKeys.push(cleaned);
@@ -133,6 +144,7 @@ const defaultShortcutApi: GlobalShortcutApi = {
  */
 export class BossKeyManager {
   private readonly api: GlobalShortcutApi;
+  private readonly platform: NodeJS.Platform;
   private readonly onTrigger: () => void;
   private readonly onConflict?: (status: BossKeyStatus) => void;
 
@@ -146,6 +158,7 @@ export class BossKeyManager {
 
   constructor(options: BossKeyManagerOptions) {
     this.api = options.shortcutApi ?? defaultShortcutApi;
+    this.platform = options.platform ?? process.platform;
     this.onTrigger = options.onTrigger;
     this.onConflict = options.onConflict;
   }
@@ -155,7 +168,7 @@ export class BossKeyManager {
   }
 
   registerInitial(accelerator: string): BossKeyStatus {
-    const parsed = normalizeAccelerator(accelerator);
+    const parsed = normalizeAccelerator(accelerator, this.platform);
     if (!parsed.valid) {
       this.activeAccelerator = null;
       this.activeCanonicalKey = null;
@@ -217,7 +230,7 @@ export class BossKeyManager {
     committedAccelerator: string | null;
     status: BossKeyStatus;
   } {
-    const parsed = normalizeAccelerator(newAccelerator);
+    const parsed = normalizeAccelerator(newAccelerator, this.platform);
     if (!parsed.valid) {
       this.status = {
         accelerator: this.activeAccelerator ?? this.status.accelerator,

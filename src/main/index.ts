@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, ipcMain, safeStorage, shell, utilityProcess } from 'electron';
+import { app, ipcMain, powerMonitor, safeStorage, shell, utilityProcess } from 'electron';
 import { getShanghaiParts } from '../core/tradingClock';
 import {
   APP_USER_MODEL_ID,
@@ -10,7 +10,7 @@ import {
 } from '../shared/constants';
 import { IPC_CHANNELS } from '../shared/ipc';
 import { AlertDispatcher } from './alerts';
-import { registerAllIpcHandlers } from './ipc';
+import { assertTrustedIpcSender, registerAllIpcHandlers } from './ipc';
 import {
   PluginHost,
   createElectronUtilityProcessTransportFactory,
@@ -37,6 +37,7 @@ import {
   createMainRuntimeContainer,
   createUninstallCleanupContext,
   disposeRuntimeServices,
+  disposeRuntimeServicesAsync,
   handleAlertTriggered,
   handleUiZoomShortcut,
   requestQuit,
@@ -64,6 +65,8 @@ import { UpdateService, writeUpdateStartupHealthMarker } from './updater';
 import {
   ShellSettingsStore,
   WindowManager,
+  installWebContentsSecurityGuards,
+  isAllowedRendererUrl,
   resolvePreloadPath,
   resolveRendererHtmlPath,
 } from './windows';
@@ -144,7 +147,7 @@ async function initServices(): Promise<void> {
       runtime.windowManager?.sendToDetail(IPC_CHANNELS.PLUGIN_STATE_UPDATED, snapshot);
     },
   });
-  await pluginHost.initialize(getShanghaiParts(Date.now()).dateStr);
+  // 延迟到核心窗口就绪并写出 startup-health.json 后再异步加载插件，避免多插件或杀软首扫拖慢启动超过 20s 触发误回滚
   runtime.pluginHost = pluginHost;
 
   runtime.customProviderSettingsStore = new CustomProviderSettingsStore(database);
@@ -405,10 +408,14 @@ async function initServices(): Promise<void> {
     pid: process.pid,
     openPath: (targetPath) => shell.openPath(targetPath),
     showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
-    beforeQuitForUpdate: () => {
+    beforeQuitForUpdate: async () => {
       runtime.cleanupSuppressAlerts = true;
       runtime.windowManager?.prepareForQuit({ skipFlush: false });
-      disposeRuntimeServices(runtime, { destroyWindows: false, disposeUpdater: false });
+      runtime.isCleanupQuitting = true;
+      await disposeRuntimeServicesAsync(runtime, {
+        destroyWindows: false,
+        disposeUpdater: false,
+      });
     },
     requestQuit: () => {
       requestQuit(runtime, { skipFlush: true });
@@ -420,9 +427,15 @@ async function initServices(): Promise<void> {
 }
 
 function registerIpc(): void {
+  const allowedRendererOptions = {
+    rendererHtmlPath: resolveRendererHtmlPath(__dirname),
+    rendererDevUrl: process.env.ELECTRON_RENDERER_URL,
+  };
   registerAllIpcHandlers({
     ipcMain,
     runtime,
+    assertTrustedIpcSender: (event) =>
+      assertTrustedIpcSender(event, (url) => isAllowedRendererUrl(url, allowedRendererOptions)),
     getAppVersion: () => app.getVersion(),
     openExternalUrl: (url) => shell.openExternal(url),
     buildShellState: () => buildShellState(runtime),
@@ -446,6 +459,14 @@ if (replayCliParseError) {
 } else if (!singleInstanceLock) {
   app.quit();
 } else {
+  const rendererGuardOptions = {
+    rendererHtmlPath: resolveRendererHtmlPath(__dirname),
+    rendererDevUrl: process.env.ELECTRON_RENDERER_URL,
+  };
+  app.on('web-contents-created', (_event, contents) => {
+    installWebContentsSecurityGuards(contents, rendererGuardOptions);
+  });
+
   app.on('second-instance', () => {
     runtime.windowManager?.showHud();
   });
@@ -474,7 +495,7 @@ if (replayCliParseError) {
         runtime.replayEngine?.getLatestState() ?? runtime.scheduler?.getLatestState() ?? null
       );
 
-      // 核心初始化就绪后原子写入启动健康标记，供 Windows 增量更新脚本 20 秒健康检查确认
+      // 核心初始化（DB/IPC/窗口/托盘）就绪后立即原子写入启动健康标记，不受第三方插件启动耗时阻塞
       try {
         writeUpdateStartupHealthMarker({
           userDataDir: app.getPath('userData'),
@@ -487,6 +508,33 @@ if (replayCliParseError) {
           err instanceof Error ? err.message : String(err)
         );
       }
+
+      // 异步初始化插件宿主：完成后若处于实盘模式立刻触发一次刷新，使首帧及时呈现插件徽章与叠加层
+      if (runtime.pluginHost) {
+        const initTradeDate = getShanghaiParts(Date.now()).dateStr;
+        void runtime.pluginHost
+          .initialize(initTradeDate)
+          .then(() => {
+            if (!runtime.replayEngine && !runtime.isCleanupQuitting) {
+              void runtime.scheduler?.refreshNow().catch(() => {});
+            }
+          })
+          .catch((err: unknown) => {
+            console.error(
+              '[main] PluginHost initialize failed:',
+              err instanceof Error ? err.message : String(err)
+            );
+          });
+      }
+
+      // 感知系统休眠唤醒：立即拉回异常多屏坐标并触发强制补齐刷新，避免休眠跨日/盘中滞后恢复
+      powerMonitor.on('resume', () => {
+        if (runtime.isCleanupQuitting) return;
+        runtime.windowManager?.handleDisplayTopologyChanged();
+        if (!runtime.replayEngine) {
+          void runtime.scheduler?.refreshNow({ forceReconcile: true }).catch(() => {});
+        }
+      });
 
       if (runtime.replayEngine) {
         runtime.replayEngine.start();
@@ -523,7 +571,27 @@ if (replayCliParseError) {
     runtime.windowManager?.prepareForQuit({ skipFlush: runtime.isCleanupQuitting });
   });
 
-  app.on('will-quit', () => {
-    disposeRuntimeServices(runtime, { destroyWindows: true });
+  let isAsyncWillQuitDone = false;
+  let isAsyncWillQuitRunning = false;
+  app.on('will-quit', (event) => {
+    if (isAsyncWillQuitDone) {
+      return;
+    }
+    event.preventDefault();
+    if (isAsyncWillQuitRunning) {
+      return;
+    }
+    isAsyncWillQuitRunning = true;
+    void disposeRuntimeServicesAsync(runtime, { destroyWindows: true })
+      .catch((err: unknown) => {
+        console.error(
+          '[main] Async shutdown cleanup error:',
+          err instanceof Error ? err.message : String(err)
+        );
+      })
+      .finally(() => {
+        isAsyncWillQuitDone = true;
+        app.quit();
+      });
   });
 }

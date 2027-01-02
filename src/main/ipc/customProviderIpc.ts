@@ -4,11 +4,13 @@ import type {
   CustomProviderHealthDetail,
   CustomProviderTestInput,
 } from '../../shared/types';
+import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
 
 /** 注册自定义 HTTP 数据源配置、加密令牌与连接测试 IPC */
 export function registerCustomProviderIpcHandlers(ctx: MainIpcContext): void {
-  const { ipcMain, runtime } = ctx;
+  const { runtime } = ctx;
+  const ipcMain = getGuardedIpcMain(ctx);
 
   ipcMain.handle(IPC_CHANNELS.CUSTOM_PROVIDER_GET_CONFIG, async () => {
     if (!runtime.customProviderSettingsStore) {

@@ -1,10 +1,37 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+
+const { mockShowOpenDialog } = vi.hoisted(() => ({
+  mockShowOpenDialog: vi.fn(async (..._args: unknown[]) => ({
+    canceled: true,
+    filePaths: [] as string[],
+  })),
+}));
+
+vi.mock('electron', () => ({
+  dialog: {
+    showOpenDialog: mockShowOpenDialog,
+  },
+  shell: {
+    openPath: vi.fn(async () => ''),
+  },
+}));
+
 import { IPC_CHANNELS } from '../../src/shared/ipc';
 import type { DesktopShellState } from '../../src/shared/types';
-import { registerAllIpcHandlers, type MainIpcContext } from '../../src/main/ipc';
-import type { MainRuntimeContainer } from '../../src/main/shellController';
+import {
+  assertTrustedIpcSender,
+  registerAllIpcHandlers,
+  type MainIpcContext,
+} from '../../src/main/ipc';
+import {
+  disposeRuntimeServicesAsync,
+  type MainRuntimeContainer,
+} from '../../src/main/shellController';
+import { sanitizeMonitorConfig } from '../../src/main/storage/monitorSettingsStore';
+import { isAllowedRendererUrl } from '../../src/main/windows/navigationGuard';
 
 const PUSH_ONLY_CHANNELS = new Set<string>([
   IPC_CHANNELS.MARKET_STATE_UPDATED,
@@ -52,7 +79,10 @@ function createMockRuntime(): MainRuntimeContainer {
   };
 }
 
-function createMockIpcHarness(runtime: MainRuntimeContainer = createMockRuntime()) {
+function createMockIpcHarness(
+  runtime: MainRuntimeContainer = createMockRuntime(),
+  extra?: Partial<Pick<MainIpcContext, 'assertTrustedIpcSender'>>
+) {
   const handlers = new Map<string, RegisteredHandler>();
   const duplicates: string[] = [];
   const openExternalUrl = vi.fn(async () => {});
@@ -68,6 +98,7 @@ function createMockIpcHarness(runtime: MainRuntimeContainer = createMockRuntime(
       },
     } as MainIpcContext['ipcMain'],
     runtime,
+    assertTrustedIpcSender: extra?.assertTrustedIpcSender,
     getAppVersion: () => '0.2.2',
     openExternalUrl,
     buildShellState: () => dummyShellState,
@@ -190,5 +221,195 @@ describe('Main IPC domain registration', () => {
       { slopeWindow: 5 },
       { clearedPluginOverrideIds: ['plugin.ok'] }
     );
+  });
+
+  it('enforces senderFrame.url allowlist on privileged IPC channels, CSP hardening, and main lifecycle wiring (P0-1, P1-8)', async () => {
+    const rendererHtmlPath = path.resolve(__dirname, '../../out/renderer/index.html');
+    const trustedFileUrl = `${pathToFileURL(rendererHtmlPath).toString()}?view=detail`;
+    const allowOptions = { rendererHtmlPath, rendererDevUrl: 'http://localhost:5173' };
+
+    expect(isAllowedRendererUrl(trustedFileUrl, allowOptions)).toBe(true);
+    expect(isAllowedRendererUrl('http://localhost:5173/?view=hud', allowOptions)).toBe(true);
+    expect(isAllowedRendererUrl('https://evil.example/phish.html', allowOptions)).toBe(false);
+    expect(isAllowedRendererUrl('file:///C:/Users/alice/evil.html', allowOptions)).toBe(false);
+    expect(isAllowedRendererUrl('javascript:alert(1)', allowOptions)).toBe(false);
+    expect(isAllowedRendererUrl('data:text/html,<h1>x</h1>', allowOptions)).toBe(false);
+
+    const runtime = createMockRuntime();
+    runtime.secretStore = {
+      setStoredApiKeyAsync: vi.fn(async () => {}),
+      getStatusAsync: vi.fn(async () => ({ configured: true })),
+    } as unknown as MainRuntimeContainer['secretStore'];
+
+    const { handlers } = createMockIpcHarness(runtime, {
+      assertTrustedIpcSender: (event) =>
+        assertTrustedIpcSender(event, (url) => isAllowedRendererUrl(url, allowOptions)),
+    });
+
+    // 非法/缺失 senderFrame 来源一律拒绝特权 IPC
+    for (const badEvent of [
+      {},
+      { senderFrame: null },
+      { senderFrame: { url: 'https://evil.example/' } },
+      { senderFrame: { url: 'file:///C:/temp/drop.html' } },
+    ]) {
+      expect(() =>
+        handlers.get(IPC_CHANNELS.APP_EXECUTE_UNINSTALL_CLEANUP)!(badEvent)
+      ).toThrow(/非本应用页面/);
+      expect(() =>
+        handlers.get(IPC_CHANNELS.SECRET_SAVE_KEY)!(badEvent, 'key-123')
+      ).toThrow(/非本应用页面/);
+      expect(() =>
+        handlers.get(IPC_CHANNELS.PLUGIN_COMMIT_IMPORT)!(badEvent, 'tok-1')
+      ).toThrow(/非本应用页面/);
+      expect(() =>
+        handlers.get(IPC_CHANNELS.UPDATE_APPLY_INSTALL)!(badEvent)
+      ).toThrow(/非本应用页面/);
+      expect(() => handlers.get(IPC_CHANNELS.SHELL_QUIT_APP)!(badEvent)).toThrow(/非本应用页面/);
+    }
+
+    // 受信任应用页面来源放行
+    const trustedEvent = { senderFrame: { url: trustedFileUrl } };
+    await expect(
+      handlers.get(IPC_CHANNELS.SECRET_SAVE_KEY)!(trustedEvent, 'valid-api-key')
+    ).resolves.toEqual({ configured: true });
+
+    // 验证 index.html CSP 收紧与 main/index.ts 关键安全/生命周期接入
+    const indexHtml = fs.readFileSync(
+      path.resolve(__dirname, '../../src/renderer/index.html'),
+      'utf8'
+    );
+    expect(indexHtml).toContain("object-src 'none'");
+    expect(indexHtml).toContain("base-uri 'none'");
+    expect(indexHtml).toContain("form-action 'none'");
+
+    const mainIndexSource = fs.readFileSync(
+      path.resolve(__dirname, '../../src/main/index.ts'),
+      'utf8'
+    );
+    expect(mainIndexSource).toContain("app.on('web-contents-created'");
+    expect(mainIndexSource).toContain("powerMonitor.on('resume'");
+    expect(mainIndexSource).toContain('disposeRuntimeServicesAsync');
+    expect(mainIndexSource.indexOf('writeUpdateStartupHealthMarker(')).toBeLessThan(
+      mainIndexSource.indexOf('.initialize(initTradeDate)')
+    );
+  });
+
+  it('validates IPC input arguments, binds plugin file dialog to detail parent window, and disposes pluginHost asynchronously before closing DB', async () => {
+    const runtime = createMockRuntime();
+    const fakeDetailWin = { isDestroyed: () => false };
+    runtime.windowManager = {
+      getDetailWindow: () => fakeDetailWin,
+      openDetail: vi.fn(),
+      broadcast: vi.fn(),
+    } as unknown as MainRuntimeContainer['windowManager'];
+    runtime.pluginHost = {
+      previewImportFile: vi.fn(),
+    } as unknown as MainRuntimeContainer['pluginHost'];
+    runtime.watchlistService = {
+      add: vi.fn(() => []),
+      remove: vi.fn(() => []),
+      reorder: vi.fn(() => []),
+      update: vi.fn(() => []),
+    } as unknown as MainRuntimeContainer['watchlistService'];
+    runtime.scheduler = {
+      searchTickers: vi.fn(async (_kw: string, lim: number) => [{ lim }]),
+      refreshNow: vi.fn(async () => {}),
+    } as unknown as MainRuntimeContainer['scheduler'];
+    runtime.monitorSettingsStore = {
+      update: vi.fn((p: unknown) => p),
+    } as unknown as MainRuntimeContainer['monitorSettingsStore'];
+    runtime.secretStore = {
+      setStoredApiKeyAsync: vi.fn(async () => {}),
+      getStatusAsync: vi.fn(async () => ({ configured: true })),
+    } as unknown as MainRuntimeContainer['secretStore'];
+    runtime.database = {
+      getAlertEvents: vi.fn(() => []),
+      markAlertEventRead: vi.fn(() => true),
+      markAllAlertEventsRead: vi.fn(() => 0),
+    } as unknown as MainRuntimeContainer['database'];
+    runtime.bossKeyManager = {
+      rebind: vi.fn(),
+    } as unknown as MainRuntimeContainer['bossKeyManager'];
+    runtime.settingsStore = {
+      setBossKey: vi.fn(),
+    } as unknown as MainRuntimeContainer['settingsStore'];
+    runtime.shellSettings = {} as MainRuntimeContainer['shellSettings'];
+
+    const { handlers } = createMockIpcHarness(runtime);
+
+    // 1) shellIpc / watchlistIpc / marketIpc / alertIpc / secretIpc 基础入参校验
+    expect(() => handlers.get(IPC_CHANNELS.SHELL_SET_OPACITY)!({}, Number.NaN)).toThrow(/有限数字/);
+    expect(() => handlers.get(IPC_CHANNELS.SHELL_SET_HUD_MODE)!({}, 'invalid-mode')).toThrow(
+      /无效的 HUD/
+    );
+    expect(() =>
+      handlers.get(IPC_CHANNELS.SHELL_SET_UI_ZOOM_FACTOR)!({}, Number.POSITIVE_INFINITY)
+    ).toThrow(/有限数字/);
+    expect(() => handlers.get(IPC_CHANNELS.SHELL_SET_BOSS_KEY)!({}, 12345)).toThrow(/老板键参数/);
+    expect(() => handlers.get(IPC_CHANNELS.WATCHLIST_ADD)!({}, 'not-an-object')).toThrow(/自选股/);
+    expect(() => handlers.get(IPC_CHANNELS.WATCHLIST_REMOVE)!({}, '')).toThrow(/标的代码/);
+    expect(() => handlers.get(IPC_CHANNELS.WATCHLIST_REORDER)!({}, 'not-array')).toThrow(/排序列表/);
+    await expect(handlers.get(IPC_CHANNELS.MONITOR_UPDATE_CONFIG)!({}, 'bad')).rejects.toThrow(
+      /监控配置参数/
+    );
+    expect(() => handlers.get(IPC_CHANNELS.ALERT_GET_RECENT)!({}, '2026/01/01')).toThrow(
+      /交易日期格式/
+    );
+    expect(handlers.get(IPC_CHANNELS.ALERT_MARK_READ)!({}, 0)).toBe(false);
+    expect(handlers.get(IPC_CHANNELS.ALERT_MARK_READ)!({}, -5)).toBe(false);
+    await expect(handlers.get(IPC_CHANNELS.SECRET_SAVE_KEY)!({}, '   ')).rejects.toThrow(
+      /API Key/
+    );
+
+    // TICKER_SEARCH limit 钳制至 [1, 50]
+    await handlers.get(IPC_CHANNELS.TICKER_SEARCH)!({}, '贵州茅台', 999);
+    expect(runtime.scheduler!.searchTickers).toHaveBeenLastCalledWith('贵州茅台', 50);
+
+    // sanitizeMonitorConfig 遇原始值不抛错
+    expect(() => sanitizeMonitorConfig('bad' as unknown as Record<string, unknown>)).not.toThrow();
+
+    // 2) pluginIpc dialog.showOpenDialog 绑定详情父窗口且防重复并发弹窗
+    mockShowOpenDialog.mockClear();
+    let resolveDialog!: (v: { canceled: boolean; filePaths: string[] }) => void;
+    mockShowOpenDialog.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveDialog = r;
+        })
+    );
+    const p1 = handlers.get(IPC_CHANNELS.PLUGIN_PICK_AND_PREVIEW)!({});
+    const p2 = handlers.get(IPC_CHANNELS.PLUGIN_PICK_AND_PREVIEW)!({});
+    expect(await p2).toBeNull();
+    expect(mockShowOpenDialog).toHaveBeenCalledTimes(1);
+    expect(mockShowOpenDialog.mock.calls[0][0]).toBe(fakeDetailWin);
+    resolveDialog({ canceled: true, filePaths: [] });
+    expect(await p1).toBeNull();
+
+    // 3) disposeRuntimeServicesAsync 必须先 await pluginHost.dispose() 再关闭 SQLite 并置空全部 Store
+    const order: string[] = [];
+    const rtAsync = createMockRuntime();
+    rtAsync.pluginHost = {
+      dispose: vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        order.push('pluginHost.dispose');
+      }),
+    } as unknown as MainRuntimeContainer['pluginHost'];
+    rtAsync.database = {
+      close: vi.fn(() => {
+        order.push('database.close');
+      }),
+    } as unknown as MainRuntimeContainer['database'];
+    rtAsync.customProviderSettingsStore = {} as MainRuntimeContainer['customProviderSettingsStore'];
+    rtAsync.customProviderTokenStore = {} as MainRuntimeContainer['customProviderTokenStore'];
+    rtAsync.watchlistService = {} as MainRuntimeContainer['watchlistService'];
+
+    await disposeRuntimeServicesAsync(rtAsync, { destroyWindows: false });
+    expect(order).toEqual(['pluginHost.dispose', 'database.close']);
+    expect(rtAsync.database).toBeNull();
+    expect(rtAsync.pluginHost).toBeNull();
+    expect(rtAsync.customProviderSettingsStore).toBeNull();
+    expect(rtAsync.customProviderTokenStore).toBeNull();
+    expect(rtAsync.watchlistService).toBeNull();
   });
 });

@@ -1,11 +1,13 @@
 import { IPC_CHANNELS } from '../../shared/ipc';
 import type { UninstallCleanupPreview, UninstallCleanupResult } from '../../shared/types';
 import { buildUninstallCleanupPreview, executeUninstallCleanup } from '../cleanup';
+import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
 
 /** 注册应用内卸载全量清理预览与执行 IPC */
 export function registerCleanupIpcHandlers(ctx: MainIpcContext): void {
-  const { ipcMain, runtime } = ctx;
+  const { runtime } = ctx;
+  const ipcMain = getGuardedIpcMain(ctx);
 
   ipcMain.handle(
     IPC_CHANNELS.APP_GET_UNINSTALL_CLEANUP_PREVIEW,

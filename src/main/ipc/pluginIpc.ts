@@ -11,11 +11,14 @@ import type {
   PluginLogEntry,
   PluginManagerSnapshot,
 } from '../../shared/pluginTypes';
+import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
 
 /** 注册插件系统管理、两阶段防 TOCTOU 导入与实盘增量状态读取 IPC 处理器 */
 export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
-  const { ipcMain, runtime } = ctx;
+  const { runtime } = ctx;
+  const ipcMain = getGuardedIpcMain(ctx);
+  let openDialogInFlight = false;
 
   const requireHost = () => {
     if (!runtime.pluginHost) {
@@ -32,17 +35,30 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
     IPC_CHANNELS.PLUGIN_PICK_AND_PREVIEW,
     async (): Promise<PluginImportPreview | null> => {
       const host = requireHost();
-      const result = await dialog.showOpenDialog({
-        title: '选择单文件 JS 插件（将先静态预览源码，确认后才执行校验）',
-        properties: ['openFile'],
-        filters: [
-          { name: 'JavaScript 插件 (*.js, *.mjs, *.cjs)', extensions: ['js', 'mjs', 'cjs'] },
-        ],
-      });
-      if (result.canceled || result.filePaths.length === 0) {
+      if (openDialogInFlight) {
         return null;
       }
-      return host.previewImportFile(result.filePaths[0]);
+      openDialogInFlight = true;
+      try {
+        const dialogOptions: Electron.OpenDialogOptions = {
+          title: '选择单文件 JS 插件（将先静态预览源码，确认后才执行校验）',
+          properties: ['openFile'],
+          filters: [
+            { name: 'JavaScript 插件 (*.js, *.mjs, *.cjs)', extensions: ['js', 'mjs', 'cjs'] },
+          ],
+        };
+        const parentWin = runtime.windowManager?.getDetailWindow();
+        const result =
+          parentWin && !parentWin.isDestroyed()
+            ? await dialog.showOpenDialog(parentWin, dialogOptions)
+            : await dialog.showOpenDialog(dialogOptions);
+        if (result.canceled || result.filePaths.length === 0) {
+          return null;
+        }
+        return host.previewImportFile(result.filePaths[0]);
+      } finally {
+        openDialogInFlight = false;
+      }
     }
   );
 
@@ -53,6 +69,15 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
       previewToken: string,
       options?: PluginCommitImportOptions
     ): Promise<PluginCommitImportResult> => {
+      if (typeof previewToken !== 'string' || !previewToken.trim() || previewToken.length > 128) {
+        throw new Error('插件预览令牌无效。');
+      }
+      if (
+        options !== undefined &&
+        (options === null || typeof options !== 'object' || Array.isArray(options))
+      ) {
+        throw new Error('插件导入确认参数无效。');
+      }
       const host = requireHost();
       const res = await host.commitImport(previewToken, options);
       if (res.ok) {
@@ -107,6 +132,9 @@ export function registerPluginIpcHandlers(ctx: MainIpcContext): void {
     ): Promise<PluginManagerSnapshot> => {
       const safeId = assertValidPluginId(pluginId);
       const safeKey = assertValidFieldKey(fieldKey);
+      if (typeof plainValue !== 'string' || plainValue.length > 4096) {
+        throw new Error('插件密钥值必须为长度不超过 4096 的字符串。');
+      }
       return await requireHost().savePluginSecret(safeId, safeKey, plainValue);
     }
   );

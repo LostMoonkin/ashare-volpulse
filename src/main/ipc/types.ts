@@ -14,6 +14,8 @@ export type IpcInvokeEvent = IpcMainInvokeEvent;
 export interface MainIpcContext {
   readonly ipcMain: IpcMainRegistrar;
   readonly runtime: MainRuntimeContainer;
+  /** 可选发送方 frame URL 安全校验器（生产主进程必传，拒绝非本应用页面的特权 IPC 调用） */
+  readonly assertTrustedIpcSender?: (event: IpcInvokeEvent) => void;
   readonly getAppVersion: () => string;
   readonly openExternalUrl: (url: string) => Promise<void>;
   readonly buildShellState: () => DesktopShellState;

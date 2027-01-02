@@ -1,15 +1,33 @@
 import { MARKET_TOTAL_SYMBOL } from '../../shared/constants';
 import { IPC_CHANNELS } from '../../shared/ipc';
 import type { AlertDirection } from '../../shared/types';
+import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
+
+const TRADE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function normalizeOptionalTradeDate(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error('交易日期参数必须为 YYYY-MM-DD 字符串。');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!TRADE_DATE_RE.test(trimmed)) {
+    throw new Error(`无效的交易日期格式：${trimmed}`);
+  }
+  return trimmed;
+}
 
 /** 注册异动告警查询、已读标记与开发态模拟告警 IPC */
 export function registerAlertIpcHandlers(ctx: MainIpcContext): void {
-  const { ipcMain, runtime } = ctx;
+  const { runtime } = ctx;
+  const ipcMain = getGuardedIpcMain(ctx);
 
   ipcMain.handle(
     IPC_CHANNELS.ALERT_GET_RECENT,
     (_event, tradeDate?: string, limit?: number) => {
+      const safeTradeDate = normalizeOptionalTradeDate(tradeDate);
       if (runtime.replayEngine) {
         return runtime.replayEngine.getReplayAlerts();
       }
@@ -18,12 +36,12 @@ export function registerAlertIpcHandlers(ctx: MainIpcContext): void {
         typeof limit === 'number' && Number.isFinite(limit)
           ? Math.max(1, Math.min(500, Math.round(limit)))
           : 100;
-      return runtime.database.getAlertEvents(tradeDate, safeLimit);
+      return runtime.database.getAlertEvents(safeTradeDate, safeLimit);
     }
   );
 
   ipcMain.handle(IPC_CHANNELS.ALERT_MARK_READ, (_event, id: number): boolean => {
-    if (typeof id !== 'number' || !Number.isInteger(id)) {
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) {
       return false;
     }
     if (runtime.replayEngine) {
@@ -34,8 +52,7 @@ export function registerAlertIpcHandlers(ctx: MainIpcContext): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.ALERT_MARK_ALL_READ, (_event, tradeDate?: string): number => {
-    const normalizedDate =
-      typeof tradeDate === 'string' && tradeDate.trim() ? tradeDate.trim() : undefined;
+    const normalizedDate = normalizeOptionalTradeDate(tradeDate);
     if (runtime.replayEngine) {
       return runtime.replayEngine.markAllReplayAlertsRead(normalizedDate);
     }
@@ -54,6 +71,9 @@ export function registerAlertIpcHandlers(ctx: MainIpcContext): void {
       }
       if (direction !== 'SURGE' && direction !== 'SHRINK') {
         throw new Error(`Invalid alert direction: ${String(direction)}`);
+      }
+      if (symbol !== undefined && symbol !== null && (typeof symbol !== 'string' || symbol.trim().length > 32)) {
+        throw new Error('模拟告警标的代码无效。');
       }
       const targetSymbol = symbol?.trim() || MARKET_TOTAL_SYMBOL;
       const watchlistName = runtime.database

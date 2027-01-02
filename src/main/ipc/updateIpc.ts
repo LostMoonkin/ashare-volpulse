@@ -1,10 +1,12 @@
 import { IPC_CHANNELS } from '../../shared/ipc';
 import { isSafeExternalHttpsUrl } from '../updater';
+import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
 
 /** 注册应用自动更新检查、断点下载与安装 IPC */
 export function registerUpdateIpcHandlers(ctx: MainIpcContext): void {
-  const { ipcMain, runtime } = ctx;
+  const { runtime } = ctx;
+  const ipcMain = getGuardedIpcMain(ctx);
 
   ipcMain.handle(IPC_CHANNELS.UPDATE_GET_STATE, () => {
     if (!runtime.updateService) {

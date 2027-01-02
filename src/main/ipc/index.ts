@@ -5,6 +5,7 @@ import { registerMarketIpcHandlers } from './marketIpc';
 import { registerPluginIpcHandlers } from './pluginIpc';
 import { registerReplayIpcHandlers } from './replayIpc';
 import { registerSecretIpcHandlers } from './secretIpc';
+import { assertTrustedIpcSender, getGuardedIpcMain } from './senderGuard';
 import { registerShellIpcHandlers } from './shellIpc';
 import type { MainIpcContext } from './types';
 import { registerUpdateIpcHandlers } from './updateIpc';
@@ -12,6 +13,8 @@ import { registerWatchlistIpcHandlers } from './watchlistIpc';
 
 export * from './types';
 export {
+  assertTrustedIpcSender,
+  getGuardedIpcMain,
   registerAlertIpcHandlers,
   registerCleanupIpcHandlers,
   registerCustomProviderIpcHandlers,
@@ -24,16 +27,19 @@ export {
   registerWatchlistIpcHandlers,
 };
 
-/** 统一按 8 个业务领域注册全部主进程 IPC 处理器 */
+/** 统一按业务领域注册全部主进程 IPC 处理器（若配置 assertTrustedIpcSender 则自动全量守卫） */
 export function registerAllIpcHandlers(ctx: MainIpcContext): void {
-  registerMarketIpcHandlers(ctx);
-  registerWatchlistIpcHandlers(ctx);
-  registerShellIpcHandlers(ctx);
-  registerSecretIpcHandlers(ctx);
-  registerCustomProviderIpcHandlers(ctx);
-  registerAlertIpcHandlers(ctx);
-  registerReplayIpcHandlers(ctx);
-  registerUpdateIpcHandlers(ctx);
-  registerCleanupIpcHandlers(ctx);
-  registerPluginIpcHandlers(ctx);
+  const guardedCtx: MainIpcContext = ctx.assertTrustedIpcSender
+    ? { ...ctx, ipcMain: getGuardedIpcMain(ctx) }
+    : ctx;
+  registerMarketIpcHandlers(guardedCtx);
+  registerWatchlistIpcHandlers(guardedCtx);
+  registerShellIpcHandlers(guardedCtx);
+  registerSecretIpcHandlers(guardedCtx);
+  registerCustomProviderIpcHandlers(guardedCtx);
+  registerAlertIpcHandlers(guardedCtx);
+  registerReplayIpcHandlers(guardedCtx);
+  registerUpdateIpcHandlers(guardedCtx);
+  registerCleanupIpcHandlers(guardedCtx);
+  registerPluginIpcHandlers(guardedCtx);
 }

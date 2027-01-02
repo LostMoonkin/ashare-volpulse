@@ -783,4 +783,67 @@ describe('BossKeyManager', () => {
     expect(f9Res.success).toBe(true);
     expect(f9Res.committedAccelerator).toBe('F9');
   });
+
+  it('canonicalizes CmdOrCtrl to platform physical modifier to prevent self-conflict on rebind', () => {
+    expect(normalizeAccelerator('CmdOrCtrl+Shift+A', 'win32').canonicalKey).toBe(
+      normalizeAccelerator('Ctrl+Shift+A', 'win32').canonicalKey
+    );
+    expect(normalizeAccelerator('CmdOrCtrl+Shift+A', 'darwin').canonicalKey).toBe(
+      normalizeAccelerator('Command+Shift+A', 'darwin').canonicalKey
+    );
+    expect(normalizeAccelerator('CmdOrCtrl+Shift+A', 'darwin').canonicalKey).not.toBe(
+      normalizeAccelerator('Ctrl+Shift+A', 'darwin').canonicalKey
+    );
+
+    const registeredKeys = new Set<string>();
+    const toWinPhysical = (acc: string) =>
+      acc.toLowerCase().replace(/cmdorctrl|commandorcontrol/g, 'ctrl');
+    const winApi: GlobalShortcutApi = {
+      register: (acc) => {
+        const k = toWinPhysical(acc);
+        if (registeredKeys.has(k)) return false;
+        registeredKeys.add(k);
+        return true;
+      },
+      unregister: (acc) => {
+        registeredKeys.delete(toWinPhysical(acc));
+      },
+      isRegistered: (acc) => registeredKeys.has(toWinPhysical(acc)),
+    };
+
+    const winMgr = new BossKeyManager({
+      shortcutApi: winApi,
+      platform: 'win32',
+      onTrigger: vi.fn(),
+    });
+    expect(winMgr.registerInitial('Ctrl+Shift+A').registered).toBe(true);
+    const winRebind = winMgr.rebind('CmdOrCtrl+Shift+A');
+    expect(winRebind.success).toBe(true);
+    expect(winRebind.status.conflictMessage).toBeNull();
+
+    const macKeys = new Set<string>();
+    const toMacPhysical = (acc: string) =>
+      acc.toLowerCase().replace(/cmdorctrl|commandorcontrol/g, 'command');
+    const macApi: GlobalShortcutApi = {
+      register: (acc) => {
+        const k = toMacPhysical(acc);
+        if (macKeys.has(k)) return false;
+        macKeys.add(k);
+        return true;
+      },
+      unregister: (acc) => {
+        macKeys.delete(toMacPhysical(acc));
+      },
+      isRegistered: (acc) => macKeys.has(toMacPhysical(acc)),
+    };
+    const macMgr = new BossKeyManager({
+      shortcutApi: macApi,
+      platform: 'darwin',
+      onTrigger: vi.fn(),
+    });
+    expect(macMgr.registerInitial('Command+Shift+A').registered).toBe(true);
+    const macRebind = macMgr.rebind('CmdOrCtrl+Shift+A');
+    expect(macRebind.success).toBe(true);
+    expect(macRebind.status.conflictMessage).toBeNull();
+  });
 });

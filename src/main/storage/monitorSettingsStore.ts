@@ -103,7 +103,8 @@ export function sanitizeMonitorConfig(
   raw: Partial<MonitorConfig> | null | undefined,
   base: MonitorConfig = DEFAULT_MONITOR_CONFIG
 ): MonitorConfig {
-  const src = raw ?? {};
+  const src: Partial<MonitorConfig> =
+    raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   return {
     pollingIntervalSec: Math.round(
       clampNumber(
@@ -183,6 +184,9 @@ export class MonitorSettingsStore {
   }
 
   update(patch: Partial<MonitorConfig>): MonitorConfig {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error('监控配置参数无效，必须为对象。');
+    }
     const current = this.load();
     const next = sanitizeMonitorConfig(patch, current);
     this.db.setSetting(SETTING_MONITOR_CONFIG, next);

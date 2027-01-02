@@ -2,11 +2,13 @@ import type { ReplaySpeedMultiplier } from '../../shared/constants';
 import { IPC_CHANNELS } from '../../shared/ipc';
 import type { ReplayPluginUpdatePatch } from '../../shared/pluginTypes';
 import type { ReplayApplyParamsResult, ReplayMonitorParams } from '../../shared/types';
+import { getGuardedIpcMain } from './senderGuard';
 import type { MainIpcContext } from './types';
 
 /** 注册独立复盘回放控制台 IPC（全异步适配插件防前视回放与 computeGeneration 竞态保护） */
 export function registerReplayIpcHandlers(ctx: MainIpcContext): void {
-  const { ipcMain, runtime } = ctx;
+  const { runtime } = ctx;
+  const ipcMain = getGuardedIpcMain(ctx);
 
   ipcMain.handle(IPC_CHANNELS.REPLAY_GET_DATES, () => {
     return runtime.interactiveReplayController?.getAvailableDates() ?? [];
